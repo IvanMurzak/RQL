@@ -369,19 +369,21 @@ assigned like any member.
 * *Candidates* are the public constructors with at least one parameter, except the copy constructor (one parameter of
   the type itself that corresponds to no member) and constructors with by-reference (`ref`, `out`), pointer or stack-only
   parameters. When exactly one is marked as the JSON constructor (.NET: an attribute named `JsonConstructorAttribute`,
-  matched by name), it is the only candidate. Types that hold resources (.NET: `IDisposable`) and classes of the
-  runtime's base library (tuples excepted) have no candidates, nor do excluded types (§13): constructors run while a
-  mutation is only planned, and one such as `FileStream(path, mode)` acts on the outside world.
+  matched by name; only among these candidates), it is the only candidate. Types that hold resources (.NET: `IDisposable`,
+  `IAsyncDisposable`) and classes of the runtime's base library (tuples excepted) have no candidates, because
+  constructors run while a mutation is only planned and one such as `FileStream(path, mode)` acts on the outside world;
+  nor do delegates (function pointers), writes-through handles (§13) and excluded types (§13).
 * *Binding.* A parameter **corresponds** to the member of its name (§3: exact, else the single case-insensitive match).
   A key names the parameter that corresponds to the member it names; a key that names no member names the parameter of
-  that name (exact, else the single case-insensitive match). A parameter **cannot be named** when its type is a delegate or
-  excluded, when it corresponds to a member the host made read-only (by attribute or adapter) or that an adapter
-  defines (that member keeps its own setter and validator and is assigned), when a member of its name is hidden from RQL, when several
-  members match its name, or when a better-matching parameter corresponds to the same member.
+  that name (exact, else the single case-insensitive match). A parameter **cannot be named** when its type is a delegate, a
+  native pointer or excluded, when it corresponds to a member the host made read-only (by attribute or adapter) or that
+  an adapter defines (that member keeps its own setter and validator and is assigned), when a member of its name (any
+  case, of any visibility when it is marked) is hidden from RQL, when several members match its name, or when several
+  parameters correspond to the same member and its name is not the exact one.
 * *Choice.* A candidate fits when every key names one of its parameters (none twice) or a writable member. Among those that
   fit: the one with the most keys bound to parameters, then the fewest unnamed parameters without a declared default, then
-  the fewest parameters. Of candidates that are still equal, the only one whose parameters can take the values (scalar
-  values by the coercion rules; a list or literal any non-scalar parameter) is chosen, otherwise the literal is `coercion-failed` naming the
+  the fewest parameters. Of candidates that are still equal, the only one whose parameters can take the values (scalars
+  and objects by the coercion rules; a list, map or literal by the kind of the parameter's type only) is chosen, otherwise the literal is `coercion-failed` naming the
   equal constructors. When none fits, the message names the first failing key of the candidate that takes the most
   keys ("no parameter or member 'k' on T (did you mean …?)", "member 'm' of T is read-only") and lists the constructors
   and the assignable members.
@@ -393,8 +395,10 @@ assigned like any member.
   A denial is `permission-denied`. What a constructor does with a parameter under another name is the type's
   own code; hosts that must prevent it make the type an engine object.
 * A constructor that throws is `coercion-failed` naming the constructor and the exception's message. Overload resolution
-  chooses the constructor and checks its arguments like members, running nothing (§8). `describe` and schemas list the
-  candidates of a type built this way as `constructors`, in declaration order.
+  chooses the constructor and checks its arguments like members, running nothing (§8): first with no constructor that binds
+  arguments, and only when no overload fits and a literal needed one, again with them, so a call that resolves without them
+  always resolves the same way. `describe` and schemas list the candidates of a type built this way as `constructors`, in
+  declaration order, unless an adapter's factory builds the type.
 
 ## 5. Stages
 
@@ -579,6 +583,9 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
      placeholders, and `range(0, 300) | call editor.CreateObject({name: "Tile" + $, position: […]})` creates in bulk
      with no extra overload. An overload that takes the literal itself (one object, struct or map parameter) wins over
      binding by name; a literal next to other arguments is never bound by name.
+
+  Both steps first run without constructors that bind arguments (§4.5 "Constructors"); when no overload fits and a literal
+  needed one, they run again with them.
 
   Validators, batch validation, the before-write hook, receipts (`method` is the chosen overload's signature) and
   dry runs are the same whichever way the arguments were bound. When no overload fits, the stage fails with

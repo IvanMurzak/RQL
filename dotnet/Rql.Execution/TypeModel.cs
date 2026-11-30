@@ -156,31 +156,8 @@ namespace Rql.Execution
         /// <summary>How object literals construct the type (objects and structs), found on first use.</summary>
         internal Construction Construction => _construction ??= new Construction(_model, this);
 
-        /// <summary>
-        /// The keys an object literal of this type may name besides <c>"$type"</c> (spec §4.5): the writable members and, for a
-        /// type built through a constructor, its parameters. A parameter that corresponds to a member appears once, by the
-        /// member's name. Empty for other kinds; whether the host builds the type at all is its literal kind.
-        /// </summary>
-        public IReadOnlyList<LiteralKey> LiteralKeys => _literalKeys ??= BuildLiteralKeys();
-
-        private IReadOnlyList<LiteralKey>? _literalKeys;
-
-        private IReadOnlyList<LiteralKey> BuildLiteralKeys()
-        {
-            var keys = new List<LiteralKey>();
-            if (!IsObject && !IsStruct) return keys;
-            var parameters = Construction.ByConstructor ? Construction.Candidates.SelectMany(c => c.Parameters).Where(p => p.Nameable).ToList() : new List<ConstructorParameter>();
-            foreach (var m in Members)
-            {
-                var p = parameters.Find(x => ReferenceEquals(x.Member, m));
-                // A type that also has a parameterless constructor assigns what it can; the constructor takes the rest.
-                if (p != null && (!m.CanWrite || !Construction.Parameterless)) keys.Add(new LiteralKey(m.Name, p.Type, m, p.Info));
-                else if (m.CanWrite) keys.Add(new LiteralKey(m.Name, m.Type, m, null));
-            }
-            foreach (var p in parameters)
-                if (p.Member == null && !keys.Any(k => string.Equals(k.Name, p.Name, StringComparison.OrdinalIgnoreCase))) keys.Add(new LiteralKey(p.Name, p.Type, null, p.Info));
-            return keys;
-        }
+        /// <summary>Names (any case) of members adapters removed; null: none.</summary>
+        internal HashSet<string>? HiddenNames { get; set; }
 
         public bool IsList => Kind == TypeKind.List;
         public bool IsMap => Kind == TypeKind.Map;
@@ -536,6 +513,7 @@ namespace Rql.Execution
                 var table = new MemberTable(t, members, methods, IncludeNonPublicFields);
                 for (int i = adapters.Length - 1; i >= 0; i--) adapters[i].ConfigureMembers(table);
                 info.WritesThrough = table.IsWritesThrough;
+                info.HiddenNames = table.Removed;
                 if (table.IdentityName != null) identityName = table.IdentityName;
                 if (table.DisplayName != null) displayName = table.DisplayName;
             }

@@ -339,17 +339,18 @@ namespace Rql.Execution
         public MemberTable Hide(params string[] names)
         {
             RequireAll(names);
-            _members.RemoveAll(m => names.Contains(m.Name));
-            return this;
+            return HideWhere(m => names.Contains(m.Name));
         }
 
         /// <summary>Keep only the named members (whitelist), e.g. for types whose other getters are unsafe.</summary>
         public MemberTable Only(params string[] names)
         {
             RequireAll(names);
-            _members.RemoveAll(m => !names.Contains(m.Name));
-            return this;
+            return HideWhere(m => !names.Contains(m.Name));
         }
+
+        /// <summary>Names (any case) of the members removed so far; null: none.</summary>
+        internal HashSet<string>? Removed { get; private set; }
 
         // A misspelt name would silently leave a member exposed (e.g. Hide("Pasword")): configuring is all-or-error.
         private void RequireAll(string[] names)
@@ -363,7 +364,11 @@ namespace Rql.Execution
         /// <summary>Hide every member matching <paramref name="hide"/> (e.g. <c>[Obsolete]</c> / <c>[NonSerialized]</c> members via <see cref="MemberAccessor.Member"/>).</summary>
         public MemberTable HideWhere(Func<MemberAccessor, bool> hide)
         {
-            _members.RemoveAll(m => hide(m));
+            foreach (var m in _members.Where(hide).ToList())
+            {
+                _members.Remove(m);
+                (Removed ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(m.Name);
+            }
             return this;
         }
 

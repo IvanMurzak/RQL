@@ -143,8 +143,8 @@ builds). The kind is the first answer of the host hook, then the adapters, then 
 
 .NET builds a *value* type without a parameterless constructor (records, readonly structs, get-only members) through a
 public constructor, binding keys to parameters by name ([ADR-0015](decisions/0015-constructor-bound-literals.md)). Factories
-still come first. Text that tells agents how to write a type should list `TypeInfo.LiteralKeys` (writable members plus
-constructor parameters) rather than the writable members alone; `describe` and `AgentFormat.TypeSchema` show `constructors`.
+still come first. Text that tells agents how to write a type should list `RqlEngine.LiteralShapes(type)` (the sets of
+keys a literal may name together) rather than the writable members alone; `describe` and `AgentFormat.TypeSchema` show `constructors`.
 `Mutations.CanWrite` is also asked about constructor parameters: with the corresponding member, or, when there is none, with a
 stand-in whose `Member` is null.
 

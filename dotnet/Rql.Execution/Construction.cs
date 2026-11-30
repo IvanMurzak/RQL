@@ -5,7 +5,7 @@ using System.Reflection;
 
 namespace Rql.Execution
 {
-    /// <summary>A key an object literal of a type may name (spec §4.5), for schemas and tool descriptions.</summary>
+    /// <summary>A key an object literal of a type may name (spec §4.5), see <see cref="RqlEngine.LiteralShapes"/>.</summary>
     public sealed class LiteralKey
     {
         internal LiteralKey(string name, Type type, MemberAccessor? member, ParameterInfo? parameter)
@@ -33,11 +33,18 @@ namespace Rql.Execution
             Type = info.ParameterType.IsByRef ? info.ParameterType.GetElementType()! : info.ParameterType;
             Member = owner.Find(Name);
             // A member the host made read-only or hid stays unwritable, and one it defined (an adapter's virtual member) is set by
-            // its own setter and validator; a name that does not say which member it stands for cannot be checked. Delegates and
-            // excluded types are never values.
-            Nameable = Name.Length > 0 && !typeof(Delegate).IsAssignableFrom(Type) && !model.IsExcludedType(Type)
-                && (Member != null ? Member.Member != null && !Member.WriteDenied : !owner.ByNameCI.ContainsKey(Name) && !IsHidden(owner.Type, Name));
-            Default = DefaultOf(info, Type);
+            // its own setter and validator; a name that does not say which member it stands for cannot be checked. Delegates,
+            // native pointers and excluded types are never values.
+            Nameable = Name.Length > 0 && !typeof(Delegate).IsAssignableFrom(Type) && Type != typeof(IntPtr) && Type != typeof(UIntPtr) && !model.IsExcludedType(Type)
+                && (Member != null ? Member.Member != null && !Member.WriteDenied : !owner.ByNameCI.ContainsKey(Name))
+                && (Member?.Name == Name || !IsHidden(owner, Name));
+            // Some runtimes throw for defaults they cannot represent (a struct's `= default`): that default is the zero value.
+            try
+            {
+                HasDefault = info.HasDefaultValue;
+                Default = HasDefault ? ToType(info.DefaultValue, Type) : null;
+            }
+            catch (FormatException) { HasDefault = true; }
         }
 
         public ParameterInfo Info { get; }
@@ -49,7 +56,7 @@ namespace Rql.Execution
         public bool Nameable { get; internal set; }
         /// <summary>The C# default; null (for a value type its zero value) without one.</summary>
         public object? Default { get; }
-        public bool HasDefault => Info.HasDefaultValue;
+        public bool HasDefault { get; }
         public string Label => Member?.Name ?? Name;
 
         private MemberAccessor? _policyMember;
@@ -58,19 +65,33 @@ namespace Rql.Execution
         public MemberAccessor PolicyMember => Member ?? (_policyMember ??= MemberAccessor.Virtual(Name, Type, Info.Member.DeclaringType!,
             _ => null, (_, __) => { }, null, null, false, 0));
 
-        /// <summary>A public member of this name (any case) that is not in the member table.</summary>
-        private static bool IsHidden(Type t, string name) =>
-            t.GetMember(name, MemberTypes.Field | MemberTypes.Property, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase).Length > 0;
-
-        private static object? DefaultOf(ParameterInfo info, Type type)
+        /// <summary>
+        /// A member of this name (any case) was kept from RQL: a public one that is not in the member table, one an adapter
+        /// removed, or a non-public one marked [RqlIgnore] / [RqlReadOnly].
+        /// </summary>
+        private static bool IsHidden(TypeInfo owner, string name)
         {
-            object? value;
-            // Some runtimes throw for defaults they cannot represent (a struct's `= default`): that default is the zero value.
-            try { value = info.HasDefaultValue ? info.DefaultValue : null; }
-            catch (FormatException) { return null; }
+            if (owner.HiddenNames != null && owner.HiddenNames.Contains(name)) return true;
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly | BindingFlags.IgnoreCase;
+            for (var t = owner.Type; t != null && t != typeof(object); t = t.BaseType)
+                foreach (var m in t.GetMember(name, MemberTypes.Field | MemberTypes.Property, flags))
+                {
+                    bool shown = m is FieldInfo f ? f.IsPublic : ((PropertyInfo)m).GetMethod is MethodInfo get && get.IsPublic;
+                    if (shown ? !owner.ByName.ContainsKey(m.Name) : m.IsDefined(typeof(RqlIgnoreAttribute)) || m.IsDefined(typeof(RqlReadOnlyAttribute))) return true;
+                }
+            return false;
+        }
+
+        /// <summary>A declared default as the runtime's reflection gives it (an enum's or native integer's raw number), as the parameter's type.</summary>
+        private static object? ToType(object? value, Type type)
+        {
             if (value == null || value is DBNull || value == Type.Missing) return null;
             var under = Nullable.GetUnderlyingType(type) ?? type;
-            return under.IsEnum && !under.IsInstanceOfType(value) ? Enum.ToObject(under, value) : value;
+            if (under.IsInstanceOfType(value)) return value;
+            if (under.IsEnum) return Enum.ToObject(under, value);
+            if (under == typeof(IntPtr)) return new IntPtr(Convert.ToInt64(value));
+            if (under == typeof(UIntPtr)) return new UIntPtr(Convert.ToUInt64(value));
+            return Convert.ChangeType(value, under, System.Globalization.CultureInfo.InvariantCulture);
         }
     }
 
@@ -129,24 +150,31 @@ namespace Rql.Execution
         internal Construction(TypeModel model, TypeInfo info)
         {
             var t = info.Type;
-            Parameterless = t.IsValueType || t.GetConstructor(Type.EmptyTypes) != null;
-            if (!Allowed(t) || model.IsExcludedType(t)) return;
+            var constructors = Array.Empty<ConstructorInfo>();
+            Parameterless = true;
+            // Signatures that do not load (a missing assembly) must not stop a type built without those constructors.
+            try
+            {
+                Parameterless = t.IsValueType || t.GetConstructor(Type.EmptyTypes) != null;
+                // A handle's setters write live state, which a constructor could point at any object.
+                if (Allowed(t) && !info.WritesThrough && !model.IsExcludedType(t)) constructors = t.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return; }
             var found = new List<ConstructorCandidate>();
-            foreach (var c in t.GetConstructors(BindingFlags.Public | BindingFlags.Instance).OrderBy(c => c.MetadataToken))
+            foreach (var c in constructors.OrderBy(c => c.MetadataToken))
             {
                 try
                 {
                     var ps = c.GetParameters();
                     if (ps.Length == 0 || ps.Any(Unbindable)) continue;
                     // The copy constructor; a parameter that is a member's value (a linked node's `next`) is not one.
-                    if (ps.Length == 1 && ps[0].ParameterType == t && info.Find(ps[0].Name ?? "") == null) continue;
+                    if (ps.Length == 1 && (ps[0].ParameterType == t || ps[0].ParameterType == t.MakeByRefType()) && info.Find(ps[0].Name ?? "") == null) continue;
                     found.Add(new ConstructorCandidate(c, ps.Select(p => new ConstructorParameter(p, model, info)).ToArray()));
                 }
-                // A signature that does not load (a missing assembly) must not stop a type built without this constructor.
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { }
             }
             // A type that tells System.Text.Json / Newtonsoft which constructor to use means the same one here. By name: no dependency.
-            var marked = found.Where(c => c.Info.GetCustomAttributes(false).Any(a => a.GetType().Name == "JsonConstructorAttribute")).ToList();
+            var marked = found.Where(IsMarked).ToList();
             Candidates = (marked.Count == 1 ? marked : found).ToArray();
             TakesReadOnly = Candidates.Any(c => c.Parameters.Any(p => p.Nameable && p.Member != null && !p.Member.CanWrite));
         }
@@ -158,8 +186,37 @@ namespace Rql.Execution
         /// <summary>Some candidate sets a member that cannot be assigned.</summary>
         public bool TakesReadOnly { get; }
 
+        /// <summary>
+        /// The sets of keys a literal may name together: the writable members, and per constructor its parameters with the
+        /// remaining writable members. A set another one contains is left out.
+        /// </summary>
+        public IReadOnlyList<IReadOnlyList<LiteralKey>> Shapes(TypeInfo info, bool constructors)
+        {
+            var members = info.Members.Where(m => m.CanWrite).ToList();
+            var plain = members.Select(m => new LiteralKey(m.Name, m.Type, m, null)).ToList();
+            if (!constructors || !ByConstructor) return new[] { plain };
+            var shapes = new List<List<LiteralKey>>();
+            if (Parameterless) shapes.Add(plain);
+            foreach (var c in Candidates)
+            {
+                var ps = c.Parameters.Where(p => p.Nameable).ToList();
+                // A struct or class with a parameterless constructor uses the others for read-only members only.
+                if (Parameterless && !ps.Any(p => p.Member != null && !p.Member.CanWrite)) continue;
+                shapes.Add(ps.Select(p => new LiteralKey(p.Label, p.Type, p.Member, p.Info))
+                    .Concat(plain.Where(k => ps.All(p => !ReferenceEquals(p.Member, k.Member)))).ToList());
+            }
+            static bool Covers(List<LiteralKey> all, List<LiteralKey> some) => some.All(s => all.Any(a => a.Name == s.Name && a.Type == s.Type));
+            return shapes.Where((s, i) => !shapes.Where((o, j) => j != i && Covers(o, s) && (!Covers(s, o) || j < i)).Any()).ToList();
+        }
+
         /// <summary>Whether a literal builds (some values of) the type through a constructor with parameters.</summary>
         public bool ByConstructor => Candidates.Length > 0 && (!Parameterless || TakesReadOnly);
+
+        private static bool IsMarked(ConstructorCandidate c)
+        {
+            try { return c.Info.GetCustomAttributes(false).Any(a => a.GetType().Name == "JsonConstructorAttribute"); }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; } // an attribute that does not load
+        }
 
         private static bool Unbindable(ParameterInfo p)
         {
@@ -174,11 +231,14 @@ namespace Rql.Execution
 
         /// <summary>
         /// Constructors with arguments may acquire resources while a mutation is only planned (<c>new FileStream(path, mode)</c>),
-        /// so disposable types and the base class library's classes are never built by one, "$type" included.
+        /// so disposable types and the base class library's classes are never built by one, "$type" included; nor are delegates
+        /// (a constructor of a raw function pointer) and RQL's own types.
         /// </summary>
         private static bool Allowed(Type t)
         {
-            if (t.IsAbstract || t.IsInterface || t.IsByRefLike || t.ContainsGenericParameters || typeof(IDisposable).IsAssignableFrom(t)) return false;
+            if (t.IsAbstract || t.IsInterface || t.IsByRefLike || t.ContainsGenericParameters || typeof(Delegate).IsAssignableFrom(t)
+                || t.Assembly == typeof(Construction).Assembly || typeof(IDisposable).IsAssignableFrom(t)
+                || t.GetInterfaces().Any(i => i.FullName == "System.IAsyncDisposable")) return false;
             if (t.IsValueType || (t.IsGenericType && t.FullName!.StartsWith("System.Tuple`", StringComparison.Ordinal))) return true;
             var asm = t.Assembly;
             if (asm == typeof(object).Assembly) return false;

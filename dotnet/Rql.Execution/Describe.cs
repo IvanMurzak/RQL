@@ -58,8 +58,7 @@ namespace Rql.Execution
             }
             o["members"] = members;
             // How an object literal builds a type that has no settable form: its constructors (spec §4.5).
-            if (showWritable && (info.IsObject || info.IsStruct) && info.Construction.ByConstructor
-                && new RqlKernel(model, engine.Mutations).KindOf(t) == LiteralKind.Value)
+            if (showWritable && engine.BuiltByConstructor(info, out _))
                 o["constructors"] = new JsonArray(info.Construction.Candidates.Select(c => (JsonNode)JsonValue.Create(c.Signature(model))!).ToArray());
             if (info.Callable.Count > 0)
                 o["methods"] = new JsonArray(info.Callable.Select(mi =>
@@ -69,9 +68,10 @@ namespace Rql.Execution
 
         /// <summary>
         /// All types statically reachable from the given roots through member types, element types and
-        /// concrete subclasses defined in the same assembly (polymorphic collections).
+        /// concrete subclasses defined in the same assembly (polymorphic collections); with <paramref name="parameters"/> the
+        /// parameters of the constructors literals bind too.
         /// </summary>
-        public static List<Type> Reachable(TypeModel model, IEnumerable<Type> roots, int max = 200)
+        public static List<Type> Reachable(TypeModel model, IEnumerable<Type> roots, int max = 200, bool parameters = false)
         {
             var result = new List<Type>();
             var seen = new HashSet<Type>();
@@ -91,6 +91,8 @@ namespace Rql.Execution
                 if (info.Kind == TypeKind.Scalar || t == typeof(object)) continue;
                 result.Add(t);
                 foreach (var m in info.Members) queue.Enqueue(m.Type);
+                if (parameters && info.Construction.ByConstructor)
+                    foreach (var p in info.Construction.Candidates.SelectMany(c => c.Parameters).Where(p => p.Nameable)) queue.Enqueue(p.Type);
                 if (info.Kind == TypeKind.Object)
                 {
                     foreach (var sub in TypeModel.LoadableTypes(t.Assembly))

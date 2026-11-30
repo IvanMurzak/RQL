@@ -430,12 +430,188 @@ namespace Rql.Tests
             foreach (var t in new[] { typeof(Cell), typeof(Vec), typeof(FileInfo), typeof(Shape) }) Assert.DoesNotContain("constructors", AgentFormat.TypeSchema(e, t));
             e.Mutations.Enabled = false;
             Assert.DoesNotContain("constructors", AgentFormat.TypeSchema(e, typeof(CtorOnly)));
-            string Keys(Type t) => string.Join(", ", e.Types.Info(t).LiteralKeys.Select(k => k.Name + " " + TypeModel.FriendlyName(k.Type) + (k.Parameter != null ? "*" : "")));
+            Assert.DoesNotContain("constructors", AgentFormat.TypeSchema(e, typeof(MyDelegate)));
+        }
+
+        [Fact]
+        public void LiteralShapesListKeysThatGoTogether()
+        {
+            var e = Engine();
+            string Keys(Type t) => string.Join(" or ", e.LiteralShapes(t).Select(s => string.Join(", ", s.Select(k => k.Name + " " + TypeModel.FriendlyName(k.Type) + (k.Parameter != null ? "*" : "")))));
             Assert.Equal("Position Vec*, Label string", Keys(typeof(CtorOnly)));
             Assert.Equal("Min int*, Max int*", Keys(typeof(Span)));
-            Assert.Equal("Seed int*, Name string", Keys(typeof(Optional)));
+            Assert.Equal("Min int*, Max int*", Keys(typeof(Span?)));
+            Assert.Equal("Seed int*, Name string*", Keys(typeof(Optional)));
             Assert.Equal("secret int*", Keys(typeof(Loose)));
             Assert.Equal("x float, y float, z float", Keys(typeof(Vec)));
+            Assert.Equal("A int*, C string*, d bool*, Used string, B int", Keys(typeof(Several)));
+            Assert.Equal("value int* or value double* or value string*", Keys(typeof(Tied)));
+            Assert.Equal("", Keys(typeof(List<int>)));
+            foreach (var kind in new[] { LiteralKind.Engine, LiteralKind.Instanced })
+            {
+                e.Mutations.LiteralKindOf = t => kind;
+                Assert.Equal(kind == LiteralKind.Engine ? "" : "Label string", Keys(typeof(CtorOnly)));
+                Assert.DoesNotContain("constructors", AgentFormat.TypeSchema(e, typeof(CtorOnly)));
+            }
+        }
+
+        [Fact]
+        public void SchemasIncludeParameterTypes()
+        {
+            var e = Engine();
+            e.AddSource("holder", () => new PartHolder());
+            Assert.Contains(e.DescribeTypes(), d => d["name"]!.GetValue<string>() == nameof(Extra));
+            e.Mutations.Enabled = false;
+            Assert.DoesNotContain(e.DescribeTypes(), d => d["name"]!.GetValue<string>() == nameof(Extra));
+        }
+
+        public class Extra { public int N { get; set; } }
+        public class NeedsExtra { private readonly Extra _e; public NeedsExtra(Extra extra) { _e = extra; } }
+        public class PartHolder { public NeedsExtra? Needs { get; set; } }
+
+        public delegate void MyDelegate(int a);
+        public class Pointers { public IntPtr Ptr => new IntPtr(0x1234); public int Id => 1; public MyDelegate? Last; [RqlCallable] public void Run(MyDelegate a) { } }
+        public class PointerHolder { public PointerHolder(IntPtr handle, nint size = 5) { Size = size; } public nint Size { get; } }
+
+        [Fact]
+        public void DelegatesAndNativePointersAreNeverBuilt()
+        {
+            var e = Engine();
+            e.AddSource("h", () => new Pointers());
+            foreach (var arg in new[] { "{method: Ptr}", "{}" })
+                Assert.Contains("cannot construct MyDelegate", e.Execute("h | call Run(" + arg + ")", null, new QueryOptions { AllowMutation = true, DryRun = true }).Diagnostics[0].Message);
+            Assert.Equal((nint)5, Build<PointerHolder>("{}").Size);
+            Assert.StartsWith("no parameter or member 'handle'", Fails<PointerHolder>("{handle: 1}"));
+        }
+
+        public class Live { public int Id => 7; public float Speed { get; set; } }
+        public struct Handle { public Handle(Live owner) { Owner = owner; } public Live? Owner { get; } public float Speed { get => Owner!.Speed; set => Owner!.Speed = value; } }
+        public class HandleAdapter : RqlTypeAdapter<Handle> { protected override void Members(MemberTable<Handle> m) => m.WritesThrough(); }
+
+        [Fact]
+        public void HandlesAreNotBoundToLiveObjects()
+        {
+            Assert.Equal("member 'Owner' of Handle is read-only", Fails<Handle>("{Owner: null, Speed: 9}", e => e.AddAdapter(new HandleAdapter())));
+        }
+
+        public class Priv { public Priv(int secret, int kept, int plain) { this.secret = secret; this.kept = kept; hp = plain; } [RqlIgnore] private int secret; [RqlReadOnly] private int kept; private int hp; public int Plain => hp + secret + kept; }
+        public class Twin { public int owner; [RqlIgnore] public int Owner; public Twin(int Owner) { this.Owner = Owner; } }
+        public class Serialized { private int hp; public Serialized(int hp) { this.hp = hp; } public int Read() => hp; }
+        public class SerializedAdapter : RqlTypeAdapter<Serialized>
+        {
+            protected override void Members(MemberTable<Serialized> m) { m.Untyped.IncludeFields(f => true); m.Hide("hp"); }
+        }
+        public class AsyncResource : IAsyncDisposable { public AsyncResource(string path) { } public System.Threading.Tasks.ValueTask DisposeAsync() => default; }
+
+        [Fact]
+        public void HiddenMembersOfAnyVisibilityStayHidden()
+        {
+            foreach (var key in new[] { "secret", "Secret", "kept" }) Assert.StartsWith("no parameter or member", Fails<Priv>("{" + key + ": 5}"));
+            Assert.Equal(5, Build<Priv>("{plain: 5}").Plain);
+            Assert.StartsWith("no parameter or member", Fails<Twin>("{Other: 5}"));
+            Assert.Equal((5, 0), (Build<Twin>("{Owner: 5}").owner, Build<Twin>("{Owner: 5}").Owner)); // the visible `owner`, assigned
+            Assert.Equal(5, Build<Serialized>("{hp: 5}").Read());
+            Assert.StartsWith("no parameter or member", Fails<Serialized>("{hp: 5}", e => e.AddAdapter(new SerializedAdapter())));
+            Assert.StartsWith("cannot construct", Fails<AsyncResource>("{path: \"a\"}"));
+        }
+
+        public class InCopy { public InCopy(in InCopy other) { } public InCopy(int x) { X = x; } public int X { get; } }
+        public class Entity { public Entity() { } public Entity(int id) { Id = id; } public int Id { get; set; } }
+
+        [Fact]
+        public void CopyConstructorsByReferenceAndIdentity()
+        {
+            Assert.Equal(0, Build<InCopy>("{}").X);
+            Assert.Equal(4, Build<Entity>("{Id: 4}").Id); // a new object's identity is chosen, not changed
+        }
+
+        public class Anchor : IEnumerable<int> { public int Id => 1; public IEnumerator<int> GetEnumerator() { yield return 1; } System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator(); }
+        public class Follow { public Follow(Anchor target) { Used = "anchor"; } public Follow(Vec target) { Used = "vec"; } public string Used { get; } }
+        public class Scenery { public int Id => 1; public Anchor Anchor { get; } = new Anchor(); public Follow? F { get; set; } }
+
+        [Fact]
+        public void TiesAreBrokenByTheValuesKind()
+        {
+            var s = new Scenery();
+            var e = Engine();
+            e.AddSource("s", () => s);
+            var r = e.Execute("s | set F = {target: Anchor}", null, new QueryOptions { AllowMutation = true });
+            Assert.True(r.Ok, string.Join("; ", r.Diagnostics.Select(d => d.Message)));
+            Assert.Equal("anchor", s.F!.Used);
+            Assert.Equal("anchor", Build<Follow>("{target: null}").Used);
+            Assert.Equal("vec", Build<Follow>("{target: {x: 1}}").Used);
+            Assert.StartsWith("the keys fit 2", Fails<Follow>("{}"));
+        }
+
+        public class AdapterFactory : RqlTypeAdapter<CtorOnly>
+        {
+            public override object? CreateForLiteral(Type type, object? outer) => new CtorOnly(new Vec { x = 3 });
+        }
+
+        [Fact]
+        public void AdapterFactoriesShowNoConstructors()
+        {
+            var e = Engine();
+            e.AddAdapter(new AdapterFactory());
+            Assert.DoesNotContain("constructors", AgentFormat.TypeSchema(e, typeof(CtorOnly)));
+            Assert.Equal(new[] { "Label" }, e.LiteralShapes(typeof(CtorOnly)).Single().Select(k => k.Name));
+        }
+
+        public class InnerHolder { public int Id => 1; public Inst? I { get; set; } public StructHolder S { get; set; } }
+        public class Inst { public Inst(int a) { A = a; } public int A { get; } }
+        public class Sub { }
+        public readonly struct StructHolder { public StructHolder(Sub? sub) { Sub = sub; } public Sub? Sub { get; } }
+
+        [Fact]
+        public void InstancedTypesAndOuters()
+        {
+            var h = new InnerHolder();
+            object? outerSeen = null;
+            var e = Engine();
+            e.AddSource("h", () => h);
+            e.Mutations.LiteralKindOf = t => t == typeof(Inst) || t == typeof(Sub) ? LiteralKind.Instanced : (LiteralKind?)null;
+            e.Mutations.CreateForLiteral = (t, outer) => { if (t != typeof(Sub)) return null; outerSeen = outer; return new Sub(); };
+            var mutate = new QueryOptions { AllowMutation = true };
+            Assert.Contains("cannot construct Inst", e.Execute("h | set I = {A: 1}", null, mutate).Diagnostics[0].Message);
+            Assert.True(e.Execute("h | set S = {Sub: {}}", null, mutate).Ok);
+            Assert.Same(h, outerSeen); // a struct passes its own outer on
+        }
+
+        public class Calls
+        {
+            public int Id => 1;
+            [RqlCallable] public string Tag(CtorOnly? only = null, string label = "d") => (only != null ? "only " : "none ") + label;
+            [RqlCallable] public string Def(CtorOnly? only = null) => only != null ? "only" : "none";
+            [RqlCallable] public string Pick(CtorOnly only) => "only";
+            [RqlCallable] public string Pick(Entity entity, int n = 0) => "entity " + entity.Id;
+            [RqlCallable] public string One(CtorOnly only) => only.Label;
+        }
+
+        [Theory]
+        [InlineData("Tag({label: \"x\"})", "none x")]
+        [InlineData("Def({})", "none")]
+        [InlineData("Pick({})", "entity 0")]
+        [InlineData("Pick({Position: {x: 1}})", "only")]
+        [InlineData("Tag({Position: {x: 1}})", "only d")]
+        [InlineData("One({Label: \"l\"})", "l")]
+        [InlineData("One({only: {Label: \"l\"}})", "l")]
+        public void CallsThatResolvedBeforeResolveTheSameWay(string call, string expected)
+        {
+            var e = Engine();
+            e.AddSource("c", () => new Calls());
+            var r = e.Execute("c | call " + call, null, new QueryOptions { AllowMutation = true });
+            Assert.True(r.Ok, string.Join("; ", r.Diagnostics.Select(d => d.Message)));
+            Assert.Equal(expected, r.Rows![0][2]!.GetValue<string>());
+        }
+
+        public class BadAttribute : Attribute { public BadAttribute() { throw new InvalidOperationException("boom"); } }
+        public class BadlyMarked { public BadlyMarked() { } [Bad] public BadlyMarked(int a) { A = a; } public int A { get; } public int B { get; set; } }
+
+        [Fact]
+        public void MetadataThatDoesNotLoadIsIgnored()
+        {
+            Assert.Equal(2, Build<BadlyMarked>("{B: 2}").B);
+            Assert.Equal(3, Build<BadlyMarked>("{A: 3}").A);
         }
     }
 }

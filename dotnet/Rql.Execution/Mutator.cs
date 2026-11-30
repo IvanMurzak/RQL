@@ -709,6 +709,16 @@ namespace Rql.Execution
         /// <param name="outer">The call's target: instanced object literals among the arguments are built for it (spec §4.5).</param>
         public static (CallableMethod? method, object?[]? args, string why, bool denied) Resolve(RqlKernel kernel, IReadOnlyList<CallableMethod> candidates, object?[] given, object? outer)
         {
+            // First without constructors that bind arguments; with them only when a literal needs one and nothing else fits.
+            (kernel.ConstructorsOff, kernel.ConstructorSkipped) = (true, false);
+            (CallableMethod? method, object?[]? args, string why, bool denied) r;
+            try { r = ResolveOnce(kernel, candidates, given, outer); }
+            finally { kernel.ConstructorsOff = false; }
+            return r.method == null && kernel.ConstructorSkipped ? ResolveOnce(kernel, candidates, given, outer) : r;
+        }
+
+        private static (CallableMethod? method, object?[]? args, string why, bool denied) ResolveOnce(RqlKernel kernel, IReadOnlyList<CallableMethod> candidates, object?[] given, object? outer)
+        {
             var misses = new List<Miss>();
             string? denied = null;
             // 1. Positional: in order, each candidate whose arity fits is checked without side effects; the first that passes
@@ -985,13 +995,17 @@ namespace Rql.Execution
             var ci = model.Info(concrete);
             // Only plain values: an instanced type's outer reaches factories, not constructors.
             bool byConstructor = kind == LiteralKind.Value && ByConstructor(ci, literal);
+            if (byConstructor && kernel.ConstructorsOff)
+            {
+                kernel.ConstructorSkipped = true;
+                byConstructor = false;
+            }
+            // In a probe, whether a factory answers is not known: what its value can be assigned passes as for any factory type,
+            // and so does what a constructor takes.
+            bool factory = probe && kernel.HasFactory(concrete);
             if (probe)
             {
-                if (kernel.HasFactory(concrete))
-                {
-                    // Whether the factory answers is known only when it runs: keys it can all assign pass as they always did.
-                    byConstructor &= !literal.Keys.All(k => k == "$type" || ci.Find(k)?.CanWrite == true);
-                }
+                if (factory) byConstructor &= !literal.Keys.All(k => k == "$type" || ci.Find(k)?.CanWrite == true);
                 else if (!byConstructor && !Instantiable(concrete, out why)) return false;
             }
             else
@@ -1011,8 +1025,11 @@ namespace Rql.Execution
             int[]? slots = null; // per key of the literal: its constructor parameter, or -1 for an assigned member
             if (byConstructor)
             {
-                if (!ChooseConstructor(kernel, ci, literal, out constructor, out slots, out why)) { depth = 1; return false; }
-                if (!ConstructBound(kernel, ci, literal, constructor!, slots!, probe, outer, out instance, out why, out depth)) return false;
+                if (!ChooseConstructor(kernel, ci, literal, out constructor, out slots, out why))
+                {
+                    if (!factory) { depth = 1; return false; }
+                }
+                else if (!ConstructBound(kernel, ci, literal, constructor!, slots!, probe, outer, out instance, out why, out depth)) return false;
             }
             // Values nested in an object literal belong to the object it builds; a struct passes its own outer on.
             var inner = ci.IsObject ? instance ?? ProbeOuter : outer;
@@ -1117,7 +1134,7 @@ namespace Rql.Execution
             }
             if (best.Count == 0)
             {
-                var assigned = info.LiteralKeys.Where(x => x.Parameter == null).Select(x => x.Name).ToList();
+                var assigned = info.Members.Where(m => m.CanWrite).Select(m => m.Name).ToList();
                 why = FailingKey(info, nearest!, nearestKey) + "; constructors: "+ Signatures(kernel.Types, info.Construction.Candidates) + (assigned.Count > 0 ? "; " + Suggest.MemberList(assigned) : "");
                 return false;
             }
@@ -1145,19 +1162,24 @@ namespace Rql.Execution
             int p = c.Find(key, m);
             if (p >= 0) return $"parameter '{c.Parameters[p].Name}' is named twice";
             if (m != null) return $"member '{m.Name}' of {info.ShortName} is read-only";
-            var close = Suggest.Closest(key, info.LiteralKeys.Select(x => x.Name).ToList(), 1);
+            var names = info.Construction.Candidates.SelectMany(x => x.Parameters).Where(x => x.Nameable).Select(x => x.Label)
+                .Concat(info.Members.Where(x => x.CanWrite).Select(x => x.Name)).Distinct().ToList();
+            var close = Suggest.Closest(key, names, 1);
             return $"no parameter or member '{key}' on {info.ShortName}" + (close.Count > 0 ? $" (did you mean '{close[0]}'?)" : "");
         }
 
         /// <summary>
         /// Breaks a tie of constructors by the values' own kinds only: a nested literal or list is not looked into (nested ties
-        /// would multiply), and it never fits a scalar.
+        /// would multiply): it fits by the parameter type's kind.
         /// </summary>
         private static bool MayTake(RqlKernel kernel, object? value, Type type)
         {
-            if (!(value is ObjectValue) && !(value is IEnumerable && !V.IsString(value))) return Convert(kernel, value, type, probe: true, null, out _, out _, out _);
+            if (type.IsInstanceOfType(value)) return true;
+            var of = value == null ? null : kernel.Types.Info(value.GetType());
+            bool literal = value is ObjectValue;
+            if (of == null || !(literal || of.IsList || of.IsMap)) return Convert(kernel, value, type, probe: true, null, out _, out _, out _);
             var info = kernel.Types.Info(Nullable.GetUnderlyingType(type) ?? type);
-            return (info.Kind != TypeKind.Scalar && info.Kind != TypeKind.Enum) || info.CoerceAdapters.Length > 0;
+            return info.CoerceAdapters.Length > 0 || (literal ? info.IsObject || info.IsStruct || info.IsMap : info.IsList || info.IsMap);
         }
 
         /// <summary>
