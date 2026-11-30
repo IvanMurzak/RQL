@@ -78,7 +78,7 @@ namespace Rql.Tests
             ("flags", () => Bits.A | Bits.B, "\"A, B\""), ("undefined enum", () => (Bits)64, "\"64\""), ("byte enum", () => Small.X, "\"X\""),
             ("jagged", () => new[] { new[] { 1, 2 }, new[] { 3 } }, "[[1,2],[3]]"), ("2-d", () => new[,] { { 1, 2 }, { 3, 4 } }, "[[1,2],[3,4]]"),
             ("3-d", () => new[,,] { { { 1 }, { 2 } } }, "[[[1],[2]]]"), ("empty 2-d", () => new int[2, 0], "[[],[]]"), ("non-zero based", () => Array.CreateInstance(typeof(int), new[] { 1, 2 }, new[] { 5, 5 }), "[[0,0]]"),
-            ("struct keys", () => new Dictionary<RecStruct, int> { [new RecStruct(1, 2)] = 3 }, "{\"RecStruct { X = 1, Y = 2 }\":3}"), ("enum keys", () => new Dictionary<Bits, int> { [Bits.A] = 3 }, "{\"A\":3}"),
+            ("struct keys", () => new Dictionary<RecStruct, int> { [new RecStruct(1, 2)] = 3 }, "{\"{\\\"X\\\":1,\\\"Y\\\":2}\":3}"), ("enum keys", () => new Dictionary<Bits, int> { [Bits.A] = 3 }, "{\"A\":3}"),
             ("object keys", () => new Dictionary<object, int> { [1] = 4, [new BadKey()] = 5 }, "{\"1\":4,\"BadKey\":5}"),
             ("HashSet", () => new HashSet<int> { 1, 2 }, "[1,2]"), ("Queue", () => new Queue<int>(new[] { 1, 2 }), "[1,2]"), ("LinkedList", () => new LinkedList<int>(new[] { 1 }), "[1]"),
             ("ImmutableArray", () => ImmutableArray.Create(1, 2), "[1,2]"), ("default ImmutableArray", () => default(ImmutableArray<int>), "{\"$error\":\"getter-threw\"}"),

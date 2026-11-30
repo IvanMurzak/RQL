@@ -7,6 +7,10 @@ using Xunit;
 
 namespace Rql.Tests
 {
+    /// <summary>Tests that change what is process-wide run alone: others see their model's cached metadata cleared.</summary>
+    [CollectionDefinition("process-wide kinds", DisableParallelization = true)]
+    public sealed class ProcessWideKinds { }
+
     /// <summary>Test helpers: values as exact JSON text, and a time limit for what must never hang.</summary>
     internal static class Shown
     {

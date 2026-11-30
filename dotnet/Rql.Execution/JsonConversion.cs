@@ -299,7 +299,7 @@ namespace Rql.Execution
             if (info.IsMap)
             {
                 var obj = new JsonObject();
-                foreach (var e in V.EnumerateMap(v, info)) obj[Compiler.ToText(((MapEntry)e!).Key)] = Of(model, ((MapEntry)e).Value, probe, depth + 1);
+                foreach (var e in V.EnumerateMap(v, info)) obj[Encoder.KeyOf(model, ((MapEntry)e!).Key)] = Of(model, ((MapEntry)e).Value, probe, depth + 1);
                 return obj;
             }
             if (info.IsList)
@@ -309,6 +309,26 @@ namespace Rql.Execution
                 return list;
             }
             throw Refused($"a {info.ShortName} is no JSON value"); // never by its members, which the host or its author may have hidden
+        }
+
+        /// <summary>JSON as the literal it is (spec §4.5).</summary>
+        public static object? Literal(JsonElement e)
+        {
+            switch (e.ValueKind)
+            {
+                case JsonValueKind.Object:
+                {
+                    var o = new ObjectValue();
+                    foreach (var p in e.EnumerateObject()) o[p.Name] = Literal(p.Value);
+                    return o;
+                }
+                case JsonValueKind.Array: return e.EnumerateArray().Select(Literal).ToList();
+                case JsonValueKind.String: return e.GetString();
+                case JsonValueKind.Number: return e.TryGetDouble(out var d) && !double.IsInfinity(d) ? PlanCodec.ExactNumber(e.GetRawText(), d) ?? d : (object?)e.GetRawText();
+                case JsonValueKind.True: return true;
+                case JsonValueKind.False: return false;
+                default: return null;
+            }
         }
 
         private static RqlException Refused(string why) => new RqlException("coercion-failed", why);

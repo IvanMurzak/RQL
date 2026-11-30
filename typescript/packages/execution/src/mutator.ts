@@ -1068,6 +1068,7 @@ function parseKey(key: unknown, keyType: TypeRef): unknown {
     if (Number.isNaN(n) || (kt === 'int' && !Number.isInteger(n))) return undefined;
     return n;
   }
+  if (kt === 'bool') return key === true || key === 'true' ? true : key === false || key === 'false' ? false : undefined;
   if (kt instanceof EnumType) {
     const ev = key instanceof EnumValue ? key : typeof key === 'number' ? kt.wrap(key) : typeof key === 'string' ? kt.parse(key) : undefined;
     return ev !== undefined && ev.type === kt ? ev.value : undefined;

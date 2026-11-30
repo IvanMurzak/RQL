@@ -10,6 +10,7 @@ using Xunit;
 namespace Rql.Tests
 {
     /// <summary>Spec §1.1 "Enumerable objects" and §3 (ADR-0016): which enumerable types are objects, which members exist and how they are read.</summary>
+    [Collection("process-wide kinds")] // TreatAsObject clears every model
     public class TypeShapeTests
     {
         public abstract class Items : IEnumerable<int>

@@ -393,6 +393,7 @@ namespace Rql.Execution
                 }
                 case TypeKind.Struct:
                 {
+                    if (info.InlineLength > 0) return Charged(JsonValue.Create(info.FriendlyName)); // a list this runtime cannot read
                     if (depth > (_full ? _expand : TightStructs)) return Charged(JsonValue.Create("…"));
                     Charge(2);
                     var obj = new JsonObject();
@@ -672,10 +673,34 @@ namespace Rql.Execution
                     if (json is JsonValue n && n.GetValueKind() == JsonValueKind.Number) return n.ToJsonString();
                     if (json != null && !(key is Enum)) return TypeModel.FriendlyName(key.GetType()); // no text: never its own members'
                 }
-                return Compiler.ToText(key);
+                return key == null || TypeModel.IsScalarType(key.GetType()) ? Compiler.ToText(key) : CompositeKey(key);
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { return TypeModel.FriendlyName(key!.GetType()); }
         }
+
+        /// <summary>
+        /// A key that is no scalar, as a key of a literal names it (<see cref="Coerce.TryKey"/>): the text its adapter shows, an object's
+        /// <c>$ref</c> (unless its own text says what it is), a struct's members as JSON.
+        /// </summary>
+        private string CompositeKey(object key)
+        {
+            var info = _x.Types.Info(key.GetType());
+            var shown = Adapted(key, info, 1);
+            if (shown is JsonValue v) return v.TryGetValue<string>(out var s) ? s : v.ToJsonString();
+            if (shown != null) return shown["$ref"] is JsonValue r ? r.ToString() : shown.ToJsonString(KeyJson);
+            if (info.IsContent && Content.TextOf(key, _x.MaxOutputBytes) is string text) return text;
+            if (info.IsObject && !info.IsReflection)
+                return info.HasHostIdentity || info.IdMember != null || key.GetType().GetMethod("ToString", Type.EmptyTypes)?.DeclaringType == typeof(object) ? _x.Engine.RefOf(key) : Compiler.ToText(key);
+            if (info.IsStruct && info.ImplicitMembers.Count > 0) return Encode(key, 1)!.ToJsonString(KeyJson);
+            return Compiler.ToText(key);
+        }
+
+        // Keys are read, not embedded in HTML.
+        private static readonly JsonSerializerOptions KeyJson = new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+        /// <summary>The text of a map's key where no encoder is at hand.</summary>
+        internal static string KeyOf(TypeModel model, object? key) =>
+            key == null || TypeModel.IsScalarType(key.GetType()) || !(Exec.Running is Exec x) || !ReferenceEquals(x.Types, model) ? Compiler.ToText(key) : new Encoder(x).KeyText(key);
 
         public JsonObject Summary(object o, TypeInfo info)
         {

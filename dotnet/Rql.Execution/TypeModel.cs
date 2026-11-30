@@ -243,6 +243,8 @@ namespace Rql.Execution
         public Type? ElementType { get; internal set; }
         public Type? KeyType { get; internal set; }
         internal Func<object, int>? CountGetter { get; set; }
+        /// <summary>The elements of an inline array, which is a list where the runtime can read them; 0: no inline array.</summary>
+        internal int InlineLength { get; set; }
         /// <summary>One of reflection's own types (<see cref="TypeModel.IsReflectionType"/>).</summary>
         internal bool IsReflection { get; set; }
         /// <summary>An array, <c>List&lt;T&gt;</c>, <c>HashSet&lt;T&gt;</c> or <c>Dictionary&lt;K, V&gt;</c>: finite, and reading it runs no code of the host.</summary>
@@ -645,6 +647,18 @@ namespace Rql.Execution
             if (t.IsEnum) { info.Kind = TypeKind.Enum; return info; }
             if (IsScalarType(t)) { info.Kind = TypeKind.Scalar; return info; }
             info.IsContent = Content.Is(t);
+
+            if (InlineArrays.Length(t) is int length && length > 0 && !Construction.IsByRefLike(t))
+            {
+                info.InlineLength = length;
+                if (InlineArrays.IsReadable(t))
+                {
+                    info.Kind = TypeKind.List;
+                    info.ElementType = InlineArrays.Element(t);
+                    info.CountGetter = _ => length;
+                    return info;
+                }
+            }
 
             // An enumerable type may still be an object (Unity's Transform enumerates its children).
             bool asObject = !typeof(IEnumerable).IsAssignableFrom(t) || IsObjectKind(t);
@@ -1074,6 +1088,7 @@ namespace Rql.Execution
             // Virtual maps read like any other string-keyed map in schemas (spec §13).
             if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(VirtualMap<>))
                 return "Dictionary<string, " + Friendly(t.GetGenericArguments()[0], leaf) + ">";
+            if (InlineArrays.Length(t) is int n && n > 0 && !Construction.IsByRefLike(t)) return Friendly(InlineArrays.Element(t), leaf) + "[" + n + "]";
             if (t.IsGenericType)
                 return ShortName(t) + "<" + string.Join(", ", t.GetGenericArguments().Select(g => Friendly(g, leaf))) + ">";
             return leaf(t);

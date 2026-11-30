@@ -349,7 +349,7 @@ namespace Rql.Execution
 
         private static object? MapLookupRaw(Exec x, object map, TypeInfo info, object? key, MemberSite? site)
         {
-            if (!TryCoerceKey(key, info.KeyType, out var k, x.Types))
+            if (!Coerce.TryKey(x.Kernel, key, info.KeyType, out var k))
             {
                 if (site != null) site.Misses++;
                 return Missing.Value;
@@ -388,6 +388,7 @@ namespace Rql.Execution
         {
             result = key;
             if (keyType == null || key == null || keyType.IsInstanceOfType(key)) return true;
+            keyType = Nullable.GetUnderlyingType(keyType) ?? keyType;
             // An integer by its own value (spec §1.1), from a number or the digits a map's keys are shown as.
             if (!keyType.IsEnum && (V.IsNumericType(keyType) || V.IsWideNumber(keyType)) && !V.IsHalf(keyType)
                 && (key is string digits ? BigInteger.TryParse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed) ? parsed : (BigInteger?)null : V.Integer(key)) is BigInteger whole)
@@ -403,24 +404,29 @@ namespace Rql.Execution
             }
             if (key is double d)
             {
+                if (IsIntegral(keyType)) return false; // 1.5 is no key of an integer
                 try { result = Convert.ChangeType(d, keyType, CultureInfo.InvariantCulture); return true; }
                 catch { return false; }
             }
             if (key is string s)
             {
                 if (V.TextExample(keyType) != null) return V.TryText(s, keyType, out result);
+                if (keyType == typeof(bool)) { result = s == "true"; return s == "true" || s == "false"; }
+                if (keyType == typeof(char)) { result = s.Length == 1 ? s[0] : (object?)null; return s.Length == 1; }
                 if (keyType.IsEnum && convert && model.Info(keyType).EntriesByText is { } entries && entries.TryGetValue(s, out result)) return true;
                 if (keyType.IsEnum && EnumNames.Resolve(keyType, s, model.AliasesOf(keyType), out result, out _) == EnumNames.Outcome.Found) return true;
                 if (keyType == typeof(decimal) && decimal.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var money)) { result = money; return true; }
-                if (V.IsNumericType(keyType) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var dv))
+                if ((V.IsNumericType(keyType) || V.IsHalf(keyType)) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var dv) && (Math.Floor(dv) == dv || !IsIntegral(keyType)))
                 {
-                    try { result = Convert.ChangeType(dv, keyType, CultureInfo.InvariantCulture); return true; } catch { return false; }
+                    try { result = V.IsHalf(keyType) ? V.ToHalf(dv) : Convert.ChangeType(dv, keyType, CultureInfo.InvariantCulture); return true; } catch { return false; }
                 }
                 // The text a converter writes the key as.
                 if (convert && model.Info(keyType).ReadConversion is JsonConversion c) return c.TryRead(model, s, keyType, out result, out _) && result != null;
             }
             return false;
         }
+
+        private static bool IsIntegral(Type t) => !t.IsEnum && V.IsNumericType(t) && t != typeof(double) && t != typeof(float) && t != typeof(decimal);
 
         internal static object? IndexAt(Exec x, object? v, long idx) => x.Types.Live(IndexAtRaw(v, idx));
 

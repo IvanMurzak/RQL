@@ -368,6 +368,10 @@ struct Traits<bool, void> {
     static Value get(TypeRegistry&, const bool& v) { return Value::boolean(v); }
     static void set(TypeRegistry&, bool& dst, const Value& v) { dst = v.as_bool(); }
     static bool key_from(TypeRegistry&, const Value& k, bool& out) {
+        if (k.is_string()) {  // as a key is shown
+            out = k.as_string() == "true";
+            return out || k.as_string() == "false";
+        }
         if (!k.is_number() && !k.is_bool()) return false;
         out = k.is_bool() ? k.as_bool() : k.as_number() != 0;
         return true;

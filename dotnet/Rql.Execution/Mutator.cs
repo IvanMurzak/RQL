@@ -464,7 +464,7 @@ namespace Rql.Execution
                     foreach (var de in V.Entries(existing))
                         if (de.Key is string dk && string.Equals(dk, ks, StringComparison.OrdinalIgnoreCase)) { key = dk; break; }
                 }
-                if (key == null || !Compiler.TryCoerceKey(key, info.KeyType, out var k, _x.Types) || k == null)
+                if (key == null || !Coerce.TryKey(_x.Kernel, key, info.KeyType, out var k) || k == null)
                     throw new RqlException("coercion-failed", $"invalid map key in '{label}'");
                 var entryType = container is IVirtualMap vm && k is string sk ? vm.EntryType(sk) : null;
                 return new MapSlot(k, entryType ?? info.ElementType ?? typeof(object));
@@ -993,7 +993,7 @@ namespace Rql.Execution
                 // A key's converter is run neither while a value is only checked nor before every overload without it was tried.
                 bool converted = model.Info(keyType).ReadConversion != null && kernel.KindOf(keyType) != LiteralKind.Engine;
                 bool convert = converted && !probe && (!kernel.ConversionsOff || keyType.IsEnum);
-                if (kernel.ConversionsOff && literal.Count > 0 && ((converted && !keyType.IsEnum) || V.TextExample(keyType) != null || V.IsWideNumber(keyType)))
+                if (kernel.ConversionsOff && literal.Count > 0 && ((converted && !keyType.IsEnum) || V.TextExample(keyType) != null || V.IsWideNumber(keyType) || HasNoKeyText(model, keyType)))
                 {
                     kernel.ConversionSkipped = true;
                     why = $"invalid key '{literal.Keys.First()}' for {TypeModel.FriendlyName(target)}";
@@ -1002,7 +1002,7 @@ namespace Rql.Execution
                 }
                 foreach (var kv in literal)
                 {
-                    if (!Compiler.TryCoerceKey(kv.Key, keyType, out var key, kernel.Types, convert) || key == null)
+                    if (!TryKey(kernel, kv.Key, keyType, out var key, probe, convert, outer) || (key == null && !probe))
                     {
                         if (converted && probe && !kernel.ConversionsOff) key = kv.Key; // its converter may take it
                         else { kernel.ConversionSkipped |= converted; why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}"; depth = 1; return false; }
@@ -1014,7 +1014,7 @@ namespace Rql.Execution
                 result = map;
                 return true;
             }
-            if (info.Kind != TypeKind.Object && info.Kind != TypeKind.Struct) { why = $"an object literal cannot become {TypeModel.FriendlyName(target)}"; return false; }
+            if ((info.Kind != TypeKind.Object && info.Kind != TypeKind.Struct) || info.InlineLength > 0) { why = $"an object literal cannot become {TypeModel.FriendlyName(target)}"; return false; }
 
             var concrete = target;
             var discriminators = info.Discriminators;
@@ -1362,6 +1362,48 @@ namespace Rql.Execution
         internal static bool Nested(RqlKernel kernel, object? v, Type target, out object? result, out string why, object? outer, bool probe) =>
             Convert(kernel, v, target, probe, outer, out result, out why, out _);
 
+        // Keys of these types came from no text before: an overload that fits without them wins.
+        private static bool HasNoKeyText(TypeModel model, Type keyType)
+        {
+            var t = Nullable.GetUnderlyingType(keyType) ?? keyType;
+            return t == typeof(bool) || t == typeof(char) || V.IsHalf(t) || (t != typeof(object) && !TypeModel.IsScalarType(t) && model.Info(t).ReadConversion == null);
+        }
+
+        /// <summary>
+        /// A map's key from what names it (spec §3, §8): a scalar from its text or number; an object from its <c>$ref</c>; a value
+        /// of another type from the text an adapter (or the host's text coercion) reads, or from its members as JSON.
+        /// </summary>
+        internal static bool TryKey(RqlKernel kernel, object? key, Type? keyType, out object? result, bool probe = false, bool convert = true, object? outer = null)
+        {
+            if (Compiler.TryCoerceKey(key, keyType, out result, kernel.Types, convert)) return true;
+            result = null;
+            if (!(key is string text) || TypeModel.IsScalarType(keyType!)) return false;
+            var type = Nullable.GetUnderlyingType(keyType!) ?? keyType!;
+            var info = kernel.Types.Info(type);
+            if (info.ReadConversion != null) return false; // its converter decided
+            if (info.IsObject && Exec.Running is Exec x && text.IndexOfAny(RefMarks) > 0 && x.Engine.ResolveRef(text, out _, x) is object found && type.IsInstanceOfType(found))
+            {
+                result = found;
+                return true;
+            }
+            if (Convert(kernel, text, type, probe, outer, out result, out _, out _)) return true;
+            return Literal(text) is object literal && Convert(kernel, literal, type, probe, outer, out result, out _, out _);
+        }
+
+        private static readonly char[] RefMarks = { '#', '@' };
+
+        /// <summary>A key that is the JSON of a value's members, as a literal; null: it is none.</summary>
+        private static object? Literal(string text)
+        {
+            if (text.Length < 2 || (text[0] != '{' && text[0] != '[')) return null;
+            try
+            {
+                using var json = System.Text.Json.JsonDocument.Parse(text);
+                return JsonForm.Literal(json.RootElement);
+            }
+            catch (System.Text.Json.JsonException) { return null; }
+        }
+
         /// <summary>A literal as a JSON value, a text buffer or a memory (spec §8).</summary>
         private static bool ToContent(RqlKernel kernel, object? v, Type target, bool probe, object? outer, out object? result, out string why, out int depth)
         {
@@ -1621,6 +1663,13 @@ namespace Rql.Execution
                 {
                     if (!Convert(kernel, el, elem, probe, outer, out var ce, out var w, out var d)) { why = $"[{items.Count}]: " + w; depth = d + 1; return false; }
                     items.Add(ce);
+                }
+                if (info.InlineLength > 0)
+                {
+                    if (items.Count != info.InlineLength) { why = $"expected {info.InlineLength} elements, got {items.Count}"; return false; }
+                    if (probe) return true;
+                    InlineArrays.Write(result = InlineArrays.Make(target), items.ToArray());
+                    return true;
                 }
                 if (probe)
                 {

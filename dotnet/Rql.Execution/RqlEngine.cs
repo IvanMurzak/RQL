@@ -1272,7 +1272,7 @@ namespace Rql.Execution
 
         public PathNode Member(string name) => new PathNode(this, "." + name);
         public PathNode At(long i) => new PathNode(this, "[" + i.ToString(CultureInfo.InvariantCulture) + "]");
-        public PathNode Key(object? key) => new PathNode(this, "[" + ((key as string ?? V.ScalarText(key)) is string s ? "\"" + s.Replace("\"", "\\\"") + "\"" : Convert.ToString(key, CultureInfo.InvariantCulture)) + "]");
+        public PathNode Key(object? key) => new PathNode(this, "[" + ((key as string ?? V.ScalarText(key) ?? (key == null || TypeModel.IsScalarType(key.GetType()) || Exec.Running == null ? null : Encoder.KeyOf(Exec.Running.Types, key))) is string s ? "\"" + s.Replace("\"", "\\\"") + "\"" : Convert.ToString(key, CultureInfo.InvariantCulture)) + "]");
 
         public override string ToString()
         {

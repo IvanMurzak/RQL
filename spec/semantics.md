@@ -30,7 +30,7 @@ Every expression evaluates to one of:
 | `enum` | Runtime enum value; compares to strings by name (enum name resolution, §8) and to numbers by underlying value. |
 | `object` | A reference-like runtime object with identity. |
 | `struct` | A value type (e.g. `Vector3`); no identity. `==` compares two values of one type member by member, or through a type adapter (§4.1, §13); arithmetic is component-wise when a type adapter declares its components (§4.2); `distinct` / `group-by` key it by its members with numbers rounded for display (§5). |
-| `list` | Ordered collection (array, list, set, generic enumerable that is not a string, a map or an enumerable object, below). A multi-dimensional array is the list of its rows (arrays of one dimension less, read as copies; `set` replaces the whole array, an element of it is `readonly-member`). |
+| `list` | Ordered collection (array, list, set, generic enumerable that is not a string, a map or an enumerable object, below). A multi-dimensional array is the list of its rows (arrays of one dimension less, read as copies; `set` replaces the whole array, an element of it is `readonly-member`). An inline array (.NET `[InlineArray(n)]` struct) is the list of its n elements, written whole by a list of exactly n; a runtime that cannot read it shows its type and size (`"float[3]"`). |
 | `map` | Key→value collection (dictionary/map). |
 
 `missing`, `null` and `error` are distinct and MUST NOT be conflated.
@@ -117,7 +117,7 @@ If the source value is a `list` its elements become the item stream; a `map` yie
   Adapters can add a write-only virtual member (§13). A property that can be neither read nor written (set-only and made
   read-only) is no member.
 * **Maps** — `m.key` and `m["key"]` look up the key (string keys compare ordinally; for non-string
-  key types the key literal is coerced). A real member of the map type with that name (e.g.
+  key types the key literal is coerced, §8 "Map keys"). A real member of the map type with that name (e.g.
   `Count`) takes precedence for `.name` syntax; `["name"]` is always a key lookup. **An absent key reads as `null`**,
   not `missing`: a map's keys are data, not members, so `Props["mp"] == null`, `Props["mp"] is null` and
   `coalesce(Props["mp"], 0)` treat an object without the entry like one whose entry is null, and `where Props["mp"] != 5`
@@ -500,7 +500,7 @@ member). Objects with **neither** an identity member nor a display member are va
 members, where nested identified objects become summaries and collections become the string
 `"<Type>[<count>]"`; structs → object of their public members (nested structs up to depth 2, deeper →
 `"…"`); lists → JSON array of encoded values (max `budgets.maxListItems`, default 20, then a
-trailing string `"…+N"`); maps → JSON object (string keys) of encoded values with the same limit (then `"…": "+N"`). A list or map nested
+trailing string `"…+N"`); maps → JSON object of encoded values (a key's text is the one it is written by, §8 "Map keys") with the same limit (then `"…": "+N"`). A list or map nested
 inside itself (or nested more than 32 levels deep) encodes the repeated (or too deep) occurrence as the string `"…"`.
 `N` is the collection's own count when it states one, else the elements are counted within the budgets ("Reading
 collections", §10); where that does not reach the end (an endless or too long sequence) the number is unknown and the
@@ -747,6 +747,13 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   steps, and a lenient step never picks between two entries. **Host aliases**: a host MAY declare alias names for
   enum entries (an engine's display names, `"Fill"` for `HAlign_Fill`); they take part in steps 1 to 3 like entry
   names (not in step 4), encoding still uses the entry name.
+* **Map keys** have one text: the one results show (§6, and `$path`) is the one a literal and a path name the key by.
+  Scalars have their own text (`"true"`, `"1.5"`, enum names, the text scalars' forms; an integer key takes no fraction). A value whose type adapter encodes it
+  as text or a number has that (`"(1, 2, 3)"`), read back by the adapters' coercion; a key of another struct its members as
+  JSON (`"{\"X\":1,\"Y\":2}"`), read back as an object literal; an object its `$ref`, which resolves to that object. In .NET a class
+  with its own `ToString` and neither identity nor adapter is shown by that text, which names no key. A host's text coercion (below)
+  reads keys too. A text that is none of these is `coercion-failed` (`invalid key '…'`). Overload resolution tries maps with such keys
+  (booleans, characters, structs, objects) only when nothing else fits (above).
 * **Host text coercion**: a host MAY register a text coercion that converts a string written to a struct or object
   type that no type adapter coerces (an engine's own text form, `"(Minimum=(X=0.5,Y=0),Maximum=(X=0.5,Y=0))"`). It
   runs after the adapters and before the built-in rules, on every write coercion (`set`, `call` arguments, object

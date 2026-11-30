@@ -353,6 +353,7 @@ namespace Rql.Execution
         /// </summary>
         public static IEnumerable<object?> Iterate(object list) =>
             list is Array a && !IsPlain(a) ? Rows(a)
+            : !(list is IEnumerable) ? InlineArrays.Read(list)
             : !TypeModel.Get(list.GetType()).IsStored ? Guard(list, ((IEnumerable)list).GetEnumerator)
             // Reference-type lists are covariantly IEnumerable<object>: no wrapper allocation at all.
             : list as IEnumerable<object?> ?? IterateStored(list);
