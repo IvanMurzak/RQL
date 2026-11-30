@@ -490,5 +490,22 @@ namespace Rql.Tests
             Assert.False(e.TryConvertValue(5, typeof(Guarded), out _, out error));
             Assert.Contains("adapter", error);
         }
+    
+        // What the host's code threw is told, not how reflection reports it.
+        [Fact]
+        public void TheErrorIsWhatWasThrown()
+        {
+            var e = new RqlEngine();
+            e.AddAdapter(new Wrapped());
+            Assert.False(e.TryConvertValue("x", typeof(Bad), out _, out var error));
+            Assert.Equal("InvalidOperationException: why", error);
+            Assert.False(e.TryEvaluateValue("\"x\"", typeof(Bad), out _, out error));
+            Assert.Equal("InvalidOperationException: why", error);
+        }
+
+        private sealed class Wrapped : RqlTypeAdapter<Bad>
+        {
+            public override AdapterOutcome TryCoerce(object? value, Type target, RqlKernel kernel, out object? result, out string? reason) => throw new System.Reflection.TargetInvocationException(new InvalidOperationException("why"));
+        }
     }
 }

@@ -665,7 +665,7 @@ namespace Rql.Execution
             using var running = x.Run();
             try { raw = new Compiler(x).Compile(e)(x); }
             catch (RqlException ex) { error = ex.Message; return false; }
-            catch (Exception ex) when (!(ex is OutOfMemoryException)) { error = ex.GetType().Name + ": " + ex.Message; return false; }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { error = ThrewText(ex); return false; }
             if (raw is RqlError err) { error = err.Detail ?? err.Code; return false; }
             if (raw is Missing || raw is Unknown) { error = "the value is missing"; return false; }
             try
@@ -675,7 +675,7 @@ namespace Rql.Execution
                 return false;
             }
             catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
-            catch (Exception ex) when (V.Host(ex)) { value = null; error = ex.GetType().Name + ": " + ex.Message; return false; }
+            catch (Exception ex) when (V.Host(ex)) { value = null; error = ThrewText(ex); return false; }
         }
 
         /// <summary>The end of the reason when <see cref="TryEvaluateValue"/> refuses a value that names a destroyed object: such a text is no other value.</summary>
@@ -698,7 +698,14 @@ namespace Rql.Execution
             using var running = x.Run();
             try { return Coerce.TryTo(x.Kernel, raw, target, out value, out error); }
             catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
-            catch (Exception ex) when (V.Host(ex)) { value = null; error = ex.GetType().Name + ": " + ex.Message; return false; }
+            catch (Exception ex) when (V.Host(ex)) { value = null; error = ThrewText(ex); return false; }
+        }
+
+        // What the host's code threw, not how reflection reports it.
+        private static string ThrewText(Exception ex)
+        {
+            ex = ex.GetBaseException();
+            return ex.GetType().Name + ": " + ex.Message;
         }
 
         /// <summary>
