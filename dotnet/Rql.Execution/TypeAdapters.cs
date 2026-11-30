@@ -575,8 +575,7 @@ namespace Rql.Execution
     internal sealed class AdapterRegistry
     {
         private readonly List<RqlTypeAdapter> _adapters = new List<RqlTypeAdapter>();
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<Type, RqlTypeAdapter[]> _byType =
-            new System.Collections.Concurrent.ConcurrentDictionary<Type, RqlTypeAdapter[]>();
+        private readonly TypeCache<RqlTypeAdapter[]> _byType = new TypeCache<RqlTypeAdapter[]>();
 
         public bool Any => _adapters.Count > 0;
 

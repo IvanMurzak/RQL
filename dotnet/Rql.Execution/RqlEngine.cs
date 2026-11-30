@@ -430,7 +430,7 @@ namespace Rql.Execution
         // Every type each source has produced so far (by source name). Known names come from these types, not from the
         // current values: a source that is null right now (no selection, no open prefab) keeps the types it had, and the
         // reachability walk reruns only when a source shows a new type (spec §8 known names).
-        private readonly Dictionary<string, HashSet<Type>> _sourceTypes = new Dictionary<string, HashSet<Type>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, List<TypeRef>> _sourceTypes = new Dictionary<string, List<TypeRef>>(StringComparer.Ordinal);
         private int _knownVersion;
 
         private void InvalidateKnownMembers()
@@ -445,8 +445,11 @@ namespace Rql.Execution
             var t = value.GetType();
             lock (_sourceTypes)
             {
-                if (!_sourceTypes.TryGetValue(source, out var types)) _sourceTypes[source] = types = new HashSet<Type>();
-                if (types.Add(t)) InvalidateKnownMembers();
+                if (!_sourceTypes.TryGetValue(source, out var types)) _sourceTypes[source] = types = new List<TypeRef>();
+                if (types.Any(x => x.Type == t)) return;
+                types.RemoveAll(x => x.Type == null);
+                types.Add(new TypeRef(t));
+                InvalidateKnownMembers();
             }
         }
 
@@ -478,7 +481,7 @@ namespace Rql.Execution
                 {
                     if (s.DeclaredType != null) result.Add((s.Name, s.DeclaredType));
                     if (_sourceTypes.TryGetValue(s.Name, out var seen))
-                        foreach (var t in seen) if (t != s.DeclaredType) result.Add((s.Name, t));
+                        foreach (var t in seen.Select(x => x.Type)) if (t != null && t != s.DeclaredType) result.Add((s.Name, t));
                 }
             }
             return result;
@@ -488,7 +491,7 @@ namespace Rql.Execution
         private (HashSet<string> names, List<Type> types) Known()
         {
             lock (_sourceTypes)
-                if (_knownMembers != null && _knownTypes != null) return (_knownMembers, _knownTypes);
+                if (_knownMembers != null && _knownTypes != null) return (_knownMembers, _knownTypes.Select(t => t.Type!).Where(t => t != null).ToList());
             int version;
             lock (_sourceTypes) version = _knownVersion;
             var roots = SourceTypes().Select(st => st.type).Distinct().ToList();
@@ -505,12 +508,12 @@ namespace Rql.Execution
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { /* a type the model cannot describe adds no names */ }
             }
             lock (_sourceTypes)
-                if (version == _knownVersion) { _knownMembers = known; _knownTypes = reachable; } // changed meanwhile: walk again next time
+                if (version == _knownVersion) { _knownMembers = known; _knownTypes = reachable.Select(t => new TypeRef(t)).ToList(); } // changed meanwhile: walk again next time
             return (known, reachable);
         }
 
         // The reachable types the cached names came from (set and cleared together with _knownMembers).
-        private List<Type>? _knownTypes;
+        private List<TypeRef>? _knownTypes;
 
         /// <summary>
         /// Names of the known object types (statically reachable from what the sources produced) that have a member of this name,

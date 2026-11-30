@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
@@ -43,9 +44,9 @@ namespace Rql.Execution
         // ------------------------------------------------------------ finding
 
         // Base classes and interfaces are asked for every type that has them.
-        private static readonly ConditionalWeakTable<Type, JsonConversion?[]> Known = new ConditionalWeakTable<Type, JsonConversion?[]>();
+        private static readonly TypeCache<JsonConversion?[]> Known = new TypeCache<JsonConversion?[]>();
 
-        public static JsonConversion? OfType(Type type) => Known.GetValue(type, t => new[] { Find(t) })[0];
+        public static JsonConversion? OfType(Type type) => Known.GetOrAdd(type, t => new[] { Find(t) })[0];
 
         private static JsonConversion? Find(Type type)
         {
@@ -107,7 +108,7 @@ namespace Rql.Execution
             try
             {
                 if (_unusable != null) { why = $"{Text} cannot be run: {_unusable}"; return false; }
-                result = ((Holder)JsonSerializer.Deserialize(new JsonObject { ["v"] = json }, typeof(Holder), HolderOptions(Options(model)))!).Value;
+                result = ((Holder)JsonSerializer.Deserialize(new JsonObject { ["v"] = json }, typeof(Holder), HolderOptions(Options(model), model))!).Value;
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException))
             {
@@ -126,15 +127,16 @@ namespace Rql.Execution
             JsonSerializerOptions options;
             try { options = Options(model); }
             catch (Exception ex) when (V.Host(ex)) { throw new RqlException("getter-threw", $"{Text} does not write it: {Reason(ex)}"); }
-            return Write(options, value);
+            return Write(options, value, model);
         }
 
-        public JsonElement Write(JsonSerializerOptions options, object value)
+        /// <param name="model">The model whose options they are; null: the caller's own.</param>
+        public JsonElement Write(JsonSerializerOptions options, object value, TypeModel? model = null)
         {
             if (_unusable != null) throw new RqlException("getter-threw", $"{Text} cannot be run: {_unusable}");
             try
             {
-                var json = JsonSerializer.SerializeToElement(new Holder { Value = value }, HolderOptions(options)).GetProperty("v");
+                var json = JsonSerializer.SerializeToElement(new Holder { Value = value }, HolderOptions(options, model)).GetProperty("v");
                 Check(json);
                 return json;
             }
@@ -170,25 +172,32 @@ namespace Rql.Execution
 
         private sealed class Holder { public object? Value; }
 
-        private readonly ConditionalWeakTable<JsonSerializerOptions, Copied> _options = new ConditionalWeakTable<JsonSerializerOptions, Copied>();
-
         /// <summary>A copy of options with this converter's holder, and what it was made of: options may change until the serializer itself used them.</summary>
-        private sealed class Copied
+        internal sealed class Copied
         {
-            public Copied(JsonSerializerOptions options, object?[] of) { Options = options; Of = of; }
-            public readonly JsonSerializerOptions Options;
+            public Copied(JsonSerializerOptions from, JsonSerializerOptions options, object?[] of) { From = from; Options = options; Of = of; }
+            public readonly JsonSerializerOptions From, Options;
             public readonly object?[] Of;
         }
 
-        private JsonSerializerOptions HolderOptions(JsonSerializerOptions options)
+        // A member's converter may be of a context that is unloaded before its type: double in a plugin's class.
+        private Type Owner => (_attribute?.ConverterType ?? _attribute?.GetType()) is Type converter && Collectible.IsForeign(converter) ? converter : Type;
+
+        // The last copy for a caller's own options. Weak: the options are the caller's, a conversion may live as long as RQL.
+        private WeakReference<Copied>? _last;
+
+        private JsonSerializerOptions HolderOptions(JsonSerializerOptions options, TypeModel? model)
         {
-            if (_options.TryGetValue(options, out var known) && (options.IsReadOnly || known.Of.SequenceEqual(Contents(options)))) return known.Options;
-            var made = new Copied(Copy(options), Contents(options));
-            lock (_options)
-            {
-                _options.Remove(options);
-                _options.Add(options, made);
-            }
+            // A model's options live as long as it does; its copies are kept there, per type (never by the options, which may be
+            // the process's own and outlive every converter).
+            var copies = model?.ConverterOptions.GetOrAdd(Owner, _ => new ConcurrentDictionary<JsonConversion, Copied>());
+            Copied? known = null;
+            if (copies != null) copies.TryGetValue(this, out known);
+            else _last?.TryGetTarget(out known);
+            if (known != null && ReferenceEquals(known.From, options) && (options.IsReadOnly || known.Of.SequenceEqual(Contents(options)))) return known.Options;
+            var made = new Copied(options, Copy(options), Contents(options));
+            if (copies != null) copies[this] = made;
+            else _last = new WeakReference<Copied>(made);
             return made.Options;
         }
 
@@ -232,6 +241,11 @@ namespace Rql.Execution
             public JsonTypeInfo? GetTypeInfo(Type type, JsonSerializerOptions options)
             {
                 var (converter, converted) = _conversion.Make();
+#if NET5_0_OR_GREATER
+                // The serializer keeps what it finds by reflection in process-wide caches, which would keep a collectible context alive.
+                // A type with a converter of its own needs none of it.
+                if (type == converted && _conversion._ofType && (Collectible.Is(type) || Collectible.Is(converter.GetType())) && ValueInfo(type, converter, options) is JsonTypeInfo own) return own;
+#endif
                 // Generated metadata may not have the type; its converter needs none.
                 if (type != typeof(Holder)) return _next.GetTypeInfo(type, options) ?? (type == converted ? Default.TypeInfoResolver!.GetTypeInfo(type, options) : null);
                 var info = JsonTypeInfo.CreateJsonTypeInfo<Holder>(options);
@@ -245,6 +259,15 @@ namespace Rql.Execution
                 return info;
             }
         }
+
+#if NET5_0_OR_GREATER
+        private static JsonTypeInfo? ValueInfo(Type type, JsonConverter converter, JsonSerializerOptions options)
+        {
+            if (converter is JsonConverterFactory factory) converter = factory.CreateConverter(type, options) ?? converter;
+            try { return (JsonTypeInfo?)typeof(JsonMetadataServices).GetMethod(nameof(JsonMetadataServices.CreateValueInfo))!.MakeGenericMethod(type).Invoke(null, new object[] { options, converter }); }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return null; } // the serializer's own way
+        }
+#endif
 
         private Tuple<JsonConverter, Type> Make()
         {

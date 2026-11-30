@@ -956,8 +956,26 @@ namespace Rql.Execution
     {
         // Per target type: public concrete assignable types by full and short name (spec §4.5 "$type"); rebuilt when new
         // assemblies load (plugins, domain reloads).
-        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, (int assemblies, Dictionary<string, Type[]> index)> SubtypeIndex =
-            new System.Collections.Concurrent.ConcurrentDictionary<Type, (int, Dictionary<string, Type[]>)>();
+        private static readonly TypeCache<Subtypes> SubtypeIndex = new TypeCache<Subtypes>();
+
+        private sealed class Subtypes
+        {
+            private readonly Dictionary<string, TypeRef[]> _byName;
+            public Subtypes(int assemblies, Dictionary<string, TypeRef[]> byName) { Assemblies = assemblies; _byName = byName; }
+            /// <summary>The assemblies that were loaded.</summary>
+            public int Assemblies { get; }
+            public Type[] Named(string name) => _byName.TryGetValue(name, out var hits) ? Live(hits).ToArray() : Array.Empty<Type>();
+            public IEnumerable<Type> All => _byName.Values.SelectMany(Live).Distinct();
+            private static IEnumerable<Type> Live(TypeRef[] types) => types.Select(t => t.Type).Where(t => t != null)!;
+        }
+
+        // Their number alone does not tell when one was unloaded and another loaded.
+        private static int LoadedAssemblies()
+        {
+            int hash = 17;
+            foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) hash = unchecked(hash * 31 + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(a));
+            return hash;
+        }
 
         private static bool TryInstantiate(Type t, out object instance, out string why)
         {
@@ -1056,19 +1074,16 @@ namespace Rql.Execution
             else if (typeName != null || literal.ContainsKey("$type"))
             {
                 if (!(typeName is string tn)) { why = "\"$type\" must be a type name string"; return false; }
-                int loaded = AppDomain.CurrentDomain.GetAssemblies().Length;
-                var entry = SubtypeIndex.TryGetValue(target, out var cached) && cached.assemblies == loaded
-                    ? cached
-                    : SubtypeIndex[target] = (loaded, BuildSubtypeIndex(target));
-                var found = entry.index.TryGetValue(tn, out var hits)
-                    ? hits.Where(t => !model.IsExcludedType(t)).ToArray()
-                    : Array.Empty<Type>();
+                int loaded = LoadedAssemblies();
+                if (!SubtypeIndex.TryGetValue(target, out var subtypes) || subtypes.Assemblies != loaded)
+                    SubtypeIndex.Set(target, subtypes = new Subtypes(loaded, BuildSubtypeIndex(target)));
+                var found = subtypes.Named(tn).Where(t => !model.IsExcludedType(t)).ToArray();
                 // The host's display name of a type (spec §13) names it too.
                 if (found.Length == 0 && model.TypeDisplayName != null)
-                    found = entry.index.Values.SelectMany(v => v).Distinct().Where(t => !model.IsExcludedType(t) && model.NameOf(t) == tn).ToArray();
+                    found = subtypes.All.Where(t => !model.IsExcludedType(t) && model.NameOf(t) == tn).ToArray();
                 if (found.Length == 0)
                 {
-                    why = $"no concrete type named '{tn}' derives from {TypeModel.FriendlyName(target)}" + Suggest.TypeNameHint(tn, SubtypeNames(model, entry.index, tn));
+                    why = $"no concrete type named '{tn}' derives from {TypeModel.FriendlyName(target)}" + Suggest.TypeNameHint(tn, SubtypeNames(model, subtypes, tn));
                     return false;
                 }
                 if (found.Length > 1) { why = $"'{tn}' is ambiguous: " + string.Join(", ", found.Select(t => t.FullName)); return false; }
@@ -1346,11 +1361,11 @@ namespace Rql.Execution
         /// The names a misspelt "$type" is compared with (spec §4.5, §10): the short and display names of the indexed subtypes
         /// that are not excluded, and their full names when the name is qualified.
         /// </summary>
-        private static List<string> SubtypeNames(TypeModel model, Dictionary<string, Type[]> index, string name)
+        private static List<string> SubtypeNames(TypeModel model, Subtypes subtypes, string name)
         {
             bool qualified = name.IndexOf('.') >= 0;
             var names = new List<string>();
-            foreach (var t in index.Values.SelectMany(v => v).Distinct())
+            foreach (var t in subtypes.All)
             {
                 if (model.IsExcludedType(t)) continue;
                 names.Add(TypeModel.ShortName(t));
@@ -1360,7 +1375,7 @@ namespace Rql.Execution
             return names;
         }
 
-        private static Dictionary<string, Type[]> BuildSubtypeIndex(Type target)
+        private static Dictionary<string, TypeRef[]> BuildSubtypeIndex(Type target)
         {
             var byName = new Dictionary<string, List<Type>>(StringComparer.Ordinal);
             void Add(string? key, Type t)
@@ -1379,7 +1394,7 @@ namespace Rql.Execution
                 }
             }
             // A full name is unique by construction, so it always resolves to exactly one type.
-            return byName.ToDictionary(kv => kv.Key, kv => kv.Value.ToArray(), StringComparer.Ordinal);
+            return byName.ToDictionary(kv => kv.Key, kv => kv.Value.Select(t => new TypeRef(t)).ToArray(), StringComparer.Ordinal);
         }
 
         /// <summary>The one coercion pipeline (spec §8, §13): adapters, object literals, lists, scalars. Nested coercions reuse the kernel.</summary>

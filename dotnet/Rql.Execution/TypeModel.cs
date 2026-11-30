@@ -375,7 +375,7 @@ namespace Rql.Execution
         public static readonly TypeModel Shared = new TypeModel(AccessorMode.Compiled);
 
 
-        private readonly ConcurrentDictionary<Type, TypeInfo> _cache = new ConcurrentDictionary<Type, TypeInfo>();
+        private readonly TypeCache<TypeInfo> _cache = new TypeCache<TypeInfo>();
         private RqlKernel? _readKernel;
 
         /// <summary>The kernel for read-only work (comparisons): no write policy. Kernels are immutable, so one is shared.</summary>
@@ -436,7 +436,9 @@ namespace Rql.Execution
         internal AdapterCaps Caps => _adapters.Caps;
 
         private Func<Type, IReadOnlyDictionary<string, string>?>? _enumAliases;
-        private readonly ConcurrentDictionary<Type, IReadOnlyDictionary<string, string>?> _aliasCache = new ConcurrentDictionary<Type, IReadOnlyDictionary<string, string>?>();
+        private readonly TypeCache<AliasNames> _aliasCache = new TypeCache<AliasNames>();
+
+        private sealed class AliasNames { public IReadOnlyDictionary<string, string>? Names; }
 
         /// <summary>The engine's EnumAliases hook (spec §8 enum name resolution): alias → entry name per enum type.</summary>
         internal Func<Type, IReadOnlyDictionary<string, string>?>? EnumAliases
@@ -449,11 +451,11 @@ namespace Rql.Execution
         internal IReadOnlyDictionary<string, string>? AliasesOf(Type enumType)
         {
             var hook = _enumAliases;
-            return hook == null ? null : _aliasCache.GetOrAdd(enumType, t => hook(t));
+            return hook == null ? null : _aliasCache.GetOrAdd(enumType, t => new AliasNames { Names = hook(t) }).Names;
         }
 
-        // What texts mean for an enum, null: nothing; bounded.
-        private readonly ConcurrentDictionary<(Type, string), object?> _enumTexts = new ConcurrentDictionary<(Type, string), object?>();
+        // What texts mean for an enum, null: nothing; bounded per enum.
+        private readonly TypeCache<ConcurrentDictionary<string, object?>> _enumTexts = new TypeCache<ConcurrentDictionary<string, object?>>();
 
         private int _generation;
 
@@ -463,7 +465,8 @@ namespace Rql.Execution
         /// </summary>
         internal object? EnumText(Type type, string text)
         {
-            if (_enumTexts.TryGetValue((type, text), out var value)) return value;
+            var texts = _enumTexts.GetOrAdd(type, _ => new ConcurrentDictionary<string, object?>());
+            if (texts.TryGetValue(text, out var value)) return value;
             int generation = _generation;
             var info = Info(type);
             if (info.EntriesByText?.TryGetValue(text, out value) != true
@@ -473,8 +476,8 @@ namespace Rql.Execution
                 if (info.ReadConversion != null && text.IndexOf(',') >= 0 && type.IsDefined(typeof(FlagsAttribute), false)
                     && info.ReadConversion.TryRead(this, text, type, nullable: false, out var read, out _)) value = read;
             }
-            if (_enumTexts.Count >= 4096) _enumTexts.Clear();
-            if (generation == _generation) _enumTexts[(type, text)] = value; // not what was resolved with other aliases meanwhile
+            if (texts.Count >= 4096) texts.Clear();
+            if (generation == _generation) texts[text] = value; // not what was resolved with other aliases meanwhile
             return value;
         }
 
@@ -507,10 +510,13 @@ namespace Rql.Execution
         internal Func<System.Text.Json.JsonSerializerOptions?>? JsonOptions
         {
             get => _jsonOptions;
-            set { _jsonOptions = value; Forget(); } // the texts of enums
+            set { _jsonOptions = value; ConverterOptions.Clear(); Forget(); } // the texts of enums
         }
 
         private Func<System.Text.Json.JsonSerializerOptions?>? _jsonOptions;
+
+        /// <summary>The options its converters were last run with.</summary>
+        internal readonly TypeCache<ConcurrentDictionary<JsonConversion, JsonConversion.Copied>> ConverterOptions = new TypeCache<ConcurrentDictionary<JsonConversion, JsonConversion.Copied>>();
 
         private bool _serializerAttributes = true;
 
@@ -522,7 +528,7 @@ namespace Rql.Execution
         }
 
         private Action<Type, string>? _typeWarning;
-        private readonly ConcurrentDictionary<Type, bool> _warned = new ConcurrentDictionary<Type, bool>();
+        private readonly TypeCache<object> _warned = new TypeCache<object>();
 
         /// <summary>The engine's TypeWarning hook; types met before it was set are reported when it is.</summary>
         internal Action<Type, string>? TypeWarning
@@ -538,7 +544,7 @@ namespace Rql.Execution
         private void Warn(Type t)
         {
             var hook = _typeWarning;
-            if (hook == null || !_serializerAttributes || !(SerializerMarks.ConverterNotRun(t) is string converter) || _adapters.For(t).Length > 0 || !_warned.TryAdd(t, true)) return;
+            if (hook == null || !_serializerAttributes || !(SerializerMarks.ConverterNotRun(t) is string converter) || _adapters.For(t).Length > 0 || !_warned.TryAdd(t, V.True)) return;
             try
             {
                 hook(t, $"{FriendlyName(t)} has the Newtonsoft.Json converter {converter}, which is not run: its values are read and shown by their members. "
@@ -611,7 +617,7 @@ namespace Rql.Execution
         public static TypeInfo Get(Type t) => Shared.Info(t);
 
         // Declared kinds of enumerable types: true = an object, false = a list.
-        private static readonly ConcurrentDictionary<Type, bool> DeclaredKinds = new ConcurrentDictionary<Type, bool>();
+        private static readonly TypeCache<object> DeclaredKinds = new TypeCache<object>();
 
         /// <summary>
         /// Declare that an enumerable type (and its subclasses) is an object with members, not a collection, where the rule of
@@ -627,8 +633,8 @@ namespace Rql.Execution
         private static void DeclareKind(Type type, bool asObject)
         {
             if (type == null) throw new ArgumentNullException(nameof(type));
-            if (DeclaredKinds.TryGetValue(type, out var known) && known == asObject) return;
-            DeclaredKinds[type] = asObject;
+            if (DeclaredKinds.TryGetValue(type, out var known) && (bool)known == asObject) return;
+            DeclaredKinds.Set(type, asObject ? V.True : V.False);
             lock (Models)
                 foreach (var w in Models)
                     if (w.TryGetTarget(out var model)) model.Forget();
@@ -644,7 +650,7 @@ namespace Rql.Execution
         {
             for (var b = t; b != null && b != typeof(object); b = b.BaseType)
             {
-                if (DeclaredKinds.TryGetValue(b, out var declared)) return declared;
+                if (DeclaredKinds.TryGetValue(b, out var declared)) return (bool)declared;
                 var kind = b.GetCustomAttribute<RqlKindAttribute>(inherit: false);
                 if (kind != null) return kind.IsObject;
             }
@@ -1087,11 +1093,11 @@ namespace Rql.Execution
         private static bool IsDelegate(Type t) => typeof(Delegate).IsAssignableFrom(t);
 
         // Compiled getters depend only on the member, so every model (one per engine with adapters) shares them.
-        private static readonly ConcurrentDictionary<MemberInfo, LazyGetter> CompiledGetters = new ConcurrentDictionary<MemberInfo, LazyGetter>();
+        private static readonly TypeCache<ConcurrentDictionary<MemberInfo, LazyGetter>> CompiledGetters = new TypeCache<ConcurrentDictionary<MemberInfo, LazyGetter>>();
 
         private LazyGetter MakeGetter(MemberInfo m) =>
             // Compiled only when a value is read: describing or enumerating types never runs the expression compiler.
-            Mode == AccessorMode.Compiled && IsCompilable(m) ? CompiledGetters.GetOrAdd(m, x => new LazyGetter(() => Compile(x))) : new LazyGetter(ReflectionGetter(m));
+            Mode == AccessorMode.Compiled && IsCompilable(m) ? CompiledGetters.GetOrAdd(m.ReflectedType ?? m.DeclaringType!, _ => new ConcurrentDictionary<MemberInfo, LazyGetter>()).GetOrAdd(m, x => new LazyGetter(() => Compile(x))) : new LazyGetter(ReflectionGetter(m));
 
         /// <summary>
         /// Whether a getter may be an expression-tree delegate: the member, its declaring type and its type are visible and the

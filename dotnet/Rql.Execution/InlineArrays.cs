@@ -15,10 +15,10 @@ namespace Rql.Execution
         // By name: the attribute is newer than the oldest target framework.
         private const string Attribute = "System.Runtime.CompilerServices.InlineArrayAttribute";
 
-        private static readonly ConcurrentDictionary<Type, int> Lengths = new ConcurrentDictionary<Type, int>();
+        private static readonly TypeCache<object> Lengths = new TypeCache<object>();
 
         /// <summary>The number of elements; 0: no inline array.</summary>
-        public static int Length(Type t) => !t.IsValueType || t.IsPrimitive || t.IsEnum || t.ContainsGenericParameters ? 0 : Lengths.GetOrAdd(t, Find);
+        public static int Length(Type t) => !t.IsValueType || t.IsPrimitive || t.IsEnum || t.ContainsGenericParameters ? 0 : (int)Lengths.GetOrAdd(t, x => Find(x));
 
         private static int Find(Type t)
         {
@@ -35,16 +35,16 @@ namespace Rql.Execution
         /// <summary>The type of the elements: that of the only field.</summary>
         public static Type Element(Type t) => t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).Single().FieldType;
 
-        private static readonly ConcurrentDictionary<Type, bool> Readables = new ConcurrentDictionary<Type, bool>();
+        private static readonly TypeCache<object> Readables = new TypeCache<object>();
 
         /// <summary>Whether this runtime can read the elements.</summary>
-        public static bool IsReadable(Type t) => Readables.GetOrAdd(t, type =>
+        public static bool IsReadable(Type t) => (bool)Readables.GetOrAdd(t, type =>
         {
 #if NET8_0_OR_GREATER
-            try { Read(Make(type)); return true; }
+            try { Read(Make(type)); return V.True; }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { } // generic code that was not compiled ahead of time
 #endif
-            return false;
+            return V.False;
         });
 
         public static object Make(Type t) => Activator.CreateInstance(t)!;
