@@ -461,6 +461,17 @@ export class Mutator {
       }
     }
 
+    // Write-only members are written last, so a set that also assigns what one is reached through would write it into another
+    // object than the planned one (spec §8).
+    for (const w of writes) {
+      if (!w.writeOnly) continue;
+      const path = w.label.toUpperCase();
+      const o = writes.find((p) => !p.writeOnly && p.item === w.item && path.startsWith(p.label.toUpperCase()) && '.['.includes(path[p.label.length] ?? ' '));
+      if (o !== undefined) {
+        throw new RqlError('invalid-plan', `'${w.label}' is write-only and written last, but '${o.label}' is assigned in the same set; nothing was changed`, undefined, 'use two statements, in the order you mean');
+      }
+    }
+
     const toRecords = (): MutationRecord[] =>
       writes.map((w): MutationRecord => ({ item: w.target, owner: w.owner, member: w.label, old: w.old, oldKnown: !w.writeOnly, new: w.new, args: [] }));
     let records = once(toRecords);

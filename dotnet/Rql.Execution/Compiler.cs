@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 
@@ -356,7 +357,8 @@ namespace Rql.Execution
             x.MembersRead++;
             if (map is IDictionary d)
             {
-                if (k != null && d.Contains(k)) { if (site != null) site.Hits++; return d[k]; }
+                try { if (k != null && d.Contains(k)) { if (site != null) site.Hits++; return d[k]; } }
+                catch (Exception ex) when (V.Host(ex)) { throw V.ReadFailed(map, ex); }
                 // case-insensitive fallback for string keys
                 if (k is string ks)
                 {
@@ -386,6 +388,13 @@ namespace Rql.Execution
         {
             result = key;
             if (keyType == null || key == null || keyType.IsInstanceOfType(key)) return true;
+            // An integer by its own value (spec §1.1), from a number or the digits a map's keys are shown as.
+            if (!keyType.IsEnum && (V.IsNumericType(keyType) || V.IsWideNumber(keyType)) && !V.IsHalf(keyType)
+                && (key is string digits ? BigInteger.TryParse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed) ? parsed : (BigInteger?)null : V.Integer(key)) is BigInteger whole)
+            {
+                try { result = V.FromInteger(whole, keyType); return true; }
+                catch (OverflowException) { return false; }
+            }
             if (key is double d)
             {
                 if (keyType.IsEnum) { result = Enum.ToObject(keyType, (long)d); return true; }
@@ -418,18 +427,27 @@ namespace Rql.Execution
             {
                 try
                 {
-                    if (v is Array grid && grid.Rank > 1)
+                    if (v is Array grid && !V.IsPlain(grid))
                     {
                         long row = idx < 0 ? grid.GetLength(0) + idx : idx;
-                        return row >= 0 && row < grid.GetLength(0) ? V.Row(grid, (int)row) : (object)Missing.Value;
+                        return row >= 0 && row < grid.GetLength(0) ? V.RowAt(grid, (int)row) : Missing.Value;
                     }
                     long i = idx < 0 ? list.Count + idx : idx;
                     return i >= 0 && i < list.Count ? list[(int)i] : Missing.Value;
                 }
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { throw V.ReadFailed(v, ex); }
             }
-            if (idx < 0) idx += V.Count(v)!.Value; // from the end: it has to be read to its end first
-            if (idx < 0) return Missing.Value;
+            if (idx < 0)
+            {
+                // From the end: it has to be read to its end, once (it may not be readable twice), keeping the last ones.
+                var tail = new Queue<object?>();
+                foreach (var e in V.Iterate(v))
+                {
+                    tail.Enqueue(e);
+                    if (tail.Count > -idx) tail.Dequeue();
+                }
+                return tail.Count == -idx ? tail.Peek() : Missing.Value;
+            }
             foreach (var e in V.Iterate(v)) if (idx-- == 0) return e;
             return Missing.Value;
         }
@@ -626,7 +644,7 @@ namespace Rql.Execution
                     if (sa || sb) return (float)da == (float)db;
                     return da == db && V.ExactOrder(a, b, da) == 0;
                 }
-                if (b is Enum eb) return Convert.ToDouble(eb, CultureInfo.InvariantCulture) == da;
+                if (b is Enum eb) return EnumEqual(model, eb, a);
                 return null;
             }
             if (a is Enum ea) return EnumEqual(model, ea, b);
@@ -747,7 +765,11 @@ namespace Rql.Execution
         {
             // The entry the string resolves to (spec §8 enum name resolution); unresolved or ambiguous is not equal.
             if (other is string s) return TryParseEnum(model, e.GetType(), s, out var ev) && e.Equals(ev);
-            if (V.TryNumber(other, out var d)) return Convert.ToDouble(e, CultureInfo.InvariantCulture) == d;
+            if (V.TryNumber(other, out var d))
+            {
+                var number = Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType()), CultureInfo.InvariantCulture);
+                return V.TryNumber(number, out var n) && n == d && V.ExactOrder(number, other, d) == 0;
+            }
             if (other is Enum o) return e.GetType() == o.GetType() && e.Equals(o);
             return null;
         }
@@ -1082,6 +1104,7 @@ namespace Rql.Execution
             string s => s,
             char c => c.ToString(),
             bool b => b ? "true" : "false",
+            _ when V.Exact(v) is BigInteger exact => exact.ToString(CultureInfo.InvariantCulture),
             _ when V.TryNumber(v, out var d) => V.FormatNumber(d),
             _ => Convert.ToString(v, CultureInfo.InvariantCulture) ?? "",
         };

@@ -68,6 +68,13 @@ namespace Rql.Execution
         internal bool ConstructorsOff;
         internal bool ConstructorSkipped;
 
+        /// <summary>
+        /// Set likewise for the conversions added later (text to dates, time spans, ids and URIs; wide numbers):
+        /// <see cref="ConversionSkipped"/> then says that a value needed one.
+        /// </summary>
+        internal bool ConversionsOff;
+        internal bool ConversionSkipped;
+
         /// <summary>Whether a factory (the host's or an adapter's) may build <paramref name="type"/>: a probe then needs no constructor.</summary>
         internal bool HasFactory(Type type) => _mutations?.CreateForLiteral != null || Types.Info(type).FactoryAdapters.Length > 0;
 

@@ -570,13 +570,20 @@ namespace Rql.Execution
             var info = _x.Types.Info(value.GetType());
             if (info.IsList)
             {
-                if (info.IsStored && value is IList list)
+                if (value is IList list && !(value is Array a && !V.IsPlain(a)))
                 {
-                    // Index loop: avoids boxing the collection enumerator per list.
-                    for (int i = 0; i < list.Count; i++)
+                    // Index loop: avoids boxing the collection enumerator per list, and lets it grow while it is streamed.
+                    for (int i = 0; ; i++)
                     {
+                        object? raw;
+                        try
+                        {
+                            if (i >= list.Count) break;
+                            raw = list[i];
+                        }
+                        catch (Exception ex) when (V.Host(ex)) { throw V.ReadFailed(value, ex); }
                         if (countVisit) _x.Visit();
-                        var el = _x.Types.Live(list[i]);
+                        var el = _x.Types.Live(raw);
                         if (el == null) continue;
                         yield return new Item(el, path?.At(i));
                     }
@@ -1272,7 +1279,11 @@ namespace Rql.Execution
             {
                 int h = 17;
                 if (depth >= Compiler.MaxCompareDepth) return h;
-                foreach (var e in V.Iterate(o)) h = unchecked(h * 31 + Hash(_model.Live(e), depth + 1));
+                foreach (var e in V.Iterate(o))
+                {
+                    Exec.Running?.ReadTick(); // nested small lists multiply without any of them being long
+                    h = unchecked(h * 31 + Hash(_model.Live(e), depth + 1));
+                }
                 return h;
             }
             if (o.GetType().IsValueType)

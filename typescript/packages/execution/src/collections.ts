@@ -10,15 +10,18 @@ export function isMapLike(v: unknown): v is MapLike {
   return v instanceof Map || v instanceof StringMap;
 }
 
+// The built-in iterators, which are finite and run no host code; a subclass may replace its iterator.
+const BUILT_IN = new Set<unknown>([Array.prototype[Symbol.iterator], Set.prototype[Symbol.iterator], (Object.getPrototypeOf(Int8Array.prototype) as Iterable<unknown>)[Symbol.iterator]]);
+
 /** Elements of a list-kind value: arrays, typed arrays and sets as they are, any other iterable bounded (spec §10). */
 export function listItems(v: object): Iterable<unknown> {
   const items = v as Iterable<unknown>;
-  return Array.isArray(v) || ArrayBuffer.isView(v) || v instanceof Set ? items : guard(v, () => items);
+  return BUILT_IN.has(items[Symbol.iterator]) ? items : guard(v, () => items);
 }
 
 export function* mapEntries(m: MapLike): Generator<MapEntry> {
   // A Map has a size of its own; a map view's entries are the host's code.
-  for (const [k, v] of m instanceof Map ? m.entries() : guard(m, () => m.entries())) yield new MapEntry(k, v);
+  for (const [k, v] of m instanceof Map && m.entries === Map.prototype.entries ? m.entries() : guard(m, () => m.entries())) yield new MapEntry(k, v);
 }
 
 /** The size a collection states itself, without reading elements; undefined when it states none. */
@@ -38,6 +41,7 @@ export function sizeOf(v: unknown, types: TypeModel): number | undefined {
   if (typeof v !== 'object' || v === null) return undefined;
   const known = knownSize(v);
   if (known !== undefined) return known;
+  if (v instanceof StringMap) return v.size; // counts its keys, reads no value
   const info = types.infoOf(v);
   if (!info.isList && !info.isMap) return undefined;
   let n = 0;

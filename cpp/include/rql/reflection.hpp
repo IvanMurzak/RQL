@@ -742,7 +742,7 @@ public:
         using R = std::decay_t<decltype(g(std::declval<T&>()))>;
         property(name, g);
         TypeRegistry* r = r_;
-        MemberDescriptor& m = d_->members.back();
+        MemberDescriptor& m = last();
         m.setter = detail::typed_setter<T, R>(*r, std::move(s));
         m.assignable = [r]() { return Traits<R>::assignable(*r); };
         return *this;
@@ -849,13 +849,18 @@ private:
     TypeRegistry* r_;
     TypeDescriptor* d_;
 
+    std::string last_;  // the member added last (modifiers)
+
     MemberDescriptor& last() {
         // Builder misuse (modifier before any member) must not throw: modify a scratch descriptor.
         static thread_local MemberDescriptor scratch;
+        for (auto& m : d_->members)
+            if (m.name == last_) return m;  // an override stays in its base's place
         return d_->members.empty() ? scratch : d_->members.back();
     }
 
     void add(MemberDescriptor m) {
+        last_ = m.name;
         for (auto& existing : d_->members) {
             if (existing.name == m.name) { existing = std::move(m); return; }  // override keeps base order
         }

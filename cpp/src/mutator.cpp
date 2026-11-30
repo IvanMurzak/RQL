@@ -745,7 +745,14 @@ std::optional<Value> coerce_impl(Exec& x, const Value& v, const TypeDescriptor* 
                             return std::nullopt;
                         }
                     }
-                    if (target->scalar == ScalarKind::Single) d = to_single(d);
+                    if (target->scalar == ScalarKind::Single) {
+                        const float f = to_single(d);
+                        if (std::isinf(f) && !std::isinf(d)) {
+                            why = "out of range for " + target->friendly_name();
+                            return std::nullopt;
+                        }
+                        d = f;
+                    }
                     return Value::number(d, target);
                 }
                 default: return v;
@@ -940,6 +947,17 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
             writes.push_back({root, &segs, label, slot.can_read() ? snapshot(safe_get(slot, container, label)) : Value::null(), *coerced, owner, item,
                               origin ? x.ref_of(owner) : item_ref, owned, *coerced, !slot.can_read()});
         }
+    }
+
+    // Write-only members are written last, so a set that also assigns what one is reached through would write it into
+    // another object than the planned one (spec §8).
+    for (auto& w : writes) {
+        if (!w.write_only) continue;
+        for (auto& o : writes)
+            if (!o.write_only && o.item.is_object() && w.item.is_object() && o.item.ptr() == w.item.ptr() && w.label.size() > o.label.size() &&
+                iequals(w.label.substr(0, o.label.size()), o.label) && (w.label[o.label.size()] == '.' || w.label[o.label.size()] == '['))
+                throw RqlException("invalid-plan", "'" + w.label + "' is write-only and written last, but '" + o.label + "' is assigned in the same set; nothing was changed",
+                                   "use two statements, in the order you mean");
     }
 
     auto to_records = [&] {

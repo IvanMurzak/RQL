@@ -122,7 +122,8 @@ namespace Rql.Execution
             {
                 case BigInteger x: d = (double)x; return true;
 #if NET7_0_OR_GREATER
-                case Half x: d = (double)x; return true;
+                // Like a float (Widen): the double of its shortest decimal.
+                case Half x: d = Half.IsFinite(x) ? double.Parse(x.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture) : (double)x; return true;
                 case Int128 x: d = (double)x; return true;
                 case UInt128 x: d = (double)x; return true;
 #endif
@@ -141,6 +142,7 @@ namespace Rql.Execution
             {
                 case long x when x > max || x < -max: return x;
                 case ulong x when x > max: return x;
+                case decimal x when (x > max || x < -max) && decimal.Truncate(x) == x: return new BigInteger(x);
                 case BigInteger x when BigInteger.Abs(x) > max: return x;
 #if NET7_0_OR_GREATER
                 case Int128 x when x > max || x < -max: return x;
@@ -224,7 +226,7 @@ namespace Rql.Execution
 
         public static object ToHalf(double d) =>
 #if NET7_0_OR_GREATER
-            (Half)d;
+            Half.IsInfinity((Half)d) && !double.IsInfinity(d) ? throw new OverflowException() : (Half)d;
 #else
             d;
 #endif
@@ -242,11 +244,13 @@ namespace Rql.Execution
                 case TypeCode.Int64: return (long)v;
                 case TypeCode.UInt64: return (ulong)v;
                 case TypeCode.Decimal: return (decimal)v;
-                case TypeCode.Double: return (double)v;
-                case TypeCode.Single: return (float)(double)v;
+                case TypeCode.Double: return Finite((double)v);
+                case TypeCode.Single: return (float)Finite((float)(double)v);
                 default: return Convert.ChangeType((long)v, t, CultureInfo.InvariantCulture);
             }
         }
+
+        private static double Finite(double d) => double.IsInfinity(d) ? throw new OverflowException() : d;
 
         /// <summary>An example of the text form of a scalar that is written as it is shown (spec §8); null for other types.</summary>
         public static string? TextExample(Type t) =>
@@ -268,7 +272,8 @@ namespace Rql.Execution
             // A DateTimeOffset without an offset would mean this machine's: it must be given.
             else if (t == typeof(DateTimeOffset) && DateTime.TryParseExact(s, DateFormats, culture, DateTimeStyles.RoundtripKind, out var kind) && kind.Kind != DateTimeKind.Unspecified
                      && DateTimeOffset.TryParseExact(s, DateFormats, culture, DateTimeStyles.None, out var dto)) value = dto;
-            else if (t == typeof(TimeSpan) && TimeSpan.TryParseExact(s, "c", culture, out var ts)) value = ts;
+            // With a colon: "5" alone would be five days.
+            else if (t == typeof(TimeSpan) && s.IndexOf(':') >= 0 && TimeSpan.TryParseExact(s, "c", culture, out var ts)) value = ts;
             else if (t == typeof(Guid) && Guid.TryParse(s, out var g)) value = g;
             else if (t == typeof(Uri) && s.Length > 0 && Uri.TryCreate(s, UriKind.RelativeOrAbsolute, out var uri)) value = uri;
             return value != null;
@@ -294,18 +299,26 @@ namespace Rql.Execution
         /// boxed enumerator, no LINQ); anything else may be endless or throw, so it is read through <see cref="Guard"/> (spec §10 "Reading collections").
         /// </summary>
         public static IEnumerable<object?> Iterate(object list) =>
-            list is Array a && a.Rank > 1 ? Rows(a)
+            list is Array a && !IsPlain(a) ? Rows(a)
             : !TypeModel.Get(list.GetType()).IsStored ? Guard(list, ((IEnumerable)list).GetEnumerator)
             // Reference-type lists are covariantly IEnumerable<object>: no wrapper allocation at all.
             : list as IEnumerable<object?> ?? IterateStored(list);
 
-        /// <summary>A multi-dimensional array as a list of its rows (arrays of one rank less), which are copies (spec §1.1).</summary>
+        /// <summary>A one-dimensional zero-based array, the usual one.</summary>
+        public static bool IsPlain(Array a) => a.Rank == 1 && a.GetLowerBound(0) == 0;
+
+        /// <summary>
+        /// A multi-dimensional array as a list of its rows (arrays of one rank less), which are copies (spec §1.1); one with a lower
+        /// bound as its elements.
+        /// </summary>
         private static IEnumerable<object?> Rows(Array a)
         {
-            for (int i = 0; i < a.GetLength(0); i++) yield return Row(a, i);
+            for (int i = 0; i < a.GetLength(0); i++) yield return RowAt(a, i);
         }
 
-        public static Array Row(Array a, int index)
+        public static object? RowAt(Array a, int index) => a.Rank == 1 ? a.GetValue(a.GetLowerBound(0) + index) : Row(a, index);
+
+        private static Array Row(Array a, int index)
         {
             var lengths = new int[a.Rank - 1];
             for (int k = 0; k < lengths.Length; k++) lengths[k] = a.GetLength(k + 1);
@@ -395,17 +408,28 @@ namespace Rql.Execution
                     yield return current;
                 }
             }
-            finally { (e as IDisposable)?.Dispose(); }
+            finally
+            {
+                try { (e as IDisposable)?.Dispose(); }
+                catch (Exception ex) when (Host(ex)) { } // what was read stands; an error on the way out must not hide the reason
+            }
         }
 
         /// <summary>Two lists element by element, read only as far as needed; a last pair that is none marks different lengths.</summary>
         public static IEnumerable<(object? a, object? b, bool pair)> Zip(object a, object b)
         {
+            // Two stored lists state their size: no element needs to be compared when they differ.
+            if (a is ICollection ca && b is ICollection cb && ca.Count != cb.Count && TypeModel.Get(a.GetType()).IsStored && TypeModel.Get(b.GetType()).IsStored)
+            {
+                yield return (null, null, false);
+                yield break;
+            }
             using var ea = Iterate(a).GetEnumerator();
             using var eb = Iterate(b).GetEnumerator();
             while (true)
             {
                 bool ma = ea.MoveNext(), mb = eb.MoveNext();
+                Exec.Running?.ReadTick(); // nested small lists multiply without any of them being long
                 if (ma && mb) { yield return (ea.Current, eb.Current, true); continue; }
                 if (ma || mb) yield return (null, null, false);
                 yield break;
@@ -413,7 +437,7 @@ namespace Rql.Execution
         }
 
         /// <summary>An exception of host code, as opposed to RQL's own verdict.</summary>
-        private static bool Host(Exception ex) => !(ex is OutOfMemoryException) && !(ex is RqlException);
+        public static bool Host(Exception ex) => !(ex is OutOfMemoryException) && !(ex is RqlException);
 
         public static RqlException ReadFailed(object source, Exception ex) =>
             new RqlException("getter-threw", $"reading the elements of {TypeModel.FriendlyName(source.GetType())} failed: {ex.GetType().Name}: {ex.Message}");
@@ -441,8 +465,7 @@ namespace Rql.Execution
                 if (++_read > _max + 1)
                     throw new RqlException("budget-exceeded", $"read more than {_max} elements of one {TypeModel.FriendlyName(_source.GetType())}; it may be endless", null,
                         "read a bounded part of it: stream it (… | get <path> | first 10) or index it ([0])" + (_x?.BudgetsAdjustable == false ? "" : ", or raise budgets.maxVisited"));
-                // A slow enumerator spends the time, not the count: look at the clock often.
-                if ((_read & 15) == 0) _x?.CheckReadTime();
+                _x?.ReadTick();
             }
         }
 
@@ -494,13 +517,14 @@ namespace Rql.Execution
             return n;
         }
 
-        private static int? OwnCount(object v, TypeInfo info) => v is Array a && a.Rank > 1 ? a.GetLength(0) : v is ICollection c ? c.Count : info.CountGetter?.Invoke(v);
+        private static int? OwnCount(object v, TypeInfo info) => v is Array a ? a.GetLength(0) : v is ICollection c ? c.Count : info.CountGetter?.Invoke(v);
 
         /// <summary>The size a collection states itself, without reading elements; null when it states none (or fails to).</summary>
         public static int? KnownCount(object v)
         {
+            if (v is IVirtualMap) return null; // counts its keys
             try { return OwnCount(v, TypeModel.Get(v.GetType())); }
-            catch (Exception ex) when (Host(ex)) { return null; }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return null; }
         }
 
         public static string Describe(object? v) => v switch

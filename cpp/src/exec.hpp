@@ -400,6 +400,7 @@ private:
     /// The lists and maps being encoded: one nested in itself, or nested deeper than 32 levels, encodes as "…"
     /// instead of recursing forever (spec §6).
     std::vector<const void*> open_;
+    int values_ = 0;  // collections, structs and objects written out for the current item or cell (spec §6)
     bool enter(const void* collection);
 };
 

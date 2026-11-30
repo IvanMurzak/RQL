@@ -4,7 +4,7 @@ import { elements, knownSize, mapEntries, type MapLike } from './collections.js'
 import { MAX_COMPARE_DEPTH, toText } from './compiler.js';
 import { firstAnswer, type EncodeContext } from './adapters.js';
 import type { Exec } from './exec.js';
-import { EnumValue, friendlyName, type MemberAccessor, type TypeInfo } from './types.js';
+import { EnumValue, friendlyName, StringMap, type MemberAccessor, type TypeInfo } from './types.js';
 import { ErrorValue, MISSING, MapEntry, RowValue, UNKNOWN } from './values.js';
 
 export function emptyStats(): QueryResult['stats'] {
@@ -155,7 +155,7 @@ export class Encoder {
   private sizeText(v: object, info: TypeInfo): string {
     const known = knownSize(v);
     if (known !== undefined) return String(known);
-    const { rest, failed } = this.read(v, elements(v, info), () => false);
+    const { rest, failed } = this.read(v, v instanceof StringMap ? v.keys() : elements(v, info), () => false);
     return rest ?? (failed !== undefined ? '?' : '0');
   }
 

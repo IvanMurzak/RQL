@@ -96,9 +96,11 @@ namespace Rql.Execution
             long bytes = 0, read = 0;
             bool cut = false;
             int? known = V.KnownCount(list);
+            // A stored list is copied, so a getter that changes it while it is encoded does not matter.
+            var elements = TypeModel.Get(list.GetType()).IsStored ? V.Iterate(list).ToList() : V.Iterate(list);
             try
             {
-                foreach (var it in V.Iterate(list))
+                foreach (var it in elements)
                 {
                     read++;
                     if (cut || Fits(r, it, ref bytes)) continue;
@@ -156,6 +158,8 @@ namespace Rql.Execution
             while (true)
             {
                 try { if (!e.MoveNext()) break; }
+                // Encoding an element may run a getter that changes the collection.
+                catch (Exception ex) when (V.Host(ex)) { failed = V.ReadFailed(v, ex); return null; }
                 catch (RqlException ex)
                 {
                     if (ex.Code == "getter-threw") failed = ex;

@@ -985,9 +985,15 @@ namespace Rql.Execution
         /// <summary>Whether the time for reading collections is up (the query's, or the output's once it began).</summary>
         public bool ReadTimeUp => _sw.Elapsed.TotalMilliseconds > (double.IsNaN(_readDeadlineMs) ? TimeoutMs : _readDeadlineMs);
 
-        public void CheckReadTime()
+        private long _reads;
+
+        /// <summary>
+        /// One element read: the clock is looked at often (a slow enumerator spends the time, not the count) and across all
+        /// collections (nested small ones multiply).
+        /// </summary>
+        public void ReadTick()
         {
-            if (ReadTimeUp) throw TimedOut();
+            if ((++_reads & 15) == 0 && ReadTimeUp) throw TimedOut();
         }
 
         /// <summary>The request's own target limit, when it set one.</summary>

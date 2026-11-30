@@ -254,7 +254,8 @@ app.Tables | get Rows | where Value.IsElite | set Value.Health = Value.Health * 
 - **Two switches.** Writes need the host's mutation switch **and** a mutation request; a mutation request must end in
   `set` or `call` (`invalid-plan` otherwise), and a read request with `set` / `call` is `permission-denied`.
 - **All-or-nothing `set`.** Every target and value is resolved, coerced and validated before the first write; if a
-  write fails midway, the written values are restored. Writes through structs (`set Position.y = 1`) are written back to
+  write fails midway, the written values are restored (write-only members, which have no readable old value, are written
+  last and named when they could not be). Writes through structs (`set Position.y = 1`) are written back to
   the owner.
 - **Validated `call`.** Every invocation is resolved, coerced and validated (per-method validators and the host's
   batch validator) before the first call, on dry runs too. A method that throws stops the stage with `call-threw`;
@@ -337,7 +338,7 @@ Diagnostics are `error|warning <code>: <message> - hint: <hint>`. The codes are 
 treat an unknown code as a generic error): `syntax-error`, `invalid-plan`, `version-unsupported`, `unknown-source`,
 `unknown-stage`, `unknown-function`, `unknown-member`, `unknown-meta`, `type-mismatch`, `arity`, `div-by-zero`,
 `getter-threw`, `call-threw`, `function-threw`, `hook-threw`, `invalid-regex`, `stale-ref`, `permission-denied`,
-`readonly-member`, `coercion-failed`, `invalid-value`, `mutation-limit`, `budget-exceeded`, `timeout`,
+`readonly-member`, `writeonly-member`, `coercion-failed`, `invalid-value`, `mutation-limit`, `budget-exceeded`, `timeout`,
 `output-truncated`, `unsupported`, `internal-error`, `no-match`.
 
 Hints are the agent's self-correction channel: "did you mean …?" for members (struct members two levels down

@@ -101,7 +101,7 @@ If the source value is a `list` its elements become the item stream; a `map` yie
 
 * **Member lookup** — exact (ordinal, case-sensitive) name first; if absent, a *unique*
   case-insensitive match; otherwise `missing`. Visible members are public instance fields and
-  readable properties (excluding indexers) that the runtime's descriptor policy exposes.
+  properties with a public getter or setter (a setter alone: write-only, below; excluding indexers) that the runtime's descriptor policy exposes.
   Getter side effects: runtimes MUST only read through getters the policy allows; the sample
   runtimes expose plain auto-properties only. When a type hides a base member of the same name (.NET `new`), the most
   derived one is the member, whatever its kind; an override of one accessor keeps the other. A member of a type that has no
@@ -114,7 +114,8 @@ If the source value is a `list` its elements become the item stream; a `map` yie
   `error(writeonly-member)` and one `writeonly-member` warning per member ("member 'W' of T is write-only: it can be set,
   never read"); `has(W)` is true, without the warning. A mutation that no item reaches and whose reads of such a member were
   all refused fails with `writeonly-member` like an emptying typo (§8). `describe` lists it with `"writeOnly": true`.
-  Adapters can add a write-only virtual member (§13).
+  Adapters can add a write-only virtual member (§13). A property that can be neither read nor written (set-only and made
+  read-only) is no member.
 * **Maps** — `m.key` and `m["key"]` look up the key (string keys compare ordinally; for non-string
   key types the key literal is coerced). A real member of the map type with that name (e.g.
   `Count`) takes precedence for `.name` syntax; `["name"]` is always a key lookup. **An absent key reads as `null`**,
@@ -499,7 +500,7 @@ inside itself (or nested more than 32 levels deep) encodes the repeated (or too 
 collections", §10); where that does not reach the end (an endless or too long sequence) the number is unknown and the
 marker says so: `"…+?"`, `"…": "+?"`, `"<Type>[?]"`. A collection whose enumeration fails encodes the elements read before
 and then `{"$error": "getter-threw"}` (in a map under the key `"…"`), or that error alone when there is none. One encoded
-item writes out at most 100 000 collections, structs and objects (nested lists of fresh lists multiply per level); the rest
+item or cell writes out at most 100 000 collections, structs and objects (nested lists of fresh lists multiply per level); the rest
 of it is `"…"`. A value of the runtime's reflection (a type, method, assembly) encodes as its name and its members are
 explicit-only (§13): through it everything loaded is reachable. Integers encode exactly (§12).
 Numbers: integral values without fraction; floats in shortest round-trip form of the *runtime's
@@ -575,7 +576,7 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   the host's hard ceiling (target limit, below). A value outside that range (`0`, `1001` with the default ceiling) is refused with `invalid-value` before anything runs, naming
   the limit argument (§10) and the range — never clamped, so a caller never believes it raised the limit when it did not.
 * `set p = e`: for each item, evaluate `e` against the item, coerce to the member type of `p`
-  (number→integral only if integral and in range; string→enum by enum name resolution, below; null only for nullable /
+  (number→integral only if integral and in range, number→floating-point only if the result is finite or the number was not; string→enum by enum name resolution, below; null only for nullable /
   reference types; a list → list/array type, element by element with the element coercion and validation of a list
   literal: list literals, computed lists and any other list value (a host array or collection, another member's list;
   never a string, a map or an enumerable object, §1.1; a value that is no list is never filled from one); text → date, time span, id or URI in the form
@@ -617,8 +618,9 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
      with no extra overload. An overload that takes the literal itself (one object, struct or map parameter) wins over
      binding by name; a literal next to other arguments is never bound by name.
 
-  Both steps first run without constructors that bind arguments (§4.5 "Constructors"); when no overload fits and a literal
-  needed one, they run again with them.
+  Both steps first run without constructors that bind arguments (§4.5 "Constructors") and without the conversions of text to
+  dates, time spans, ids and URIs and to numbers wider than 64 bits; when no overload fits and a value needed one of them,
+  they run again with them. The same order decides between equal constructors (§4.5).
 
   Validators, batch validation, the before-write hook, receipts (`method` is the chosen overload's signature) and
   dry runs are the same whichever way the arguments were bound. When no overload fits, the stage fails with
@@ -728,7 +730,8 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   nothing written. If a write fails midway the runtime MUST restore already-written values. **Write-only members** (§3) have
   no old value to restore: their assignments are written after all others of the stage (in their own order), so whatever
   fails among the others leaves them alone, and when one of them fails the others are restored and the error names the
-  write-only members that could not be. They are not partially writable (`set W.x = …` is `writeonly-member`: assign the
+  write-only members that could not be. A `set` that also assigns what a write-only member is reached through (`set A.W = 1,
+  A = B`) is `invalid-plan`: the order the query means would be lost. They are not partially writable (`set W.x = …` is `writeonly-member`: assign the
   whole value).
 * **Target limit**: the limit guards the *breadth* of a change — a filter that is wider than intended (a forgotten
   `where`, a name that matches more than expected) — not its correctness: resolution, coercion, validation, batch
@@ -798,14 +801,16 @@ sequence may be endless.
 
 * *Evaluation* fails with `budget-exceeded` after `maxVisited` elements of one collection (a stream reports its own
   `maxVisited`), and with `timeout` when reading takes longer than the query may: an answer from a part of a collection
-  would be wrong. What needs a part only reads that part (`first`, `[0]`, `any`, `contains`, `==` up to the first
+  would be wrong. Collections of the runtime's own library that are stored and read without running host code (arrays,
+  .NET `List<T>` / `HashSet<T>` / `Dictionary<K, V>`, JavaScript `Set` / `Map`) are finite: they are not counted, only timed
+  where they nest. What needs a part only reads that part (`first`, `[0]`, `any`, `contains`, `==` up to the first
   difference).
 * *Output* never fails for it: it shows what fits and says what it does not know (§6). What it reads only to count is
   bounded by `maxVisited` for the whole result, and reading for the output has a time allowance of its own (`timeoutMs`).
 * *Failing enumeration*: a collection the query named fails the query with `getter-threw` naming the collection's type and
   the exception; one that generic `recurse` found by itself gives the elements before and the `getter-threw` warning, like
   a getter that throws; the `ref()` search skips the rest of it.
-* *`ref()` search*: a collection longer than `maxVisited` is left out of the search, which goes on.
+* *`ref()` search*: a collection that is not stored and longer than `maxVisited` is left out of the search, which goes on.
 
 A single element that never comes (a blocking enumerator or getter) is out of scope: the runtime does not interrupt host
 code.
@@ -991,7 +996,7 @@ format across engines):
 
 Writes through adapter members keep the all-or-nothing guarantee: old values are read through the member getter before
 any write and restored through its setter on failure — including the write whose setter threw, since a setter may change
-state before throwing. Adapters SHOULD make virtual setters round-trip their getter;
+state before throwing; write-only members are the exception (§8). Adapters SHOULD make virtual setters round-trip their getter;
 a lossy member (`set(get())` changes state, e.g. the fixture's case-folding `title`) restores only what its getter
 exposes. Validation runs while the mutation is planned, before any write, and rejects with a reason
 (→ `invalid-value`, naming the value as the query wrote it, e.g. `invalid value 99 for 'layer'`; a member validated while an

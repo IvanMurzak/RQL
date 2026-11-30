@@ -245,6 +245,108 @@ namespace Rql.Tests
 Assert.Equal("budget-exceeded", InTime(() => Assert.Throws<RqlException>(() => e.Types.ReadKernel.Equal(new Endless(), new Endless())).Code));
         }
 
+        /// <summary>Three fresh ones each time: no list is long, 3^32 pairs.</summary>
+        public class Branching : IEnumerable<Branching>
+        {
+            public IEnumerator<Branching> GetEnumerator() { for (int i = 0; i < 3; i++) yield return new Branching(); }
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+
+        // Small collections that nest multiply: the time bounds them all together, stored ones included.
+        [Theory]
+        [InlineData("h | distinct V")]
+        [InlineData("h | group-by V")]
+        [InlineData("h | select r = (V == W)")]
+        public void NestedSmallOnesEndInTimeout(string query)
+        {
+            object Shared()
+            {
+                object v = new object[] { 1 };
+                for (int i = 0; i < 30; i++) v = new[] { v, v };
+                return v;
+            }
+            foreach (var make in new Func<object>[] { () => new Branching(), Shared })
+            {
+                var e = new RqlEngine();
+                e.Defaults.TimeoutMs = 300;
+                e.AddSource("h", () => new Pair { V = make(), W = make() });
+                Assert.Equal((query, "timeout"), (query, InTime(() => e.Execute(query)).Diagnostics.FirstOrDefault()?.Code));
+            }
+        }
+
+        public class Pair { public object? V; public object? W; }
+
+        public class Growing
+        {
+            public static List<Growing>? All;
+            public int Seen { get { All!.Add(new Growing()); return 1; } }
+        }
+
+        // A getter that changes the stored list being shown: shown as it was; streamed, it may grow.
+        [Fact]
+        public void ListsThatChangeWhileRead()
+        {
+            foreach (var collection in new Func<List<Growing>, object>[] { l => l, l => new System.Collections.ObjectModel.Collection<Growing>(l) })
+            {
+                Growing.All = new List<Growing> { new Growing(), new Growing() };
+                var e = Engine(collection(Growing.All));
+                Assert.True(InTime(() => e.Execute("h | get V | first 5 | select Seen")).Ok);
+            }
+            Growing.All = new List<Growing> { new Growing(), new Growing() };
+            var shown = InTime(() => Engine(null).Present(Growing.All));
+            Assert.Equal((2, 2L), (shown.Items!.Count, shown.Total));
+            Growing.All = new List<Growing> { new Growing(), new Growing() };
+            Assert.Equal($"{{\"V\":[{{\"Seen\":1}},{Failed}]}}", InTime(() => Json(Engine(null).Present(new Box { V = Growing.All }, 5).Items![0])));
+        }
+
+        public class OneShot : IEnumerable<int>
+        {
+            private readonly Queue<int> _left = new Queue<int>(new[] { 1, 2, 3 });
+            public IEnumerator<int> GetEnumerator() { while (_left.Count > 0) yield return _left.Dequeue(); }
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+
+        public class BadDispose : IEnumerable<int>, IEnumerator<int>
+        {
+            public IEnumerator<int> GetEnumerator() => this;
+            IEnumerator IEnumerable.GetEnumerator() => this;
+            private int _at;
+            public int Current => _at;
+            object IEnumerator.Current => _at;
+            public bool MoveNext() => ++_at <= 2;
+            public void Reset() { }
+            public void Dispose() => throw new InvalidOperationException("dispose");
+        }
+
+        [Fact]
+        public void OddEnumerators()
+        {
+            Assert.Equal("3", Json(Engine(new OneShot()).Execute("h | select V[-1]").Rows![0][0]));
+            Assert.Equal("null", Json(Engine(new OneShot()).Execute("h | select V[-4]").Rows![0][0]));
+            Assert.Equal("[1,2]", Json(Engine(null).Present(new Box { V = new BadDispose() }).Items![0]!["V"]));
+            Assert.Equal("2", Json(Engine(new BadDispose()).Execute("h | select V.count()").Rows![0][0]));
+            var offset = Array.CreateInstance(typeof(int), new[] { 3 }, new[] { 5 });
+            offset.SetValue(7, 6);
+            Assert.Equal("[[0,7,0],7,0,3]", "[" + string.Join(",", Engine(offset).Execute("h | select V V[1] V[-1] V.Count").Rows![0].Select(Json)) + "]");
+        }
+
+        private sealed class EndlessKeys : RqlTypeAdapter<Holder>
+        {
+            protected override void Members(MemberTable<Holder> m) =>
+                m.Map("Vm", _ => new Endless().Select(i => "k" + i), (_, k) => 1);
+        }
+
+        [Fact]
+        public void EndlessVirtualMap()
+        {
+            var e = Engine(null);
+            e.AddAdapter(new EndlessKeys());
+            var shown = InTime(() => Json(e.Execute("h | select Vm").Rows![0][0]));
+            Assert.StartsWith("{\"k0\":1,", shown);
+            Assert.EndsWith("\"…\":\"+?\"}", shown);
+            Assert.True(InTime(() => e.Present(new Pair { V = new Holder() }, 3)).Ok);
+        }
+
         // Nothing is read beyond what is needed.
         [Fact]
         public void ReadsOnlyWhatItNeeds()
@@ -252,6 +354,10 @@ Assert.Equal("budget-exceeded", InTime(() => Assert.Throws<RqlException>(() => e
             var huge = new Huge();
             Engine(null).Present(new Box { V = huge });
             Assert.Equal(21, huge.Read);
+            // Counting shares one allowance per result: many endless ones do not add up.
+            var many = Enumerable.Range(0, 10).Select(_ => new Endless()).ToList();
+            Engine(null).Present(new Box { V = many });
+            Assert.InRange(many.Sum(m => m.Read), 100_000, 101_000);
             var endless = new Endless();
             Engine(endless).Execute("s | first 3");
             Assert.Equal(3, endless.Read);

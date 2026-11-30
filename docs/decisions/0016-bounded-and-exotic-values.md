@@ -27,9 +27,10 @@ crashed, lost their value or ran code nobody asked for.
    would be a partial change) and is a warning where recursion found it, like a throwing getter.
 4. **Write-only members are members**, so agents find and set them, and reading one is an error *value* plus a warning, not a
    failure: in a mixed stream another type's member of that name is readable. They are written last and reported when they
-   could not be restored; an honest message beats refusing them. Receipts show `"(write-only)"`, like `"(dry-run)"`; host
+   could not be restored; an honest message beats refusing them (a `set` that also moves the object they are reached through is
+   refused: written last, they would reach another object than the planned one). Receipts show `"(write-only)"`, like `"(dry-run)"`; host
    records carry `OldKnown = false`, so an undo that writes old values back skips them.
-5. **Enumerable objects**: own public writable members and no sign of a collection (§1.1). `Add` and an `int` indexer keep
+5. **Enumerable objects**: public writable members, declared or inherited, and no sign of a collection (§1.1). `Add` and an `int` indexer keep
    lists that are enumerable without `ICollection` (`HttpHeaders`, Unity's `NativeList`, `NativeHashMap`, `DynamicBuffer`).
    Scanned: of the 702 enumerable non-map types of .NET 10, Newtonsoft.Json and GodotSharp 4.5.1, the rule makes objects of
    `XmlNode` and its subclasses, `TypedTableBase<T>` (a `DataTable`, which is an object already) and Newtonsoft's `JValue` /
@@ -47,7 +48,8 @@ crashed, lost their value or ran code nobody asked for.
    explicit-only; types, methods and assemblies encode as their name and are never walked.
 9. **No silent rounding**: in .NET an integer literal no double holds stays a 64-bit integer in text and plans, integers
    compare, group, convert and encode by their own value. Dates, time spans, ids and URIs are written as the text they are
-   shown as (ISO 8601 only: a culture's date order would swap day and month).
+   shown as (ISO 8601 only: a culture's date order would swap day and month; a time span needs its colon). These conversions only
+   decide where nothing else fits, so an overload or constructor that takes the text keeps it.
 10. **The schema lists constructor parameter types** only for types a literal builds through a constructor
     (`BuiltByConstructor`), as `describe` and `LiteralShapes` do.
 

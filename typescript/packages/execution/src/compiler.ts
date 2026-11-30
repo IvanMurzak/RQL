@@ -3,6 +3,7 @@
  * Kleene logic, comparisons, arithmetic, core functions and collection methods.
  * Port of dotnet/Rql.Execution/Compiler.cs.
  */
+import { close, readTick } from './guard.js';
 import { RqlError, diagnostic, formatNumber, segmentToString, type CallExpr, type Expr, type OpExpr, type PathExpr } from '@rql/contracts';
 import { elements, findMapKey, indexAt, isMapLike, mapEntries, mapGet, sizeOf, type MapLike } from './collections.js';
 import { firstAnswer, type AnyAdapter } from './adapters.js';
@@ -884,6 +885,8 @@ export function equal(x: Exec, a: unknown, b: unknown): Truth {
 function listEqual(x: Exec, a: object, ia: TypeInfo, b: object, ib: TypeInfo): Truth {
   if (a === b) return true;
   if (compareDepth >= MAX_COMPARE_DEPTH) return undefined; // a list nested this deep (or containing itself) is not compared
+  // Two arrays state their size: no element needs to be compared when they differ.
+  if (Array.isArray(a) && Array.isArray(b) && a.length !== b.length) return false;
   const eb = elements(b, ib)[Symbol.iterator]();
   let unknown = false;
   let ended = false;
@@ -891,6 +894,7 @@ function listEqual(x: Exec, a: object, ia: TypeInfo, b: object, ib: TypeInfo): T
   try {
     // Read only as far as needed: up to the first difference, a length included.
     for (const el of elements(a, ia)) {
+      readTick();
       const other = eb.next();
       if (other.done === true) {
         ended = true;
@@ -904,7 +908,7 @@ function listEqual(x: Exec, a: object, ia: TypeInfo, b: object, ib: TypeInfo): T
     ended = true;
   } finally {
     compareDepth--;
-    if (!ended) eb.return?.();
+    if (!ended) close(eb);
   }
   return unknown ? undefined : true;
 }

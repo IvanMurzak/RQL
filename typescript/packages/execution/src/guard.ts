@@ -5,7 +5,8 @@ import { RqlError } from '@rql/contracts';
 export interface Reader {
   readonly maxVisited: number;
   readonly budgetsAdjustable: boolean;
-  checkReadTime(): void;
+  /** One element read: looks at the clock now and then, across all collections. */
+  readTick(): void;
 }
 
 let running: Reader | undefined;
@@ -30,6 +31,20 @@ const typeName = (o: object): string => (o as { constructor?: { name?: string } 
 export function readFailed(source: object, e: unknown): RqlError {
   const name = e instanceof Error ? e.name : typeof e;
   return new RqlError('getter-threw', `reading the elements of ${typeName(source)} failed: ${name}: ${e instanceof Error ? e.message : String(e)}`);
+}
+
+/** Ends an iterator early; an error on the way out must not hide what was read (or why reading stopped). */
+export function close(it: Iterator<unknown>): void {
+  try {
+    it.return?.();
+  } catch {
+    // the host's cleanup failed: nothing to report about the elements
+  }
+}
+
+/** A tick of the running execution where stored collections nest: small ones multiply without any of them being long. */
+export function readTick(): void {
+  running?.readTick();
 }
 
 /** The elements of a host iterable: bounded (`budget-exceeded`, `timeout`), a failing iterator is `getter-threw`. */
@@ -66,11 +81,10 @@ export function* guard<T>(source: object, items: () => Iterable<T>): Generator<T
           'read a bounded part of it: stream it (… | get <path> | first 10) or index it ([0])' + (x?.budgetsAdjustable === false ? '' : ', or raise budgets.maxVisited'),
         );
       }
-      // A slow iterator spends the time, not the count: look at the clock often.
-      if ((read & 15) === 0) x?.checkReadTime();
+      x?.readTick();
       yield r.value;
     }
   } finally {
-    if (!done) it.return?.();
+    if (!done) close(it);
   }
 }

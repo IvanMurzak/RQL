@@ -127,7 +127,7 @@ namespace Rql.Tests
             (typeof(char), "\"a\"", "\"a\""), (typeof(char), "\"ab\"", "!expected char"), (typeof(decimal), "0.1", "0.1"),
             (typeof(DateTime), "\"2020-01-02T03:04:05Z\"", "\"2020-01-02T03:04:05.0000000Z\""), (typeof(DateTime), "\"2020-01-02T03:04:05.5\"", "\"2020-01-02T03:04:05.5000000\""), (typeof(DateTime), "\"2020-01-02\"", "\"2020-01-02T00:00:00.0000000\""), (typeof(DateTime), "\"01/02/2020\"", "!expected DateTime as text, e.g. "), (typeof(DateTime?), "null", "null"),
             (typeof(DateTimeOffset), "\"2020-01-02T03:04:05+02:00\"", "\"2020-01-02T03:04:05.0000000+02:00\""), (typeof(DateTimeOffset), "\"2020-01-02T03:04:05Z\"", "\"2020-01-02T03:04:05.0000000+00:00\""), (typeof(DateTimeOffset), "\"2020-01-02T03:04:05\"", "!expected DateTimeOffset"),
-            (typeof(TimeSpan), "\"1.00:01:01.5\"", "\"1.00:01:01.5000000\""), (typeof(TimeSpan), "61", "!expected TimeSpan"), (typeof(Guid), "\"00000000-0000-0000-0000-000000000001\"", "\"00000000-0000-0000-0000-000000000001\""), (typeof(Guid), "\"x\"", "!expected Guid"), (typeof(Uri), "\"http://a/b\"", "\"http://a/b\""), (typeof(Uri), "\"\"", "!expected Uri"),
+            (typeof(TimeSpan), "\"1.00:01:01.5\"", "\"1.00:01:01.5000000\""), (typeof(TimeSpan), "61", "!expected TimeSpan"), (typeof(TimeSpan), "\"30\"", "!expected TimeSpan as text"), (typeof(Guid), "\"00000000-0000-0000-0000-000000000001\"", "\"00000000-0000-0000-0000-000000000001\""), (typeof(Guid), "\"x\"", "!expected Guid"), (typeof(Uri), "\"http://a/b\"", "\"http://a/b\""), (typeof(Uri), "\"\"", "!expected Uri"),
             (typeof(int[,]), "[[1, 2], [3, 4]]", "[[1,2],[3,4]]"), (typeof(int[,]), "[[1], [2, 3]]", "!the rows differ in length"), (typeof(int[,]), "[1]", "![0]: expected int[]"), (typeof(int[,]), "[]", "[]"), (typeof(int[,,]), "[[[1], [2]]]", "[[[1],[2]]]"), (typeof(int[][]), "[[1], [2, 3]]", "[[1],[2,3]]"),
             (typeof(HashSet<int>), "[1, 1]", "[1]"), (typeof(IReadOnlyList<int>), "[1]", "[1]"), (typeof(Collection<int>), "[1]", "[1]"), (typeof(Queue<int>), "[1]", "!collection has no Add"), (typeof(ISet<int>), "[1]", "!unsupported collection type"), (typeof(ImmutableArray<int>), "[1]", "!adding to ImmutableArray<int> failed"), (typeof(ImmutableList<int>), "[1]", "!cannot construct ImmutableList<int>"),
             (typeof(ReadOnlyCollection<int>), "[1]", "!cannot construct"), (typeof(ArraySegment<int>), "[1]", "!collection has no Add"), (typeof(Memory<int>), "[1]", "!expected Memory"), (typeof(ConcurrentBag<int>), "[1]", "[1]"), (typeof(List<List<List<List<int>>>>), "[[[[1]]]]", "[[[[1]]]]"),
@@ -193,6 +193,98 @@ namespace Rql.Tests
             Assert.Equal(PlanCodec.Serialize(plan), PlanCodec.Serialize(back));
             Assert.Contains("18446744073709551615", PlanCodec.Serialize(back));
             Assert.Contains("-9007199254740993", PlanCodec.Serialize(back));
+        }
+
+        public enum Wide : long { A = 9007199254740992, B = 9007199254740993 }
+
+        public class Keyed
+        {
+            public Dictionary<long, string> M { get; set; } = new Dictionary<long, string> { [9007199254740992] = "a", [9007199254740993] = "b" };
+            public Dictionary<ulong, string> U { get; set; } = new Dictionary<ulong, string> { [ulong.MaxValue] = "u" };
+            public Dictionary<BigInteger, string> B { get; set; } = new Dictionary<BigInteger, string> { [5] = "five" };
+            public long L { get; set; } = 9007199254740993;
+            public decimal D { get; set; } = 9007199254740993m;
+            public Wide E { get; set; } = Wide.B;
+            public Half H { get; set; } = (Half)0.1;
+            public float F { get; set; }
+        }
+
+        // The same for map keys (read, written, shown), text, decimals, enums; Half like float.
+        [Fact]
+        public void LargeIntegersAreExactAsKeysTextAndEnums()
+        {
+            var k = new Keyed();
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            e.AddSource("k", () => k);
+            QueryResult Set(string q) => e.Execute("k | set " + q, options: new QueryOptions { AllowMutation = true });
+            foreach (var (expr, expected) in new[]
+                     {
+                         ("M[9007199254740993]", "\"b\""), ("M[9007199254740992]", "\"a\""), ("M[\"9007199254740993\"]", "\"b\""), ("M[L]", "\"b\""), ("U[18446744073709551615]", "\"u\""), ("B[5]", "\"five\""),
+                         ("M", "{\"9007199254740992\":\"a\",\"9007199254740993\":\"b\"}"), ("\"id \" + L", "\"id 9007199254740993\""), ("D == 9007199254740993", "true"), ("D == L", "true"), ("D > 9007199254740992", "true"),
+                         ("E == 9007199254740992", "false"), ("E == 9007199254740993", "true"), ("H", "0.1"), ("H == 0.1", "true"),
+                     })
+                Assert.Equal((expr, expected), (expr, Json(e.Execute($"k | select r = ({expr})").Rows![0][0])));
+            Assert.True(Set("M[\"9007199254740993\"] = \"x\"").Ok);
+            Assert.Equal(("a", "x", 2), (k.M[9007199254740992], k.M[9007199254740993], k.M.Count));
+            Assert.True(Set("M = {\"9007199254740995\": \"y\"}").Ok);
+            Assert.Equal(9007199254740995, k.M.Keys.Single());
+            Assert.True(Set("E = 9007199254740992, D = L, L = D").Ok);
+            Assert.Equal((Wide.A, 9007199254740993m, 9007199254740993), (k.E, k.D, k.L));
+            // A finite number never becomes an infinity.
+            foreach (var bad in new[] { "H = 100000", "F = 1e300", "H = 1e300" }) Assert.Equal("coercion-failed", Set(bad).Diagnostics[0].Code);
+            var plan = PlanCodec.Deserialize("{\"rql\":\"0.1\",\"source\":{\"path\":[\"k\"]},\"stages\":[{\"op\":\"select\",\"fields\":[{\"name\":\"v\",\"expr\":{\"path\":[\"M\",{\"key\":9007199254740995}]}}]}]}");
+            Assert.Equal("\"y\"", Json(e.Execute(plan).Rows![0][0]));
+            Assert.Contains("{\"key\":9007199254740995}", PlanCodec.Serialize(plan));
+        }
+
+        public class Taker
+        {
+            public string Called = "";
+            [RqlCallable] public void Uri(Uri u) => Called = "Uri";
+            [RqlCallable] public void F(Uri u) => Called = "Uri";
+            [RqlCallable] public void F(string s) => Called = "string";
+            [RqlCallable] public void G(BigInteger b) => Called = "BigInteger";
+            [RqlCallable] public void G(int i) => Called = "int";
+        }
+
+        public class Link
+        {
+            public Link(Uri href) { Made = "Uri"; }
+            public Link(string href) { Made = "string"; }
+            public string Made { get; }
+        }
+
+        public class Node : IEnumerable<Node>
+        {
+            private readonly List<Node> _children = new List<Node>();
+            public int Count => _children.Count;
+            public Node Add(Node child) { _children.Add(child); return child; }
+            public IEnumerator<Node> GetEnumerator() => _children.GetEnumerator();
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+
+        // Text and wide numbers became values of more types: whatever took them before still does.
+        [Fact]
+        public void NewConversionsChangeNoChoice()
+        {
+            var t = new Taker();
+            var of = new Of<Node>();
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            e.AddSource("t", () => t);
+            e.AddSource("o", () => of);
+            e.AddFunction("x.nodes", _ => new List<Node> { new Node(), new Node() });
+            foreach (var (call, called) in new[] { ("F(\"abc\")", "string"), ("G(5)", "int"), ("G(9007199254740993)", "BigInteger"), ("Uri(\"a\")", "Uri") })
+            {
+                var r = e.Execute("t | call " + call, options: new QueryOptions { AllowMutation = true });
+                Assert.True(r.Ok, r.Diagnostics.FirstOrDefault()?.Message);
+                Assert.Equal((call, called), (call, t.Called));
+            }
+            Assert.True(e.TryEvaluateValue("{href: \"x\"}", typeof(Link), out var link, out var error), error);
+            Assert.Equal("string", ((Link)link!).Made);
+            Assert.True(e.Execute("o | set V = x.nodes()", options: new QueryOptions { AllowMutation = true }).Ok); // Add returns the element
+            Assert.Equal(2, of.V.Count);
         }
 
         [Fact]

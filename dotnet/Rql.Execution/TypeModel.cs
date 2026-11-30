@@ -98,7 +98,7 @@ namespace Rql.Execution
         public bool CopyOnRead { get; private set; }
         public int Order { get; }
         public string? Description { get; private set; }
-        internal Action<object, object?>? Setter { get; private set; }
+        internal Action<object, object?>? Setter { get; set; }
         /// <summary>Adapter validation of a coerced value before any write; returns a rejection reason or null.</summary>
         internal Func<object, object?, string?>? Validate { get; private set; }
 
@@ -108,10 +108,15 @@ namespace Rql.Execution
         {
             if (Setter != null) { Setter(target, value); return; }
             if (Member == null || !CanWriteReflected) throw new InvalidOperationException($"member '{Name}' is read-only");
+            Assign(Member, target, value);
+        }
+
+        internal static void Assign(MemberInfo member, object target, object? value)
+        {
             try
             {
-                if (Member is PropertyInfo p) p.SetValue(target, value);
-                else ((FieldInfo)Member).SetValue(target, value);
+                if (member is PropertyInfo p) p.SetValue(target, value);
+                else ((FieldInfo)member).SetValue(target, value);
             }
             catch (TargetInvocationException ex) when (ex.InnerException != null)
             {
@@ -395,7 +400,7 @@ namespace Rql.Execution
         /// Whether an enumerable type is an object with members (spec §1.1 "Enumerable objects"): what the host declared
         /// (<see cref="TreatAsObject"/> / <see cref="TreatAsList"/>) or the type's author (<see cref="RqlKindAttribute"/>) for
         /// the type or its nearest base; else, for a type that is no collection by any of the usual signs, whether it has a
-        /// public writable member of its own (Unity's Transform).
+        /// public writable member, declared or inherited (Unity's Transform).
         /// </summary>
         private static bool IsObjectKind(Type t)
         {
@@ -405,13 +410,20 @@ namespace Rql.Execution
                 var kind = b.GetCustomAttribute<RqlKindAttribute>(inherit: false);
                 if (kind != null) return kind.IsObject;
             }
+            try { return HasOwnState(t); }
+            // Signatures that do not load (a missing assembly): as before, a list.
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; }
+        }
+
+        private static bool HasOwnState(Type t)
+        {
             // The dictionary interfaces are collections too.
             if (typeof(ICollection).IsAssignableFrom(t) || typeof(IEnumerator).IsAssignableFrom(t)
                 || FindGeneric(t, typeof(ICollection<>)) != null || FindGeneric(t, typeof(IReadOnlyCollection<>)) != null) return false;
             const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance;
             if (t.GetMember("Add", MemberTypes.Method, flags).Length > 0) return false;
             if (t.GetProperties(flags).Any(p => p.GetIndexParameters() is ParameterInfo[] ps && ps.Length == 1 && ps[0].ParameterType == typeof(int))) return false;
-            return DeclaredMembers(t).Any(Writable);
+            return DeclaredMembers(t).Any(m => Writable(m.member) || (m.overridden != null && !m.member.IsDefined(typeof(RqlReadOnlyAttribute)) && HasPublicSetter(m.overridden)));
         }
 
         // Cached delegate: a method-group argument would allocate a new delegate on every lookup.
@@ -513,7 +525,7 @@ namespace Rql.Execution
                     var g = MakeGetter(countProp);
                     info.CountGetter = o => (int)g(o)!;
                 }
-                info.IsStored = (t.IsArray && t.GetArrayRank() == 1) || (t.IsGenericType && t.GetGenericTypeDefinition() is Type def && (def == typeof(List<>) || def == typeof(HashSet<>) || def == typeof(Dictionary<,>)));
+                info.IsStored = t.IsSZArray || (t.IsGenericType && t.GetGenericTypeDefinition() is Type def && (def == typeof(List<>) || def == typeof(HashSet<>) || def == typeof(Dictionary<,>)));
                 // Collections expose no members: .Count/.Length are handled by the evaluator (spec §3).
                 return info;
             }
@@ -546,14 +558,18 @@ namespace Rql.Execution
             return chain;
         }
 
-        private MemberAccessor Accessor(MemberInfo m, int order, bool reflection = false)
+        private MemberAccessor Accessor(MemberInfo m, int order, bool reflection = false, PropertyInfo? overridden = null)
         {
             bool owning = !m.IsDefined(typeof(RqlReferenceAttribute));
-            bool readable = !(m is PropertyInfo p) || HasPublicGetter(p);
-            return new MemberAccessor(m, TypeOf(m), readable ? MakeGetter(m) : MemberAccessor.Unreadable(m.Name), Writable(m), owning, order)
+            // An override of one accessor reads or writes through the other one of the property it overrides.
+            var getter = m is PropertyInfo p && !HasPublicGetter(p) ? overridden != null && HasPublicGetter(overridden) ? overridden : null : m;
+            var setter = m is PropertyInfo q && !HasPublicSetter(q) && overridden != null && HasPublicSetter(overridden) ? overridden : null;
+            bool writable = Writable(m) || (setter != null && !m.IsDefined(typeof(RqlReadOnlyAttribute)));
+            return new MemberAccessor(m, TypeOf(m), getter != null ? MakeGetter(getter) : MemberAccessor.Unreadable(m.Name), writable, owning, order)
             {
-                CanRead = readable,
+                CanRead = getter != null,
                 ExplicitOnly = reflection || HasEffect(m),
+                Setter = writable && setter != null ? (o, v) => MemberAccessor.Assign(setter, o, v) : (Action<object, object?>?)null,
             };
         }
 
@@ -571,12 +587,12 @@ namespace Rql.Execution
         /// so a <c>new</c> member hides the base's whatever its kind), in declaration order from the root base down. An override
         /// of one accessor keeps the other one of the property it overrides.
         /// </summary>
-        private static List<MemberInfo> DeclaredMembers(Type t)
+        private static List<(MemberInfo member, PropertyInfo? overridden)> DeclaredMembers(Type t)
         {
             var names = new List<string>();
-            var byName = new Dictionary<string, MemberInfo>(StringComparer.Ordinal);
+            var byName = new Dictionary<string, (MemberInfo member, PropertyInfo? overridden)>(StringComparer.Ordinal);
             // Values of these types cannot be boxed, so they have no members.
-            if (Construction.IsByRefLike(t) || t.IsPointer || t.IsByRef) return new List<MemberInfo>();
+            if (Construction.IsByRefLike(t) || t.IsPointer || t.IsByRef) return new List<(MemberInfo, PropertyInfo?)>();
             const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
             foreach (var decl in Chain(t))
             {
@@ -585,35 +601,32 @@ namespace Rql.Execution
                 // A level whose signatures do not load (a missing assembly) has no members; the others keep theirs.
                 try { (fields, properties) = (decl.GetFields(flags), decl.GetProperties(flags)); }
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { continue; }
-                foreach (var f in fields.OrderBy(f => f.MetadataToken)) Put(f);
+                foreach (var f in fields.OrderBy(f => f.MetadataToken)) Put(f, null);
                 foreach (var p in properties.OrderBy(p => p.MetadataToken))
-                {
-                    if (!IsProperty(p)) continue;
-                    if (byName.TryGetValue(p.Name, out var b) && b is PropertyInfo overridden && Keeps(overridden, p)) continue;
-                    Put(p);
-                }
+                    if (IsProperty(p)) Put(p, byName.TryGetValue(p.Name, out var b) ? Other(b, p) : null);
             }
-            return names.Select(n => byName[n]).Where(IsValueMember).ToList();
+            return names.Select(n => byName[n]).Where(m => IsValueMember(m.member)).ToList();
 
-            void Put(MemberInfo m)
+            void Put(MemberInfo m, PropertyInfo? overridden)
             {
                 if (!byName.ContainsKey(m.Name)) names.Add(m.Name);
-                byName[m.Name] = m;
+                byName[m.Name] = (m, overridden);
             }
         }
 
         private static bool IsProperty(PropertyInfo p) => (HasPublicGetter(p) || HasPublicSetter(p)) && p.GetIndexParameters().Length == 0;
 
         /// <summary>
-        /// Whether <paramref name="p"/> overrides one accessor only of <paramref name="baseProperty"/>, which has both: the base
-        /// property then reads and writes through both (the accessors are virtual).
+        /// The property that has the accessor <paramref name="p"/> lacks, when it overrides the other one only; null: none. What the
+        /// member is (attributes, declaring type) stays the override's.
         /// </summary>
-        private static bool Keeps(PropertyInfo baseProperty, PropertyInfo p)
+        private static PropertyInfo? Other((MemberInfo member, PropertyInfo? overridden) known, PropertyInfo p)
         {
-            var accessor = p.GetMethod ?? p.SetMethod!;
-            bool overrides = accessor.IsVirtual && (accessor.Attributes & MethodAttributes.NewSlot) == 0;
-            return overrides && baseProperty.PropertyType == p.PropertyType && !p.IsDefined(typeof(RqlIgnoreAttribute)) && !p.IsDefined(typeof(RqlReadOnlyAttribute))
-                && (HasPublicGetter(baseProperty) && !HasPublicGetter(p) || HasPublicSetter(baseProperty) && !HasPublicSetter(p));
+            var accessor = HasPublicGetter(p) ? p.GetMethod! : p.SetMethod!;
+            if (!(known.member is PropertyInfo b) || !accessor.IsVirtual || (accessor.Attributes & MethodAttributes.NewSlot) != 0 || b.PropertyType != p.PropertyType) return null;
+            foreach (var other in new[] { b, known.overridden })
+                if (other != null && (!HasPublicGetter(p) && HasPublicGetter(other) || !HasPublicSetter(p) && HasPublicSetter(other))) return other;
+            return null;
         }
 
         /// <summary>
@@ -640,16 +653,23 @@ namespace Rql.Execution
         };
 
         // Type.IsFunctionPointer (.NET 8); older runtimes show the type as IntPtr.
-        private static readonly Func<Type, bool> IsFunctionPointer =
-            typeof(Type).GetProperty("IsFunctionPointer")?.GetMethod is MethodInfo get
-                ? (Func<Type, bool>)get.CreateDelegate(typeof(Func<Type, bool>))
-                : _ => false;
+        private static readonly Func<Type, bool> IsFunctionPointer = FunctionPointerTest();
+
+        private static Func<Type, bool> FunctionPointerTest()
+        {
+            try
+            {
+                if (typeof(Type).GetProperty("IsFunctionPointer")?.GetMethod is MethodInfo get) return (Func<Type, bool>)get.CreateDelegate(typeof(Func<Type, bool>));
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { } // a runtime that cannot bind it has no such types either
+            return _ => false;
+        }
 
         private void BuildMembers(TypeInfo info, Type t, RqlTypeAdapter[] adapters)
         {
             var members = new List<MemberAccessor>();
             info.IsReflection = IsReflectionType(t);
-            foreach (var m in DeclaredMembers(t)) members.Add(Accessor(m, members.Count, info.IsReflection));
+            foreach (var (m, overridden) in DeclaredMembers(t)) members.Add(Accessor(m, members.Count, info.IsReflection, overridden));
 
             string? identityName = null, displayName = null;
             var methods = t.GetMethods(BindingFlags.Public | BindingFlags.Instance)
@@ -670,6 +690,8 @@ namespace Rql.Execution
                 if (table.IdentityName != null) identityName = table.IdentityName;
                 if (table.DisplayName != null) displayName = table.DisplayName;
             }
+
+            members.RemoveAll(m => !m.CanRead && !m.CanWrite); // a set-only property made read-only is nothing
 
             // Liveness is applied once, at member reads: a destroyed value reads as null for every consumer (spec §13).
             if (LivenessOn)

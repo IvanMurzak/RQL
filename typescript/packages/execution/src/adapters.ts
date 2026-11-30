@@ -28,7 +28,7 @@ export interface VirtualMemberSpec<T extends object, V = unknown> {
   type?: TypeRef;
   /** Absent: a write-only member (spec §3), which can be set and is never read. */
   get?(target: T): V;
-  /** Optional setter; MUST round-trip the getter (`set(get())` restores the state) for rollbacks. */
+  /** Optional setter; with a getter it MUST round-trip it (`set(get())` restores the state) for rollbacks. */
   set?(target: T, value: V): void;
   /** Runs while a mutation is planned (before any write); returns a rejection reason, or undefined to accept. */
   validate?(target: T, value: V): string | undefined;

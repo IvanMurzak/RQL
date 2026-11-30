@@ -1080,7 +1080,7 @@ export function distinctKey(x: Exec, v: unknown): unknown {
     if (info.isList && listKeyDepth < MAX_COMPARE_DEPTH) {
       listKeyDepth++;
       try {
-        return `l:[${[...elements(v, info)].map((e) => keyPart(x, x.live(e ?? null))).join(',')}]`;
+        return `l:[${[...elements(v, info)].map((e) => (x.readTick(), keyPart(x, x.live(e ?? null)))).join(',')}]`;
       } finally {
         listKeyDepth--;
       }

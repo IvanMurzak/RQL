@@ -1,6 +1,8 @@
 // Live value → JSON (spec §6). Mirrors dotnet/Rql.Execution/Encoder.cs and Describe.cs.
 #include <algorithm>
 #include <cmath>
+#include <exception>
+#include <optional>
 
 #include "exec.hpp"
 
@@ -46,7 +48,14 @@ Json Encoder::inline_object(const Value& obj, int depth) {
             mv = Value::error("getter-threw", ex.what());
         }
         if (mv.is_list() || mv.is_map()) {
-            o.set(m.name, friendly_type_of(mv) + "[" + std::to_string(collection_size(mv)) + "]");
+            std::string size = "?";
+            try {
+                size = std::to_string(collection_size(mv));
+            } catch (const RqlException&) {
+                throw;
+            } catch (const std::exception&) {  // a host adapter that throws: the size is not known (spec §6)
+            }
+            o.set(m.name, friendly_type_of(mv) + "[" + size + "]");
             continue;
         }
         if (mv.is_object()) {
@@ -75,7 +84,11 @@ bool Encoder::enter(const void* collection) {
     return true;
 }
 
+// Values one item or cell may write out: nested lists of fresh lists multiply per level (the byte budget only drops whole items).
+constexpr int kMaxEncodedValues = 100000;
+
 Json Encoder::encode(const Value& v, int depth) {
+    if (depth == 0) values_ = 0;
     if (x_.is_dead(v)) return Json();  // destroyed objects encode as null (spec §13 liveness)
     // Adapter encoding first (spec §13): the first adapter that encodes wins.
     if (x_.has_capability(Capability::Encode)) {
@@ -85,6 +98,7 @@ Json Encoder::encode(const Value& v, int depth) {
             if (auto j = first_answer(encoders, [&](const TypeAdapter& a) { return a.encode(v, ctx); })) return std::move(*j);
         }
     }
+    if ((v.is_list() || v.is_map() || v.is_struct() || v.is_object()) && ++values_ > kMaxEncodedValues) return Json(kEllipsis);
     switch (v.kind()) {
         case Value::Kind::Missing:
         case Value::Kind::Null:
@@ -148,15 +162,31 @@ Json Encoder::encode(const Value& v, int depth) {
             Json o = Json::object();
             size_t n = 0, total = 0;
             size_t limit = static_cast<size_t>(std::max(0, x_.max_list_items));
-            v.map().for_each([&](const Value& k, const Value& val) {
-                ++total;
-                if (n >= limit) return true;
-                std::string key = to_text(k);
-                if (o.contains(key)) return true;
-                o.set(key, encode(val, depth + 1));
-                ++n;
-                return true;
-            });
+            std::exception_ptr inner;  // thrown while encoding a value, not by the map
+            try {
+                v.map().for_each([&](const Value& k, const Value& val) {
+                    ++total;
+                    if (n >= limit) return true;
+                    std::string key = to_text(k);
+                    if (o.contains(key)) return true;
+                    try {
+                        o.set(key, encode(val, depth + 1));
+                    } catch (...) {
+                        inner = std::current_exception();
+                        return false;
+                    }
+                    ++n;
+                    return true;
+                });
+            } catch (const RqlException&) {
+                throw;
+            } catch (const std::exception& ex) {  // a host adapter that throws ends the map with an error (spec §10)
+                Json error = encode(Value::error("getter-threw", ex.what()), depth + 1);
+                if (n == 0) return error;
+                o.set(kEllipsis, std::move(error));
+                return o;
+            }
+            if (inner) std::rethrow_exception(inner);
             if (total > n) o.set(kEllipsis, "+" + std::to_string(total - n));
             return o;
         }

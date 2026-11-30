@@ -250,7 +250,7 @@ Enemy#233|Transform.Position.y|25.52|27.52
 
 - Writes need the host switch **and** a mutation request; a mutation request must end in `set` or `call`.
 - `set` is all-or-nothing: every assignment is resolved and coerced before the first write, and written values are
-  restored if a later write fails. `call` validates every target before the first call; calls already made are not
+  restored if a later write fails (write-only members are written last; they cannot be). `call` validates every target before the first call; calls already made are not
   undone. A host batch validator sees the whole stage first, dry runs included. Dry runs return the receipt without
   changing anything. In values and arguments `$index` is the target's position in the stream entering `set` /
   `call` and `$count` the number of items in it (`missing` elsewhere).

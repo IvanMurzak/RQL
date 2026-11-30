@@ -3031,6 +3031,14 @@ private:
     size_t after_;
 };
 
+/// Twenty fresh lists of twenty fresh lists of …
+class NestedList final : public rql::IListAdapter {
+public:
+    size_t size() const override { return 20; }
+    rql::Value at(size_t) const override { return rql::Value::list(std::make_shared<NestedList>()); }
+    const rql::TypeDescriptor* type() const override { return nullptr; }
+};
+
 void write_only_tests() {
     rql::TypeRegistry reg;
     reg.object<Door>("Door")
@@ -3071,6 +3079,25 @@ void write_only_tests() {
     auto described = run(e, R"J({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"describe"}]})J", false);
     check(described.ok && described.types && described.types->dump().find(R"J({"name":"Code","type":"string","writable":true,"writeOnly":true})J") != std::string::npos, "write-only: describe");
 
+    // An override stays in its base's place and keeps its own setter and modifiers.
+    {
+        rql::TypeRegistry r2;
+        r2.object<Door>("Door").write_only<std::string>("Code", [](Door&, std::string) {}).member("Level", &Door::Level);
+        r2.object<Gate>("Gate").base<Door>().property("Code", [](Gate& g) { return g.code; }, [](Gate& g, std::string v) { g.code = v; }).describe("text");
+        Gate g2;
+        rql::Engine e2(r2);
+        e2.add_object_source("d", &g2);
+        e2.mutations().enabled = true;
+        auto r = run(e2, R"J({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"set","assign":[{"target":{"path":["Level"]},"value":{"lit":9}},{"target":{"path":["Code"]},"value":{"lit":"c"}}]}]})J", true);
+        check(r.ok && g2.Level == 9 && g2.code == "c", "override: the setter belongs to the overridden member");
+        check(r2.descriptor<Gate>()->find("Code")->description == "text", "override: modifiers too");
+    }
+    // Fresh lists in fresh lists: one cell is bounded.
+    {
+        e.add_function("t.nest", [](const std::vector<rql::Value>&) { return rql::Value::list(std::make_shared<NestedList>()); });
+        auto shown = run(e, R"J({"rql":"0.1","source":{"list":[{"lit":1}]},"stages":[{"op":"select","fields":[{"name":"v","expr":{"call":"t.nest","args":[]}}]}]})J");
+        check(shown.ok && shown.rows && (*shown.rows)[0][0].dump().size() < 5000000, "nested fresh lists: bounded");
+    }
     for (size_t after : {size_t(0), size_t(2)}) {
         rql::Value list = rql::Value::list(std::make_shared<FailingList>(after));
         e.add_function("t.failing", [list](const std::vector<rql::Value>&) { return list; });

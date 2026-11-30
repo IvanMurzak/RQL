@@ -212,8 +212,10 @@ export class Exec {
     return this.elapsedMs > (this.readDeadline ?? this.timeoutMs);
   }
 
-  checkReadTime(): void {
-    if (this.readTimeUp) throw this.timedOut();
+  private reads = 0;
+
+  readTick(): void {
+    if ((++this.reads & 15) === 0 && this.readTimeUp) throw this.timedOut();
   }
 
   private timedOut(): RqlError {

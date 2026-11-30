@@ -100,7 +100,7 @@ namespace Rql.Tests
             var part = Run(e, "d | set At.X = 1");
             Assert.Equal("writeonly-member", part.Diagnostics[0].Code);
             Assert.Equal("set the whole value: set At = …", part.Diagnostics[0].Hint);
-            Assert.Equal("readonly-member", Run(e, "d | set Denied = 1").Diagnostics[0].Code);
+            Assert.Equal("unknown-member", Run(e, "d | set Denied = 1").Diagnostics[0].Code); // neither readable nor writable: no member
             Assert.Equal("unknown-member", Run(e, "d | set Ignored = 1").Diagnostics[0].Code);
             e.Mutations.CanWrite = (t, m) => m.Name != "Code";
             Assert.Equal("permission-denied", Run(e, "d | set Code = \"1234\"").Diagnostics[0].Code);
@@ -119,6 +119,19 @@ namespace Rql.Tests
             Assert.Equal((false, 1, "broken"), (r.Ok, door.Level, door.Seen()));
             Assert.Equal("write 'Code' failed (lock is broken); 1 earlier write(s) were rolled back; 1 earlier write(s) to write-only members (Hidden) could NOT be restored: "
                 + "they have no readable old value; 'Code' is write-only, so what it changed before it failed could not be restored", r.Diagnostics[0].Message);
+        }
+
+        public class House { public int Id = 1; public Door Front { get; set; } = new Door(); public Door Spare = new Door { Id = 8 }; }
+
+        // Written last, so what it is reached through may not be assigned in the same set.
+        [Fact]
+        public void OrderThatWouldBeLostIsRefused()
+        {
+            var house = new House();
+            foreach (var set in new[] { "front.Code = \"1234\", Front = Spare", "Front = null, Front.Code = \"1234\"" })
+                Assert.Equal((set, "invalid-plan"), (set, Run(Engine(null, house), "d | set " + set).Diagnostics[0].Code));
+            Assert.Equal((0, 7), (house.Front.Opened, house.Front.Id));
+            Assert.True(Run(Engine(null, house), "d | set Front.Code = \"1234\", Front.Level = 2").Ok);
         }
 
         [Fact]

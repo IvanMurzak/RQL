@@ -162,7 +162,7 @@ namespace Rql.Execution
 
         public IEnumerator<KeyValuePair<string, TValue>> GetEnumerator()
         {
-            foreach (var k in KeyList.ToList()) yield return new KeyValuePair<string, TValue>(k, _spec.Get(_owner, k));
+            foreach (var k in KeyList) yield return new KeyValuePair<string, TValue>(k, _spec.Get(_owner, k));
         }
 
         IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();

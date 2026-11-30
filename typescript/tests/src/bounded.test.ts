@@ -100,6 +100,45 @@ test('evaluation fails with the budget that stopped it, or reads only the part i
   for (const bad of [new Endless(), new Failing(1), new Tree()]) assert.deepEqual(run(engine(bad), 'ref("Holder#1") | select N').rows, [[5]]);
 });
 
+class Branching {
+  *[Symbol.iterator](): Generator<Branching> {
+    for (let i = 0; i < 3; i++) yield new Branching();
+  }
+}
+
+test('nested small collections, subclasses and failing cleanup', () => {
+  const shared = (): unknown => {
+    let v: unknown = [1];
+    for (let i = 0; i < 30; i++) v = [v, v];
+    return v;
+  };
+  for (const make of [() => new Branching(), shared]) {
+    for (const q of ['b | distinct V', 'p | select r = (a == b)']) {
+      const e = engine(make());
+      e.defaults.timeoutMs = 300;
+      e.addSource('p', () => ({ a: make(), b: make() }));
+      assert.equal(run(e, q).diagnostics[0]?.code, 'timeout', q);
+    }
+  }
+  class EndlessSet extends Set<number> {
+    override [Symbol.iterator](): SetIterator<number> {
+      return new Endless()[Symbol.iterator]() as unknown as SetIterator<number>;
+    }
+  }
+  assert.equal(run(engine(new EndlessSet()), 'h | select r = (V contains -1)').diagnostics[0]?.code, 'budget-exceeded');
+  class BadCleanup {
+    *[Symbol.iterator](): Generator<number> {
+      try {
+        yield 1;
+        yield 2;
+      } finally {
+        throw new Error('cleanup');
+      }
+    }
+  }
+  assert.deepEqual(run(engine(new BadCleanup()), 'h | select V[0]').rows, [[1]]);
+});
+
 class Door {
   Id = 7;
   Level = 1;
@@ -169,6 +208,58 @@ test('write-only members are written last and reported when they cannot be resto
     "write 'Code' failed (lock is broken); 1 earlier write(s) were rolled back; 1 earlier write(s) to write-only members (Hidden) could NOT be restored: they have no readable old value; " +
       "'Code' is write-only, so what it changed before it failed could not be restored",
   );
+});
+
+class Base {
+  Id = 1;
+  p = 1;
+  get P(): number {
+    return this.p;
+  }
+  set P(v: number) {
+    this.p = v;
+  }
+}
+class OnlySets extends Base {
+  override set P(v: number) {
+    this.p = v;
+  }
+}
+
+test('declared write-only members: inherited, contradictory, reached through what is assigned', () => {
+  const types = new TypeModel().register(Base, { members: ['Id', { name: 'P', type: 'int' }] }).register(OnlySets, { members: [] });
+  const e = new RqlEngine({ types });
+  e.mutations.enabled = true;
+  e.addSource('d', () => new OnlySets());
+  assert.deepEqual(run(e, 'd | select P').rows, [[{ $error: 'writeonly-member' }]]);
+  assert.deepEqual(run(e, 'd | set P = 3').rows, [['OnlySets#1', 'P', '(write-only)', 3]]);
+  class Contradictory {
+    get tok(): string {
+      return 'secret';
+    }
+    set q(_v: number) {}
+  }
+  for (const member of [{ name: 'tok', writeOnly: true }, { name: 'q', readonly: true }]) {
+    const bad = new RqlEngine({ types: new TypeModel().register(Contradictory, { members: [member] }) });
+    bad.addSource('c', () => new Contradictory());
+    assert.equal(run(bad, 'c').diagnostics[0]?.code, 'internal-error', member.name);
+  }
+  const house = { front: new Door(), spare: new Door() };
+  const he = doors();
+  he.addSource('h', () => house);
+  assert.equal(run(he, 'h | set front.Code = "1234", front = spare').diagnostics[0]?.code, 'invalid-plan');
+  assert.equal(house.front.opened, 0);
+});
+
+test('a map view is counted by its keys, its values are not read', () => {
+  const types = new TypeModel().register(Base, { members: ['Id'] });
+  const e = new RqlEngine({ types });
+  e.addAdapter({
+    target: Base,
+    members: (m) => m.map<number>('M', { keys: () => ['a', 'b'], get: () => { throw new Error('read'); } }, t.int),
+  });
+  e.addSource('b', () => new Base());
+  assert.deepEqual(run(e, 'b | select M.Count len(M)').rows, [[2, 2]]);
 });
 
 test('undeclared objects: a setter without a getter is write-only', () => {

@@ -258,6 +258,7 @@ namespace Rql.Execution
                 }
             }
 
+            CheckWriteOnlyOrder(writes);
             IReadOnlyList<MutationRecord>? planned = null;
             ValidateBatch("set", () => planned ??= Records(writes));
             var records = HooksOn ? planned ?? Records(writes) : Array.Empty<MutationRecord>();
@@ -307,6 +308,22 @@ namespace Rql.Execution
             r.DryRun = _x.Options.DryRun;
             if (changed.Count < writes.Count) r.Unchanged = writes.Count - changed.Count;
             return r;
+        }
+
+        /// <summary>
+        /// Write-only members are written last, so a <c>set</c> that also assigns what one of them is reached through would write it
+        /// into another object than the planned one (spec §8).
+        /// </summary>
+        private static void CheckWriteOnlyOrder(List<PlannedWrite> writes)
+        {
+            foreach (var w in writes)
+            {
+                if (!w.WriteOnly) continue;
+                foreach (var o in writes)
+                    if (!o.WriteOnly && ReferenceEquals(o.Item, w.Item) && w.Label.Length > o.Label.Length && w.Label.StartsWith(o.Label, StringComparison.OrdinalIgnoreCase) && ".[".IndexOf(w.Label[o.Label.Length]) >= 0)
+                        throw new RqlException("invalid-plan", $"'{w.Label}' is write-only and written last, but '{o.Label}' is assigned in the same set; nothing was changed", null,
+                            "use two statements, in the order you mean");
+            }
         }
 
         /// <summary>The <c>old</c> cell of a write-only member's receipt row (spec §8).</summary>
@@ -453,8 +470,8 @@ namespace Rql.Execution
             {
                 if (seg.Kind != SegmentKind.Index)
                     throw new RqlException("invalid-plan", $"'{label}': lists can only be indexed ([i]) in set targets");
-                if (container is Array grid && grid.Rank > 1)
-                    throw new RqlException("readonly-member", $"'{label}': elements of a multi-dimensional array cannot be set one by one", null,
+                if (container is Array grid && !V.IsPlain(grid))
+                    throw new RqlException("readonly-member", $"'{label}': elements of a multi-dimensional or not zero-based array cannot be set one by one", null,
                         "assign the whole array: set <Member> = [[…], […]]");
                 if (!(container is IList list) || list.IsReadOnly)
                     throw new RqlException("readonly-member", $"'{label}': collection is not writable by index");
@@ -731,12 +748,14 @@ namespace Rql.Execution
         /// <param name="outer">The call's target: instanced object literals among the arguments are built for it (spec §4.5).</param>
         public static (CallableMethod? method, object?[]? args, string why, bool denied) Resolve(RqlKernel kernel, IReadOnlyList<CallableMethod> candidates, object?[] given, object? outer)
         {
-            // First without constructors that bind arguments; with them only when a literal needs one and nothing else fits.
+            // First without constructors that bind arguments and the conversions that came after them (text to dates and ids, wide
+            // numbers); with them only when a value needs one and nothing else fits.
             (kernel.ConstructorsOff, kernel.ConstructorSkipped) = (true, false);
+            (kernel.ConversionsOff, kernel.ConversionSkipped) = (true, false);
             (CallableMethod? method, object?[]? args, string why, bool denied) r;
             try { r = ResolveOnce(kernel, candidates, given, outer); }
-            finally { kernel.ConstructorsOff = false; }
-            return r.method == null && kernel.ConstructorSkipped ? ResolveOnce(kernel, candidates, given, outer) : r;
+            finally { kernel.ConstructorsOff = kernel.ConversionsOff = false; }
+            return r.method == null && (kernel.ConstructorSkipped || kernel.ConversionSkipped) ? ResolveOnce(kernel, candidates, given, outer) : r;
         }
 
         private static (CallableMethod? method, object?[]? args, string why, bool denied) ResolveOnce(RqlKernel kernel, IReadOnlyList<CallableMethod> candidates, object?[] given, object? outer)
@@ -1169,7 +1188,15 @@ namespace Rql.Execution
             if (best.Count > 1)
             {
                 var values = literal.Values.ToList();
-                var fit = best.Where(b => b.slots.Select((p, i) => p < 0 || MayTake(kernel, values[i], b.c.Parameters[p].Type)).All(ok => ok)).ToList();
+                List<(ConstructorCandidate c, int[] slots)> Taking() =>
+                    best.Where(b => b.slots.Select((p, i) => p < 0 || MayTake(kernel, values[i], b.c.Parameters[p].Type)).All(ok => ok)).ToList();
+                // As in overload resolution: the one that takes the values without the later conversions, else with them.
+                bool off = kernel.ConversionsOff;
+                kernel.ConversionsOff = true;
+                List<(ConstructorCandidate c, int[] slots)> fit;
+                try { fit = Taking(); }
+                finally { kernel.ConversionsOff = off; }
+                if (fit.Count == 0 && !off) fit = Taking();
                 if (fit.Count != 1)
                 {
                     why = $"the keys fit {best.Count} constructors of {info.ShortName} equally well: {Signatures(kernel.Types, best.Select(b => b.c))}; name the parameters of one";
@@ -1394,10 +1421,14 @@ namespace Rql.Execution
                     why = EnumNames.Expected(target);
                     return false;
                 }
-                if (V.TryNumber(v, out var dn) && Math.Floor(dn) == dn)
+                if (V.Integer(v) is BigInteger n)
                 {
-                    var e = Enum.ToObject(target, (long)dn);
-                    if (Enum.IsDefined(target, e)) { result = e; return true; }
+                    try
+                    {
+                        var e = Enum.ToObject(target, V.FromInteger(n, Enum.GetUnderlyingType(target)));
+                        if (Enum.IsDefined(target, e)) { result = e; return true; }
+                    }
+                    catch (OverflowException) { } // no entry has it
                 }
                 why = EnumNames.Expected(target);
                 return false;
@@ -1412,18 +1443,30 @@ namespace Rql.Execution
                 if (integral && Math.Floor(d) != d) { why = "expected an integer"; return false; }
                 try
                 {
-                    result = code == TypeCode.Single ? (float)d : System.Convert.ChangeType(d, target, CultureInfo.InvariantCulture);
+                    result = code == TypeCode.Single ? float.IsInfinity((float)d) && !double.IsInfinity(d) ? throw new OverflowException() : (float)d : System.Convert.ChangeType(d, target, CultureInfo.InvariantCulture);
                     return true;
                 }
                 catch (OverflowException) { why = "out of range for " + TypeModel.FriendlyName(target); return false; }
             }
 
+            // Forms that were no value of these types before: an overload or constructor that takes the value as it is wins.
+            bool text = V.IsString(v) && V.TextExample(target) != null;
+            if (kernel.ConversionsOff && (text || V.IsWideNumber(target)))
+            {
+                kernel.ConversionSkipped = true;
+                why = $"expected {TypeModel.FriendlyName(target)}";
+                return false;
+            }
             if (V.IsWideNumber(target))
             {
                 if (V.IsString(v) && BigInteger.TryParse(V.AsString(v), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed) && !V.IsHalf(target))
                     return Integer(parsed, target, out result, out why);
                 if (!V.TryNumber(v, out var d)) { why = V.IsHalf(target) ? "expected a number" : "expected an integer (or its digits as text)"; return false; }
-                if (V.IsHalf(target)) { result = V.ToHalf(d); return true; }
+                if (V.IsHalf(target))
+                {
+                    try { result = V.ToHalf(d); return true; }
+                    catch (OverflowException) { why = "out of range for " + TypeModel.FriendlyName(target); return false; }
+                }
                 if (V.Integer(v) is BigInteger whole) return Integer(whole, target, out result, out why);
                 why = "expected an integer";
                 return false;
@@ -1437,10 +1480,10 @@ namespace Rql.Execution
             }
             if (target == typeof(char) && v is string cs && cs.Length == 1) { result = cs[0]; return true; }
             if (target == typeof(bool)) { why = "expected true or false"; return false; }
-            if (V.IsString(v) && V.TextExample(target) is string example)
+            if (text)
             {
                 if (V.TryText(V.AsString(v), target, out result)) return true;
-                why = $"expected {TypeModel.FriendlyName(target)} as text, e.g. \"{example}\"";
+                why = $"expected {TypeModel.FriendlyName(target)} as text, e.g. \"{V.TextExample(target)}\"";
                 return false;
             }
 
@@ -1489,7 +1532,7 @@ namespace Rql.Execution
                     {
                         // An Add that returns another collection (an immutable one's) did not change this one.
                         var added = add.Invoke(inst, new[] { it });
-                        if (ReferenceEquals(added, inst) || !concrete.IsInstanceOfType(added)) continue;
+                        if (ReferenceEquals(added, inst) || ReferenceEquals(added, it) || !concrete.IsInstanceOfType(added)) continue;
                         why = $"{TypeModel.FriendlyName(concrete)} is immutable";
                         return false;
                     }

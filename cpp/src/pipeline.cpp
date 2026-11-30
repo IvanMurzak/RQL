@@ -1319,7 +1319,7 @@ std::vector<std::string> holders(Exec& x, const std::string& type_name) {
     for (auto* t : types) {
         const TypeView view = x.view(t);
         for (auto& m : view.members()) {
-            if (t->base && x.view(t->base).find(m.name)) continue;  // declared on the base
+            if (!m.can_read() || (t->base && x.view(t->base).find(m.name))) continue;  // write-only, or declared on the base
             if (holds(m.type)) add(t->name + "." + m.name);
         }
     }

@@ -360,7 +360,7 @@ export class VirtualMap extends StringMap {
     throw new TypeError('entries of a virtual map cannot be removed');
   }
   *entries(): IterableIterator<[string, unknown]> {
-    for (const k of [...this.keys()]) yield [k, this.spec.get(this.owner, k)];
+    for (const k of this.keys()) yield [k, this.spec.get(this.owner, k)];
   }
   override validate(key: string, value: unknown): string | undefined {
     return this.spec.validate?.(this.owner, key, value);
@@ -473,6 +473,8 @@ export interface MemberInit {
   readonly owning: boolean;
   readonly order: number;
   readonly description?: string | undefined;
+  /** Read and written as the object's own property of that name, so a subclass accessor decides what it can do. */
+  readonly plain?: boolean;
   /** Read only when a path names it (spec §13). */
   readonly explicitOnly?: boolean;
   /** The getter returns a copy: writes into the value are assigned back through the setter (spec §13). */
@@ -529,6 +531,15 @@ export class MemberAccessor {
   }
   get validate(): ((target: object, value: unknown) => string | undefined) | undefined {
     return this.init.validate;
+  }
+
+  get plain(): boolean {
+    return this.init.plain ?? false;
+  }
+
+  /** This member as a write-only one (spec §3). */
+  asWriteOnly(): MemberAccessor {
+    return new MemberAccessor({ ...this.init, get: unreadable(this.name), canRead: false }, this.model);
   }
 
   /** A copy with some properties changed (identity members, inheritance, adapters). */
@@ -1025,7 +1036,9 @@ export class TypeModel {
     const baseCtor = spec.base !== undefined ? spec.base ?? undefined : this.registeredAncestor(ctor);
     const base = baseCtor !== undefined ? this.infoForCtor(baseCtor) : undefined;
     const name = spec.name ?? ctor.name;
-    const members: MemberAccessor[] = base !== undefined ? [...base.rawMembers] : [];
+    // A subclass that overrides an accessor with a setter only hides the inherited getter.
+    const inherited = (m: MemberAccessor): MemberAccessor => (m.plain && m.canRead && m.canWrite && isSetterOnly(ctor.prototype as object, m.name) ? m.asWriteOnly() : m);
+    const members: MemberAccessor[] = base !== undefined ? base.rawMembers.map(inherited) : [];
     for (const ms of spec.members) {
       const m = this.makeMember(ctor, typeof ms === 'string' ? { name: ms } : ms, members.length);
       const i = members.findIndex((x) => x.name === m.name);
@@ -1172,7 +1185,8 @@ export class TypeModel {
         (o as Record<string, unknown>)[key] = v;
       };
     }
-    const writeOnly = rawSet !== undefined && (spec.writeOnly ?? (spec.get === undefined && isSetterOnly(ctor.prototype as object, key)));
+    const writeOnly = spec.writeOnly ?? (spec.get === undefined && isSetterOnly(ctor.prototype as object, key));
+    if (writeOnly && (rawSet === undefined || spec.readonly)) throw new Error(`type '${ctor.name}': member '${key}' can be neither read nor written`);
     const declared = unwrapNullable(type);
     let get: (o: object) => unknown;
     let set = rawSet;
@@ -1212,7 +1226,7 @@ export class TypeModel {
     }
     const canWrite = !spec.readonly && set !== undefined;
     const validate = spec.validate !== undefined ? spec.validate.bind(spec) : undefined;
-    return new MemberAccessor({ name: key, type, get: writeOnly ? unreadable(key) : get, set, canWrite, canRead: !writeOnly, owning: !spec.reference, order, description: spec.description, validate }, this);
+    return new MemberAccessor({ name: key, type, get: writeOnly ? unreadable(key) : get, set, canWrite, canRead: !writeOnly, plain: spec.get === undefined && spec.set === undefined, owning: !spec.reference, order, description: spec.description, validate }, this);
   }
 
   private makeMethod(spec: MethodSpec): MethodAccessor {

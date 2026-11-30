@@ -67,7 +67,7 @@ first), so a `Renderer` adapter refines what the `UnityEngine.Object` adapter co
 prints the resolved order.
 
 **Safety rules.** Validation runs before any write, and a setter that throws triggers the normal rollback. Virtual
-setters should round-trip their getter (the rollback writes the old value back through the setter). Virtual setters on
+setters should round-trip their getter (the rollback writes the old value back through the setter; a write-only member has none and is written last). Virtual setters on
 value types are rejected (they would write to a copy). Configuring a member that does not exist fails the query with
 `internal-error` and names the member. Adapters are per engine: engines without adapters keep the shared,
 adapter-free type model. Objects reachable only through explicit-only members are not found by `ref("Type#id")`

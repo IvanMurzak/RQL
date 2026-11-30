@@ -238,6 +238,8 @@ namespace Rql
         {
             string s => JsonSerializer.Serialize(s),
             double d => d.ToString("R", CultureInfo.InvariantCulture),
+            long l => l.ToString(CultureInfo.InvariantCulture),
+            ulong u => u.ToString(CultureInfo.InvariantCulture),
             _ => "null",
         };
 
@@ -431,7 +433,7 @@ namespace Rql
                     {
                         AllowOnly(s, "key segment", "key");
                         var k = ReadLiteral(key, "key");
-                        if (!(k is string) && !(k is double)) throw Invalid("key must be a string or number");
+                        if (k == null || k is bool) throw Invalid("key must be a string or number");
                         segs.Add(Segment.ForKey(k));
                     }
                     else if (s.TryGetProperty("meta", out var meta))

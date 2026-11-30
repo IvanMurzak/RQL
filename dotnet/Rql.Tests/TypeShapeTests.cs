@@ -184,6 +184,29 @@ namespace Rql.Tests
             }
         }
 
+        public class VirtualBase { public virtual VirtualBase? Ref { get; set; } public virtual string Key { get; set; } = "k"; public virtual int D { get; set; } public virtual int S { get; set; } }
+
+        public class Annotated : VirtualBase
+        {
+            [RqlReference] public override VirtualBase? Ref { get => base.Ref; }
+            [RqlId] public override string Key { get => base.Key; }
+            [RqlDescription("derived")] public override int D { get => base.D + 1; }
+            [RqlReadOnly] public override int S { set => base.S = value; }
+        }
+
+        // The override is the member: its attributes decide, although the other accessor is its base's.
+        [Fact]
+        public void OverridesOfOneAccessorKeepTheirAttributes()
+        {
+            var info = new TypeModel(AccessorMode.Compiled).Info(typeof(Annotated));
+            var d = info.Find("D")!;
+            Assert.Equal((false, "Key", false, "derived", typeof(Annotated)), (info.Find("Ref")!.Owning, info.IdMember?.Name, info.Find("Key")!.CanWrite, d.Description, d.Member!.DeclaringType));
+            Assert.Equal((true, false), (info.Find("S")!.CanRead, info.Find("S")!.CanWrite));
+            var a = new Annotated();
+            d.SetValue(a, 4);
+            Assert.Equal(5, d.Getter(a));
+        }
+
         /// <summary>
         /// Enumerating types (schemas, hosts that walk every type of an engine) runs neither a getter nor the expression compiler,
         /// whatever the type: on Mono compiling some getters of internal engine types has crashed the process.
