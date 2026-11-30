@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Numerics;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace Rql.Execution
@@ -230,6 +231,7 @@ namespace Rql.Execution
                 case decimal m:
                     return JsonValue.Create(m);
                 case Enum en:
+                    if (_x.Types.Info(en.GetType()).WriteConversion is JsonConversion named) return Converted(named, en, depth);
                     return JsonValue.Create(en.ToString());
                 case RowValue row:
                 {
@@ -243,6 +245,8 @@ namespace Rql.Execution
             if (V.Exact(v) is BigInteger exact) return JsonNode.Parse(exact.ToString(CultureInfo.InvariantCulture))!;
             if (V.TryNumber(v, out var num)) return Number(num);
             var info = _x.Types.Info(v.GetType());
+            if (info.WriteConversion != null) return Converted(info.WriteConversion, v, depth);
+            if (info.IsContent && ContentOf(v, depth, out var content)) return content;
             if (info.IsReflection) return JsonValue.Create(v is Type type ? type.FullName ?? type.Name : v.ToString());
             if (info.Kind != TypeKind.Scalar && info.Kind != TypeKind.Enum && ++_values > MaxValues) return JsonValue.Create("…");
             switch (info.Kind)
@@ -298,7 +302,7 @@ namespace Rql.Execution
                     {
                         object? mv;
                         try { mv = m.Getter(v); } catch (Exception ex) { mv = new RqlError("getter-threw", ex.Message); }
-                        obj[m.Name] = Encode(mv, depth + 1);
+                        obj[m.Name] = EncodeMember(m, mv, depth + 1);
                     }
                     return obj;
                 }
@@ -340,9 +344,9 @@ namespace Rql.Execution
             {
                 object? mv;
                 try { mv = m.Getter(o); } catch (Exception ex) { mv = new RqlError("getter-threw", ex.Message); }
-                if (mv != null && !(mv is string) && !(mv is RqlError) && !(mv is Missing))
+                if (mv != null && !(mv is string) && !(mv is RqlError) && !(mv is Missing) && m.Conversion == null
+                    && _x.Types.Info(mv.GetType()) is var mi && mi.WriteConversion == null && (!mi.IsContent || mi.IsList || mi.IsMap))
                 {
-                    var mi = _x.Types.Info(mv.GetType());
                     if ((mi.IsList || mi.IsMap) && depth < _expand)
                     {
                         obj[m.Name] = Encode(mv, depth + 1);
@@ -355,10 +359,110 @@ namespace Rql.Execution
                     }
                     if (mi.IsObject && !mi.IsReflection) { obj[m.Name] = Whole(mv, mi, depth + 1); continue; }
                 }
-                obj[m.Name] = Encode(mv, depth + 1);
+                obj[m.Name] = EncodeMember(m, mv, depth + 1);
             }
             return obj;
         }
+
+        // ------------------------------------------------------------ converters and content (spec §6, §13)
+
+        /// <summary>A member of a value shown in full: by the member's own converter, unless an adapter answers for its value.</summary>
+        private JsonNode? EncodeMember(MemberAccessor m, object? v, int depth)
+        {
+            if (m.Conversion == null || v == null || V.IsAbsent(v) || _x.Types.IsDead(v)) return Encode(v, depth);
+            var info = _x.Types.Info(v.GetType());
+            if (info.IdentityAdapters.Length > 0 || info.LivenessAdapters.Length > 0) return Encode(v, depth);
+            foreach (var a in info.EncodeAdapters)
+                if (a.Encode(v, new EncodeContext(_encode, _summary, depth)) is JsonNode n) return n;
+            return Converted(m.Conversion, v, depth);
+        }
+
+        private JsonNode? Converted(JsonConversion conversion, object v, int depth)
+        {
+            try { return Json(conversion.Write(_x.Types, v), depth, cutMaps: false); }
+            // An entry's name is never wrong.
+            catch (RqlException ex) { return v is Enum ? JsonValue.Create(v.ToString()) : Encode(new RqlError(ex.Code, ex.Message), depth + 1); }
+        }
+
+        /// <summary>The content of a value (<see cref="Content"/>); false: a JSON list or map, encoded as such.</summary>
+        private bool ContentOf(object v, int depth, out JsonNode? content)
+        {
+            content = null;
+            try
+            {
+                if (Content.TextOf(v, _x.MaxOutputBytes) is string text) content = JsonValue.Create(text);
+                else if (Content.TryJson(v, out var json)) content = Json(json, depth, cutMaps: true);
+                else if (Content.Elements(v, _x.MaxListItems, out int length) is Array part)
+                {
+                    var list = new JsonArray();
+                    foreach (var e in part) list.Add(Encode(e, depth + 1));
+                    if (length > part.Length) list.Add(JsonValue.Create("…+" + (length - part.Length).ToString(CultureInfo.InvariantCulture)));
+                    content = list;
+                }
+                else return false;
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { content = Encode(new RqlError("getter-threw", ex.Message), depth + 1); } // a disposed document
+            return true;
+        }
+
+        /// <summary>JSON within the limits of an encoded value.</summary>
+        private JsonNode? Json(JsonElement e, int depth, bool cutMaps, int nested = 0)
+        {
+            switch (e.ValueKind)
+            {
+                case JsonValueKind.Object:
+                {
+                    if (nested >= Compiler.MaxCompareDepth || ++_values > MaxValues) return JsonValue.Create("…");
+                    var obj = new JsonObject();
+                    int rest = 0;
+                    foreach (var p in e.EnumerateObject())
+                    {
+                        if (cutMaps && obj.Count >= _x.MaxListItems && !obj.ContainsKey(p.Name)) { rest++; continue; }
+                        obj[p.Name] = Json(p.Value, depth, cutMaps, nested + 1);
+                    }
+                    if (rest > 0) obj["…"] = JsonValue.Create("+" + rest.ToString(CultureInfo.InvariantCulture));
+                    return obj;
+                }
+                case JsonValueKind.Array:
+                {
+                    if (nested >= Compiler.MaxCompareDepth || ++_values > MaxValues) return JsonValue.Create("…");
+                    var list = new JsonArray();
+                    int length = e.GetArrayLength();
+                    foreach (var item in e.EnumerateArray())
+                    {
+                        if (list.Count >= _x.MaxListItems) break;
+                        list.Add(Json(item, depth, cutMaps, nested + 1));
+                    }
+                    if (length > list.Count) list.Add(JsonValue.Create("…+" + (length - list.Count).ToString(CultureInfo.InvariantCulture)));
+                    return list;
+                }
+                case JsonValueKind.String: return JsonValue.Create(e.GetString());
+                case JsonValueKind.Number:
+                    // A number no double holds ("1e999") is shown as its text.
+                    return e.TryGetDouble(out var d) && !double.IsInfinity(d) ? JsonNode.Parse(e.GetRawText()) : JsonValue.Create(e.GetRawText());
+                case JsonValueKind.True: return JsonValue.Create(true);
+                case JsonValueKind.False: return JsonValue.Create(false);
+                default: return null;
+            }
+        }
+
+        /// <summary>
+        /// A presented value written by its converter or shown as its content: a list by its elements, anything else as one value;
+        /// null: not such a value (an adapter encodes it, a JSON list).
+        /// </summary>
+        public QueryResult? Presented(object v, TypeInfo info)
+        {
+            foreach (var a in info.EncodeAdapters)
+                if (a.Encode(v, new EncodeContext(_encode, _summary, 0)) != null) return null;
+            _x.BeginOutput();
+            if (info.WriteConversion != null) return Scalar(v is Enum ? Encode(v) : Json(info.WriteConversion.Write(_x.Types, v), 0, cutMaps: false));
+            if (Content.TryJson(v, out var json))
+                return json.ValueKind == JsonValueKind.Array ? Sequence(json.EnumerateArray().Select(e => (object)e).ToList()) : Scalar(Json(json, 0, cutMaps: true));
+            if (Content.Elements(v, int.MaxValue, out _) is Array all && !info.IsTextBuffer) return Sequence(all);
+            return info.IsTextBuffer ? Scalar(Encode(v)) : null;
+        }
+
+        private static QueryResult Scalar(JsonNode? value) => new QueryResult { Ok = true, Kind = ResultKind.Scalar, HasValue = true, Value = value };
 
         /// <summary>The size of a collection that is not written out: its own count, else counted as far as this result may.</summary>
         private string SizeText(object v)
@@ -367,9 +471,20 @@ namespace Rql.Execution
             return Read(v, V.Enumerate(v), _ => false, out var failed) ?? (failed != null ? "?" : "0");
         }
 
-        private static string KeyText(object? key)
+        private string KeyText(object? key)
         {
-            try { return Compiler.ToText(key); }
+            try
+            {
+                // As the key's own converter writes it, where that is a text or a number.
+                if (key != null && !(key is string) && _x.Types.Info(key.GetType()).WriteConversion is JsonConversion c)
+                {
+                    var json = Converted(c, key, 1);
+                    if (json is JsonValue v && v.GetValueKind() == JsonValueKind.String) return v.GetValue<string>();
+                    if (json is JsonValue n && n.GetValueKind() == JsonValueKind.Number) return n.ToJsonString();
+                    if (json != null && !(key is Enum)) return TypeModel.FriendlyName(key.GetType()); // no text: never its own members'
+                }
+                return Compiler.ToText(key);
+            }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { return TypeModel.FriendlyName(key!.GetType()); }
         }
 
@@ -387,7 +502,7 @@ namespace Rql.Execution
             return obj;
         }
 
-        private static JsonNode Number(double d)
+        internal static JsonNode Number(double d)
         {
             if (Math.Abs(d) < 9007199254740992d && Math.Floor(d) == d) return JsonValue.Create((long)d);
             if (double.IsNaN(d) || double.IsInfinity(d)) return JsonValue.Create(V.FormatNumber(d));

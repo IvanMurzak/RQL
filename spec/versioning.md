@@ -174,3 +174,11 @@
   last were rounded to a double without a word. Text scalars gain `DateOnly`, `TimeOnly` and `Version` — **behaviour change**: these had
   members, which are gone, and read as objects — and one text everywhere (map keys and concatenation used the culture's
   date form); scalar types describe as kind `scalar` (was `object`), with their literal in .NET.
+* Serializer attributes, ADR-0017 (.NET; protocol stays `0.1`; no new error code, no plan change): types and members with
+  `[JsonConverter]` are read and written by their converter (§13 "Serializer attributes") — **behaviour change**: they were
+  built and shown member by member, and their members are now explicit-only. `[JsonIgnore]` / `[IgnoreDataMember]` members are explicit-only and no
+  keys of literals, `[NonSerialized]` fields are no members — **behaviour change**: they were shown and could be set. Keys may be
+  JSON names; `[JsonInclude]` setters are open to literals; discriminators of `[JsonDerivedType]` are accepted as `"$type"`.
+  JSON values, `StringBuilder` and memory encode as their content (§6; they showed their members) and are written from
+  literals (§8). Text scalars compare with their text (§4.1; also TypeScript dates) — **behaviour change**: that was unknown,
+  so `!=` and `not` kept no item. `RqlEngine.SerializerAttributes = false` restores the attribute part.

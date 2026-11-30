@@ -19,6 +19,8 @@ namespace Rql.Execution
         public Type Type { get; }
         /// <summary>The member the key sets, directly or through a constructor; null for a parameter without one.</summary>
         public MemberAccessor? Member { get; }
+        /// <summary>The class of the member's own System.Text.Json converter, which reads the key's value; null: none (spec §13 "Serializer attributes").</summary>
+        public string? JsonConverterName => Member?.JsonConverterName;
         /// <summary>The constructor parameter the key is passed to; null for a member that is assigned.</summary>
         public ParameterInfo? Parameter { get; }
     }
@@ -36,7 +38,7 @@ namespace Rql.Execution
             // its own setter and validator; a name that does not say which member it stands for cannot be checked. Delegates,
             // native pointers and excluded types are never values.
             Nameable = Name.Length > 0 && !typeof(Delegate).IsAssignableFrom(Type) && Type != typeof(IntPtr) && Type != typeof(UIntPtr) && !model.IsExcludedType(Type)
-                && (Member != null ? Member.Member != null && !Member.WriteDenied : !owner.ByNameCI.ContainsKey(Name))
+                && (Member != null ? Member.Member != null && !Member.WriteDenied && Member.IgnoredBy == null : !owner.ByNameCI.ContainsKey(Name))
                 && (Member?.Name == Name || !IsHidden(owner, Name));
             HasDefault = ParameterDefault.TryGet(info, out var value);
             Default = value;
@@ -205,7 +207,7 @@ namespace Rql.Execution
             // A type that tells System.Text.Json / Newtonsoft which constructor to use means the same one here. By name: no dependency.
             var marked = found.Where(IsMarked).ToList();
             Candidates = (marked.Count == 1 ? marked : found).ToArray();
-            TakesReadOnly = Candidates.Any(c => c.Parameters.Any(p => p.Nameable && p.Member != null && !p.Member.CanWrite));
+            TakesReadOnly = Candidates.Any(c => c.Parameters.Any(p => p.Nameable && p.Member != null && !p.Member.InLiterals));
         }
 
         /// <summary>Built without a constructor argument (value types, a public parameterless constructor).</summary>
@@ -221,7 +223,7 @@ namespace Rql.Execution
         /// </summary>
         public IReadOnlyList<IReadOnlyList<LiteralKey>> Shapes(TypeInfo info, bool constructors)
         {
-            var members = info.Members.Where(m => m.CanWrite).ToList();
+            var members = info.Members.Where(m => m.InLiterals).ToList();
             var plain = members.Select(m => new LiteralKey(m.Name, m.Type, m, null)).ToList();
             if (!constructors || !ByConstructor) return new[] { plain };
             var shapes = new List<List<LiteralKey>>();
@@ -230,7 +232,7 @@ namespace Rql.Execution
             {
                 var ps = c.Parameters.Where(p => p.Nameable).ToList();
                 // A struct or class with a parameterless constructor uses the others for read-only members only.
-                if (Parameterless && !ps.Any(p => p.Member != null && !p.Member.CanWrite)) continue;
+                if (Parameterless && !ps.Any(p => p.Member != null && !p.Member.InLiterals)) continue;
                 shapes.Add(ps.Select(p => new LiteralKey(p.Label, p.Type, p.Member, p.Info))
                     .Concat(plain.Where(k => ps.All(p => !ReferenceEquals(p.Member, k.Member)))).ToList());
             }

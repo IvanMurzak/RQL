@@ -156,6 +156,15 @@ must keep the types given as literals with their members, e.g. a `link.xml` with
 such a record. Types that are enumerable without being collections are objects (spec §1.1); `TypeModel.TreatAsList(type)` /
 `TreatAsObject(type)` at startup, or `[RqlKind]` on the type, override that.
 
+**Serializer attributes (ADR-0017, spec §13).** Types with a System.Text.Json `[JsonConverter]` are read and written by it. Give
+it the host's options: `engine.JsonOptions = () => options` (asked each time; System.Text.Json makes options read-only on first use).
+A text that describes types must not list keys of a type whose `TypeInfo.JsonConverterName` is set (`LiteralShapes` is empty), nor of a
+JSON value (`IsJsonValue`), a text buffer (`IsTextBuffer`) or a memory (`MemoryElementType`); `EnumTexts` are the names an enum's converter
+uses, `LiteralKey.JsonConverterName` marks members with a converter of their own, `TextExample` is the form of a date or id.
+Literal keys are the members with `MemberAccessor.InLiterals`, not `CanWrite`, which is about paths. `engine.TypeWarning` hears
+of Newtonsoft converters, which are not run. A linker that strips code must keep converters (System.Text.Json creates them by reflection):
+a stripped one is an error naming it. `engine.SerializerAttributes = false` switches all of it off.
+
 Overload resolution checks every candidate without constructing anything (ADR-0010), so factories and constructors run
 only for an overload that passes the check (normally the chosen one; a value that only a member validator rejects is
 found during the real coercion). Construction happens while planning, so it runs on dry runs too.

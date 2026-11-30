@@ -404,12 +404,13 @@ namespace Rql.Execution
             if (key is string s)
             {
                 if (V.TextExample(keyType) != null) return V.TryText(s, keyType, out result);
-                if (keyType.IsEnum)
-                    return EnumNames.Resolve(keyType, s, model.AliasesOf(keyType), out result, out _) == EnumNames.Outcome.Found;
+                if (keyType.IsEnum && EnumNames.Resolve(keyType, s, model.AliasesOf(keyType), out result, out _) == EnumNames.Outcome.Found) return true;
                 if (V.IsNumericType(keyType) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var dv))
                 {
                     try { result = Convert.ChangeType(dv, keyType, CultureInfo.InvariantCulture); return true; } catch { return false; }
                 }
+                // The text a converter writes the key as.
+                if (model.Info(keyType).ReadConversion is JsonConversion c) return c.TryRead(model, s, keyType, out result, out _) && result != null;
             }
             return false;
         }
@@ -652,13 +653,14 @@ namespace Rql.Execution
             }
             if (a is Enum ea) return EnumEqual(model, ea, b);
             if (b is Enum eb2) return EnumEqual(model, eb2, a);
-            if (V.IsString(a)) return V.IsString(b) ? string.Equals(V.AsString(a), V.AsString(b), StringComparison.Ordinal) : (bool?)null;
+            if (V.IsString(a)) return V.IsString(b) ? string.Equals(V.AsString(a), V.AsString(b), StringComparison.Ordinal) : TextEqual(b, V.AsString(a));
             if (a is bool ba) return b is bool bb ? ba == bb : (bool?)null;
             var ta = a.GetType();
             bool la = V.IsList(a), lb = V.IsList(b);
             if (la && lb) return ListEqual(model, kernel, a, b, depth);
             var tb = b.GetType();
             if (ta == tb && TypeModel.IsScalarType(ta)) return V.ScalarEquals(a, b); // also classes: Uri, Version
+            if (V.IsString(b)) return TextEqual(a, V.AsString(b));
             if (ta.IsValueType || tb.IsValueType)
             {
                 // Structs of one type compare member by member (spec §4.1).
@@ -666,10 +668,13 @@ namespace Rql.Execution
                 var info = model?.Info(ta);
                 return info != null && info.IsStruct ? StructEqual(model!, kernel, info, a, b, depth) : null;
             }
-            if (b is string) return null;
             if (la || lb || TypeModel.Get(ta).IsMap || TypeModel.Get(tb).IsMap) return null;
             return ReferenceEquals(a, b);
         }
+
+        /// <summary>A text scalar equals the text that stands for its value (spec §4.1); unknown for other values.</summary>
+        private static bool? TextEqual(object v, string text) =>
+            V.TextExample(v.GetType()) == null ? (bool?)null : V.TryText(text, v.GetType(), out var other) && V.ScalarEquals(v, other!);
 
         /// <summary>
         /// Two structs of one type compare member by member, recursively (spec §4.1): the members their encoding shows, without
@@ -806,12 +811,16 @@ namespace Rql.Execution
                 return null;
             }
             if (V.IsString(a) && V.IsString(b)) return Math.Sign(string.CompareOrdinal(V.AsString(a), V.AsString(b)));
-            if (a.GetType() == b.GetType() && a is IComparable c && TypeModel.IsScalarType(a.GetType())) return Math.Sign(c.CompareTo(b));
+            // A text scalar with the value a text stands for.
+            if (V.IsString(b) && V.TextExample(a.GetType()) != null) { if (!V.TryText(V.AsString(b), a.GetType(), out b)) return null; }
+            else if (V.IsString(a) && V.TextExample(b!.GetType()) != null && !V.TryText(V.AsString(a), b.GetType(), out a)) return null;
+            if (a!.GetType() == b!.GetType() && a is IComparable c && TypeModel.IsScalarType(a.GetType())) return Math.Sign(c.CompareTo(b));
             return null;
         }
 
         private static bool TryParseEnum(TypeModel? model, Type t, string s, out object? value) =>
-            EnumNames.Resolve(t, s, model?.AliasesOf(t), out value, out _) == EnumNames.Outcome.Found;
+            EnumNames.Resolve(t, s, model?.AliasesOf(t), out value, out _) == EnumNames.Outcome.Found
+            || (model?.Info(t).ReadConversion is JsonConversion c && c.TryRead(model, s, t, out value, out _)); // the text it is shown as
 
         private static object Ord(TypeModel model, object? a, object? b, Func<int, bool> test)
         {

@@ -28,6 +28,9 @@ by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++]
 | Bounded reading of collections (§6, §10, ADR-0016): endless, huge, slow and throwing ones; `…+?` | ✅ (also `Present`: no `total`) | ✅ | partial: lists and maps state their size, so nothing is counted; gaps (huge or throwing host adapters in evaluation, an endless `for_each`): [C++](feature-matrix-cpp.md) |
 | Write-only members (§3, §8, ADR-0016) | ✅ set-only properties, `MemberTable.AddWriteOnly`, `MemberAccessor.CanRead`, `MutationRecord.OldKnown` | ✅ setters without getters, `writeOnly`, virtual members without `get`, `oldKnown` | ✅ `ClassBuilder::write_only`, `MemberTable::write_only`, `MutationRecord::old_known` |
 | Integers beyond 2^53 exact, text scalars (dates, times, ids, URIs, versions) written as the text they are shown as, multi-dimensional arrays (§1.1, §8, §12, ADR-0016) | ✅ | — numbers are doubles (such literals round; `bigint` members encode as text when unsafe); a `Date` is shown as ISO text but there is no declared date type to write one as text (use an adapter); no multi-dimensional arrays | — numbers are doubles; no such types |
+| Text scalars compare with their text (§4.1, ADR-0017) | ✅ | ✅ dates (text without an offset is UTC, as a `Date` is shown) | n/a (no such types) |
+| Serializer attributes (§13, ADR-0017): `[JsonConverter]` on types and members, `[JsonIgnore]`, `[NonSerialized]`, JSON names, `[JsonInclude]`, `[JsonDerivedType]` | ✅ `RqlEngine.JsonOptions`, `SerializerAttributes`, `TypeWarning` | n/a | n/a |
+| JSON values, text buffers and memory by their content (§6, §8, ADR-0017) | ✅ | n/a | n/a |
 | Base-library getters with effects and reflection objects explicit-only (§3, §6) | ✅ | n/a | n/a (no reflection) |
 | `MutationRecord.Owners` (enclosing-object chain for host undo) | ✅ | — pending | — pending |
 | Copy-on-read write-back through objects inside the copy | ✅ | — pending | — pending |

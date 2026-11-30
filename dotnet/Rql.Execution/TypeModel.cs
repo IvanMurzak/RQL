@@ -33,6 +33,7 @@ namespace Rql.Execution
             Member = m.Member; Name = m.Name; Type = m.Type; Getter = getter ?? m.Getter; CanWrite = m.CanWrite; Owning = m.Owning; Order = m.Order;
             DeclaringType = m.DeclaringType; Description = m.Description; ExplicitOnly = m.ExplicitOnly; Setter = m.Setter; Validate = m.Validate;
             CopyOnRead = m.CopyOnRead; WriteDenied = m.WriteDenied; CanRead = m.CanRead;
+            IgnoredBy = m.IgnoredBy; JsonName = m.JsonName; JsonIncluded = m.JsonIncluded; Conversion = m.Conversion;
         }
 
         /// <param name="get">Null: a write-only member (spec §3).</param>
@@ -98,6 +99,30 @@ namespace Rql.Execution
         public bool CopyOnRead { get; private set; }
         public int Order { get; }
         public string? Description { get; private set; }
+        /// <summary>
+        /// The attribute that keeps the member out of literals ("[JsonIgnore]"), null: none. Such a member is explicit-only and
+        /// may still be set by path (spec §13 "Serializer attributes").
+        /// </summary>
+        public string? IgnoredBy { get; private set; }
+        /// <summary>The other name a literal may use for the member ([JsonPropertyName]); null: none.</summary>
+        public string? JsonName { get; private set; }
+        /// <summary>Whether a key of an object literal may set the member (§4.5); <see cref="CanWrite"/> is about paths.</summary>
+        public bool InLiterals => IgnoredBy == null && (CanWrite || (JsonIncluded && !WriteDenied));
+        /// <summary>The setter is not public but [JsonInclude] opens it to literals.</summary>
+        internal bool JsonIncluded { get; private set; }
+        /// <summary>The class of the member's own System.Text.Json converter (<see cref="TypeInfo.JsonConverterName"/>); null: none.</summary>
+        public string? JsonConverterName => Conversion?.Name;
+        /// <summary>The member's own converter; null: that of its value's type, if any.</summary>
+        internal JsonConversion? Conversion { get; private set; }
+
+        internal void Mark(SerializerMarks marks)
+        {
+            IgnoredBy = marks.Ignored;
+            JsonName = marks.Name;
+            Conversion = marks.Conversion;
+            JsonIncluded = marks.Included && !CanWrite && Member is PropertyInfo { SetMethod: { IsPublic: false } };
+            if (IgnoredBy != null) ExplicitOnly = true;
+        }
         internal Action<object, object?>? Setter { get; set; }
         /// <summary>Adapter validation of a coerced value before any write; returns a rejection reason or null.</summary>
         internal Func<object, object?, string?>? Validate { get; private set; }
@@ -145,6 +170,53 @@ namespace Rql.Execution
         public IReadOnlyList<MemberAccessor> ImplicitMembers { get; internal set; } = Array.Empty<MemberAccessor>();
         internal Dictionary<string, MemberAccessor> ByName { get; set; } = new Dictionary<string, MemberAccessor>();
         internal Dictionary<string, MemberAccessor?> ByNameCI { get; set; } = new Dictionary<string, MemberAccessor?>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>A key of an object literal: a member's name, else the only member with it as its JSON name.</summary>
+        internal MemberAccessor? FindKey(string key) => Find(key) ?? (JsonNames != null && JsonNames.TryGetValue(key, out var m) ? m : null);
+        internal Dictionary<string, MemberAccessor?>? JsonNames { get; set; }
+        /// <summary>The converter that reads literals of the type (spec §13 "Serializer attributes").</summary>
+        internal JsonConversion? ReadConversion { get; set; }
+        /// <summary>The converter that writes values of the type.</summary>
+        internal JsonConversion? WriteConversion { get; set; }
+        /// <summary>
+        /// The class of the System.Text.Json converter that reads literals of the type: what it accepts is the converter's own
+        /// business, so texts that describe the type cannot list keys. Null: none.
+        /// </summary>
+        public string? JsonConverterName => ReadConversion?.Name;
+        /// <summary>
+        /// The texts a converter writes for an enum's entries, in order, so what an agent may give; null for an enum without a
+        /// converter (its names) or one whose entries are not all text.
+        /// </summary>
+        public IReadOnlyList<string>? EnumTexts => _enumTexts ??= Type.IsEnum && ReadConversion != null ? TextsOfEnum() : null;
+        private string[]? _enumTexts;
+        internal Discriminators? Discriminators { get; set; }
+        /// <summary>Shown as the content it holds (<see cref="Content"/>), not by its members.</summary>
+        internal bool IsContent { get; set; }
+        /// <summary>The form of a text scalar (a date, an id, a URI …), e.g. <c>2026-01-31T12:30:00Z</c>; null for other types.</summary>
+        public string? TextExample => V.TextExample(Type);
+        /// <summary>The value is a text, taken as it is: a buffer of characters (StringBuilder).</summary>
+        public bool IsTextBuffer => Content.IsText(Type);
+        /// <summary>A JSON value (JsonElement, JsonNode, JsonDocument).</summary>
+        public bool IsJsonValue => Content.IsJson(Type);
+        /// <summary>The element type of a memory (<c>Memory&lt;T&gt;</c>), which is written as a list; null for other types.</summary>
+        public Type? MemoryElementType => IsContent && !IsTextBuffer && !IsJsonValue ? Type.GetGenericArguments()[0] : null;
+
+        private string[]? TextsOfEnum()
+        {
+            try
+            {
+                var texts = new List<string>();
+                foreach (var name in Enum.GetNames(Type))
+                {
+                    var json = ReadConversion!.Write(_model, Enum.Parse(Type, name));
+                    if (json.ValueKind != System.Text.Json.JsonValueKind.String) return null;
+                    var text = json.GetString()!;
+                    if (!texts.Contains(text)) texts.Add(text);
+                }
+                return texts.ToArray();
+            }
+            catch (RqlException) { return null; }
+        }
+
         public MemberAccessor? IdMember { get; internal set; }
         public MemberAccessor? DisplayMember { get; internal set; }
         public IReadOnlyCollection<string> TypeNames { get; internal set; } = Array.Empty<string>();
@@ -321,6 +393,44 @@ namespace Rql.Execution
         /// <summary><see cref="FriendlyName(Type)"/> with the host's display names: List&lt;GPUParticles3D&gt;.</summary>
         public string FriendlyNameOf(Type t) => _displayName == null ? FriendlyName(t) : Friendly(t, NameOf);
 
+        /// <summary>The engine's JsonOptions hook: the options its types' converters get; null: the serializer's default.</summary>
+        internal Func<System.Text.Json.JsonSerializerOptions?>? JsonOptions { get; set; }
+
+        private bool _serializerAttributes = true;
+
+        /// <summary>The engine's SerializerAttributes switch (spec §13 "Serializer attributes").</summary>
+        internal bool SerializerAttributes
+        {
+            get => _serializerAttributes;
+            set { _serializerAttributes = value; _cache.Clear(); }
+        }
+
+        private Action<Type, string>? _typeWarning;
+        private readonly ConcurrentDictionary<Type, bool> _warned = new ConcurrentDictionary<Type, bool>();
+
+        /// <summary>The engine's TypeWarning hook; types met before it was set are reported when it is.</summary>
+        internal Action<Type, string>? TypeWarning
+        {
+            get => _typeWarning;
+            set
+            {
+                _typeWarning = value;
+                foreach (var t in _cache.Keys) Warn(t);
+            }
+        }
+
+        private void Warn(Type t)
+        {
+            var hook = _typeWarning;
+            if (hook == null || !_serializerAttributes || !(SerializerMarks.ConverterNotRun(t) is string converter) || _adapters.For(t).Length > 0 || !_warned.TryAdd(t, true)) return;
+            try
+            {
+                hook(t, $"{FriendlyName(t)} has the Newtonsoft.Json converter {converter}, which is not run: its values are read and shown by their members. "
+                    + "Add an RQL adapter for the type, or a System.Text.Json converter, to read and show it another way.");
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { } // a host's logger never fails a query
+        }
+
         private Func<object, bool>? _hostAlive;
 
         /// <summary>The engine's IsAlive hook; part of the one liveness definition (adapters first, then the hook).</summary>
@@ -496,8 +606,11 @@ namespace Rql.Execution
             foreach (var i in t.GetInterfaces()) { names.Add(ShortName(i)); names.Add(NameOf(i)); }
             info.TypeNames = names;
 
+            if (_typeWarning != null) Warn(t);
+            if (_serializerAttributes && (t.IsEnum || !IsScalarType(t))) FindConversions(info, t);
             if (t.IsEnum) { info.Kind = TypeKind.Enum; return info; }
             if (IsScalarType(t)) { info.Kind = TypeKind.Scalar; return info; }
+            info.IsContent = Content.Is(t);
 
             // An enumerable type may still be an object (Unity's Transform enumerates its children).
             bool asObject = !typeof(IEnumerable).IsAssignableFrom(t) || IsObjectKind(t);
@@ -537,6 +650,20 @@ namespace Rql.Execution
             return info;
         }
 
+        private static void FindConversions(TypeInfo info, Type t)
+        {
+            var own = JsonConversion.OfType(t);
+            var writes = JsonConversion.OfValues(t, own);
+            info.Discriminators = Discriminators.Of(t);
+            // Engine objects are never JSON; other adapters answer before the converter, one capability at a time.
+            if ((own == null && writes == null) || info.IdentityAdapters.Length > 0 || info.LivenessAdapters.Length > 0) return;
+            info.WriteConversion = writes;
+            if (own == null || info.FactoryAdapters.Length > 0) return;
+            foreach (var a in info.LiteralAdapters)
+                if (a.LiteralKindOf(t) is LiteralKind kind) { if (kind != LiteralKind.Value) return; break; }
+            info.ReadConversion = own;
+        }
+
         /// <summary>The element type of an array; of a multi-dimensional one its rows' type (spec §1.1).</summary>
         private static Type ElementOf(Type array)
         {
@@ -568,12 +695,14 @@ namespace Rql.Execution
             var getter = m is PropertyInfo p && !HasPublicGetter(p) ? overridden != null && HasPublicGetter(overridden) ? overridden : null : m;
             var setter = m is PropertyInfo q && !HasPublicSetter(q) && overridden != null && HasPublicSetter(overridden) ? overridden : null;
             bool writable = Writable(m) || (setter != null && !m.IsDefined(typeof(RqlReadOnlyAttribute)));
-            return new MemberAccessor(m, TypeOf(m), getter != null ? MakeGetter(getter) : MemberAccessor.Unreadable(m.Name), writable, owning, order)
+            var accessor = new MemberAccessor(m, TypeOf(m), getter != null ? MakeGetter(getter) : MemberAccessor.Unreadable(m.Name), writable, owning, order)
             {
                 CanRead = getter != null,
                 ExplicitOnly = reflection || HasEffect(m),
                 Setter = writable && setter != null ? (o, v) => MemberAccessor.Assign(setter, o, v) : (Action<object, object?>?)null,
             };
+            if (_serializerAttributes) accessor.Mark(SerializerMarks.Of(m, TypeOf(m)));
+            return accessor;
         }
 
         private static Type TypeOf(MemberInfo m) => m is PropertyInfo p ? p.PropertyType : ((FieldInfo)m).FieldType;
@@ -681,7 +810,11 @@ namespace Rql.Execution
         {
             var members = new List<MemberAccessor>();
             info.IsReflection = IsReflectionType(t);
-            foreach (var (m, overridden) in DeclaredMembers(t)) members.Add(Accessor(m, members.Count, info.IsReflection, overridden));
+            // The members of a value shown as its content, or written by its converter, are read only when named.
+            bool opaque = info.WriteConversion != null || info.ReadConversion != null;
+            foreach (var (m, overridden) in DeclaredMembers(t))
+                if (!_serializerAttributes || !m.IsDefined(typeof(NonSerializedAttribute)))
+                    members.Add(Accessor(m, members.Count, info.IsReflection || info.IsContent || opaque, overridden));
 
             string? identityName = null, displayName = null;
             var methods = t.GetMethods(BindingFlags.Public | BindingFlags.Instance)
@@ -718,6 +851,14 @@ namespace Rql.Execution
                 }
             }
 
+            foreach (var m in members)
+            {
+                // A member's name is never another member's JSON name; one that several have names none.
+                if (m.JsonName == null || members.Any(o => string.Equals(o.Name, m.JsonName, StringComparison.OrdinalIgnoreCase))) continue;
+                info.JsonNames ??= new Dictionary<string, MemberAccessor?>(StringComparer.OrdinalIgnoreCase);
+                info.JsonNames[m.JsonName] = info.JsonNames.ContainsKey(m.JsonName) ? null : m;
+            }
+
             info.Members = members;
             static bool Implicit(MemberAccessor m) => m.CanRead && !m.ExplicitOnly;
             info.ImplicitMembers = members.All(Implicit) ? (IReadOnlyList<MemberAccessor>)members : members.Where(Implicit).ToArray();
@@ -727,9 +868,11 @@ namespace Rql.Execution
             info.ByNameCI = ci;
 
             // Identity and display are read implicitly (every $ref and summary), so never explicit-only or write-only members (spec §13).
+            // What a serializer attribute made explicit-only may still be marked as one.
+            bool Marked(MemberAccessor m) => Implicit(m) || (m.CanRead && (opaque || m.IgnoredBy != null));
             info.IdMember = identityName != null
-                ? members.FirstOrDefault(m => Implicit(m) && m.Name == identityName)
-                : members.FirstOrDefault(m => Implicit(m) && m.IsDefined(typeof(RqlIdAttribute)))
+                ? members.FirstOrDefault(m => Marked(m) && m.Name == identityName)
+                : members.FirstOrDefault(m => Marked(m) && m.IsDefined(typeof(RqlIdAttribute)))
                   ?? members.FirstOrDefault(m => Implicit(m) && m.Name == "Id" && IsIdType(m.Type));
             // Stable identities never change through RQL (refs would silently break).
             if (info.IdMember != null && info.IdMember.CanWrite)
@@ -744,8 +887,8 @@ namespace Rql.Execution
                 info.IdMember = ro;
             }
             info.DisplayMember = displayName != null
-                ? members.FirstOrDefault(m => Implicit(m) && m.Name == displayName)
-                : members.FirstOrDefault(m => Implicit(m) && m.IsDefined(typeof(RqlDisplayAttribute)))
+                ? members.FirstOrDefault(m => Marked(m) && m.Name == displayName)
+                : members.FirstOrDefault(m => Marked(m) && m.IsDefined(typeof(RqlDisplayAttribute)))
                   ?? members.FirstOrDefault(m => Implicit(m) && m.Name == "Name" && m.Type == typeof(string));
             info.Callable = methods.OrderBy(m => m.Name, StringComparer.Ordinal).ThenBy(m => m.Parameters.Count).ToArray();
         }

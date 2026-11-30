@@ -44,9 +44,12 @@ namespace Rql.Execution
             if (info.Description != null) o["description"] = info.Description;
             if (info.LiteralSchema != null) o["literal"] = info.LiteralSchema.DeepClone();
             else if (info.Kind == TypeKind.Scalar && ScalarLiteral(t) is JsonObject literal) o["literal"] = literal;
+            // What a converter accepts is its own business: never the members.
+            else if (info.ReadConversion != null && info.EnumTexts == null) o["literal"] = new JsonObject { ["description"] = "JSON that its converter " + info.ReadConversion.Name + " reads" };
+            else if (info.IsContent) o["literal"] = Content.Literal(t);
             if (info.Kind == TypeKind.Enum)
             {
-                o["values"] = new JsonArray(Enum.GetNames(t).Select(n => (JsonNode)JsonValue.Create(n)!).ToArray());
+                o["values"] = new JsonArray((info.EnumTexts ?? Enum.GetNames(t)).Select(n => (JsonNode)JsonValue.Create(n)!).ToArray());
                 o["members"] = new JsonArray();
                 return o;
             }
