@@ -463,6 +463,7 @@ namespace Rql.Execution
             public ListSlot(long index, Type elem) { _index = index; _elem = elem; }
             public override Type Type => _elem;
             private int Idx(IList l) => (int)(_index < 0 ? l.Count + _index : _index);
+            public long Index(object container) => Idx((IList)container);
             public override object? Get(object container) => ((IList)container)[Idx((IList)container)];
             public override void Set(object container, object? value) => ((IList)container)[Idx((IList)container)] = value;
         }
@@ -500,6 +501,8 @@ namespace Rql.Execution
         private Slot SlotOf(object container, Segment seg, string label, bool top = false)
         {
             var info = _x.Types.Info(container.GetType());
+            if (info.IsContent && !info.IsMap && !info.IsList)
+                throw new RqlException("readonly-member", $"'{label}': a {info.ShortName} is set as a whole");
             if (info.IsMap)
             {
                 if (!(container is IDictionary dict))
@@ -581,7 +584,7 @@ namespace Rql.Execution
                     owner = enclosing[0];
                     owners = enclosing;
                     // A key that had to be made is made once: writing, reading back and restoring mean the same one.
-                    bound = segs.Select((s, k) => (k < chain.Count ? chain[k].slot : slot) is MapSlot m ? Segment.ForKey(m.Key) : s).ToList();
+                    bound = segs.Select((s, k) => (k < chain.Count ? chain[k].slot : slot) is var step && step is MapSlot m ? Segment.ForKey(m.Key) : step is ListSlot at ? Segment.At(at.Index(k == 0 ? root : chain[k - 1].value)) : s).ToList();
                     return slot;
                 }
                 if (!slot.CanRead)
@@ -1943,7 +1946,7 @@ namespace Rql.Execution
                 return true;
             }
             if (target == typeof(double) || target == typeof(float) || V.IsHalf(target)) return null;
-            if (BigInteger.TryParse(digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var n)) return Integer(n, target, out result, out why);
+            if (V.TryDigits(digits, NumberStyles.Float, out var n)) return Integer(n, target, out result, out why);
             why = "expected an integer";
             return false;
         }
@@ -2164,7 +2167,7 @@ namespace Rql.Execution
             }
             if (V.IsWideNumber(target))
             {
-                if (V.IsString(v) && BigInteger.TryParse(V.AsString(v), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed) && !V.IsHalf(target))
+                if (V.IsString(v) && V.TryDigits(V.AsString(v), NumberStyles.AllowLeadingSign, out var parsed) && !V.IsHalf(target))
                     return Integer(parsed, target, out result, out why);
                 if (PlanCodec.DigitsOf(v) is string digits && FromDigits(digits, target, out result, out why) is bool exactly) return exactly;
                 if (!V.TryNumber(v, out var d)) { why = V.IsHalf(target) ? "expected a number" : "expected an integer (or its digits as text)"; return false; }

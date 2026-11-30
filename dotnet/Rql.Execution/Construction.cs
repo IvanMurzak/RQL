@@ -293,7 +293,8 @@ namespace Rql.Execution
             if (asm == typeof(object).Assembly) return true;
             var name = asm.GetName().Name ?? "";
             return name == "System" || name == "mscorlib" || name == "netstandard"
-                || name.StartsWith("System.", StringComparison.Ordinal) || name.StartsWith("Microsoft.Win32.", StringComparison.Ordinal);
+                || name.StartsWith("System.", StringComparison.Ordinal) || name.StartsWith("Microsoft.Win32.", StringComparison.Ordinal)
+                || name == "Microsoft.CSharp" || name.StartsWith("Microsoft.VisualBasic", StringComparison.Ordinal) || name.StartsWith("Presentation", StringComparison.Ordinal) || name == "WindowsBase";
         }
 
         /// <summary>A type whose values hold something that is released.</summary>

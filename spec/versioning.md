@@ -205,3 +205,10 @@
   Objects whose identity only an adapter gives are references inside values and show their `$ref` (§6; .NET) — **behaviour change**: they showed their members. Delegates are one text
   (§6; .NET) — **behaviour change**: they showed `Method` and `Target`, which are now explicit-only. `set` takes what only a member's own converter reads (§13; .NET; it was `coercion-failed`). A string on the left orders with an enum (§4.1). `TryEvaluateValue` refuses a destroyed
   value — **behaviour change**: it was passed on — and reads a bare `$name` as its text — **behaviour change**: it was null.
+* From the review of the whole batch (protocol stays `0.1`; no new error code, no plan change): a `set` of a part of what it assigned before is `invalid-plan` (§8) —
+  **behaviour change**: it was written into the new object without the new object's policy. One member or map key named twice in a literal is refused (§4.5; .NET) — **behaviour
+  change**: the last won. A decimal fraction is no integer (.NET), nor a fraction or a number out of range a key of an integer or enum in C++ and TypeScript (§8) — **behaviour change**: they were
+  rounded or cut. Excluded types are built by no literal (§4.5; .NET) — **behaviour change**; `"$type"` names no generic type over the runtime's own objects. Members of text buffers are not set
+  (§13; .NET) — **behaviour change**. Integer texts past 2 000 digits are no integers (.NET). An adapter that fails to encode a value shows `error(getter-threw)` (it failed the query),
+  destroyed keys show as `null`, records used as keys show their `$ref` or members, not the compiler's text (it listed ignored members) — **behaviour change** (.NET). `TryEvaluateValue` / `TryConvertValue`
+  give what a host's code throws as the error (it escaped; a denial by `CanWrite` still does). Enums order by their exact numbers (.NET).

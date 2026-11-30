@@ -30,7 +30,15 @@ const typeName = (o: object): string => (o as { constructor?: { name?: string } 
 /** The getter-threw error of a collection whose enumeration failed. */
 export function readFailed(source: object, e: unknown): RqlError {
   const name = e instanceof Error ? e.name : typeof e;
-  return new RqlError('getter-threw', `reading the elements of ${typeName(source)} failed: ${name}: ${e instanceof Error ? e.message : String(e)}`);
+  return new RqlError('getter-threw', `reading the elements of ${typeName(source)} failed: ${name}: ${e instanceof Error ? e.message : textOf(e)}`);
+}
+
+function textOf(e: unknown): string {
+  try {
+    return String(e);
+  } catch {
+    return typeof e; // Object.create(null)
+  }
 }
 
 /** Ends an iterator early; an error on the way out must not hide what was read (or why reading stopped). */
@@ -61,16 +69,18 @@ export function* guard<T>(source: object, items: () => Iterable<T>): Generator<T
   let read = 0;
   try {
     while (true) {
-      let r: IteratorResult<T>;
+      let value: T;
       try {
-        r = it.next();
+        const r = it.next();
+        if (typeof r !== 'object' || r === null) throw new TypeError('the iterator returned no result');
+        if (r.done === true) {
+          done = true;
+          return;
+        }
+        value = r.value;
       } catch (e) {
         done = true; // a failed iterator is not closed
         throw e instanceof RqlError ? e : readFailed(source, e);
-      }
-      if (r.done === true) {
-        done = true;
-        return;
       }
       // One more than maxVisited: a stream, which counts its items too, reports that budget itself.
       if (++read > max + 1) {
@@ -82,7 +92,7 @@ export function* guard<T>(source: object, items: () => Iterable<T>): Generator<T
         );
       }
       x?.readTick();
-      yield r.value;
+      yield value;
     }
   } finally {
     if (!done) close(it);

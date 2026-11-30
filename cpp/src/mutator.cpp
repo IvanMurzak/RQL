@@ -354,26 +354,6 @@ Slot resolve(Exec& x, const Value& root, const std::vector<Segment>& segs, Value
     throw RqlException("invalid-plan", "empty set target");
 }
 
-/// Navigate fresh, write, then write back modified struct copies up to the first reference object.
-void assign(Exec& x, const Value& root, const std::vector<Segment>& segs, const Value& value) {
-    std::string label = raw_label(segs);
-    std::vector<Value> containers{root};
-    std::vector<Slot> slots;
-    Value cur = root;
-    for (size_t i = 0; i < segs.size(); ++i) {
-        Slot slot = slot_of(x, cur, segs[i], label);
-        slots.push_back(slot);
-        if (i + 1 == segs.size()) break;
-        cur = read_through(slot, slot.get(cur));
-        containers.push_back(cur);
-    }
-    slots.back().set(containers.back(), value);
-    for (size_t j = containers.size() - 1; j >= 1; --j) {
-        if (!needs_write_back(x, slots[j - 1], containers[j])) break;
-        slots[j - 1].set(containers[j - 1], containers[j]);
-    }
-}
-
 struct PlannedWrite {
     Value item;  // where the write navigates from: the target, or the map of a streamed entry (write_root)
     const std::vector<Segment>* segments;
@@ -386,7 +366,52 @@ struct PlannedWrite {
     std::shared_ptr<const std::vector<Segment>> owned;  // rewritten entry segments (`segments` points into it)
     Value planned;  // the coerced value the query asked for (new_value becomes the read-back after the write)
     bool write_only = false;  // there is no old value (spec §8)
+    Value container;          // what the last segment is a part of, as it was checked
+    bool refused = false;     // when it was to be written: there is nothing to put back
 };
+
+/// Another object than the one that was checked (an earlier write changed what a getter returns): checked as that one was, and
+/// what it holds is what a failed change puts back.
+void check_moved(Exec& x, PlannedWrite& w, Slot& slot, const Value& container, const std::string& label) {
+    if (!container.is_object() || (w.container.is_object() && w.container.ptr() == container.ptr())) return;
+    w.refused = true;
+    check_writable(x, slot, label, w.item, "");
+    const std::string rejected = slot.validate(container, w.new_value);
+    if (!rejected.empty()) throw RqlException("invalid-value", rejected);
+    if (slot.can_read()) w.old_value = snapshot(safe_get(slot, container, label));
+    w.refused = false;
+}
+
+/// Navigate fresh, write, then write back modified struct copies up to the first reference object.
+void assign(Exec& x, const Value& root, const std::vector<Segment>& segs, const Value& value, PlannedWrite* planned = nullptr) {
+    std::string label = raw_label(segs);
+    std::vector<Value> containers{root};
+    std::vector<Slot> slots;
+    Value cur = root;
+    for (size_t i = 0; i < segs.size(); ++i) {
+        Slot slot = slot_of(x, cur, segs[i], label);
+        slots.push_back(slot);
+        if (i + 1 == segs.size()) break;
+        cur = read_through(slot, slot.get(cur));
+        containers.push_back(cur);
+    }
+    if (planned) check_moved(x, *planned, slots.back(), containers.back(), label);
+    slots.back().set(containers.back(), value);
+    for (size_t j = containers.size() - 1; j >= 1; --j) {
+        if (!needs_write_back(x, slots[j - 1], containers[j])) break;
+        slots[j - 1].set(containers[j - 1], containers[j]);
+    }
+}
+
+
+/// Whether two segments may be one place: an index from the end may be any.
+bool same_step(const Segment& a, const Segment& b) {
+    if (a.kind == SegmentKind::Index && b.kind == SegmentKind::Index) return a.index == b.index || (a.index < 0) != (b.index < 0);
+    auto text = [](const Segment& s) {
+        return s.kind == SegmentKind::Index ? std::to_string(s.index) : s.kind == SegmentKind::Key ? (s.key.type == Literal::Type::Number ? to_text(Value::number(s.key.n)) : s.key.s) : s.name;
+    };
+    return iequals(text(a), text(b));
+}
 
 /// Where a set target writes (spec §8): for a map entry streamed from a map, `Value.p` (or `p`, which reads through to
 /// the value like member access) rewritten to `prefix[key].p` from the entry's origin root — the ordinary write path from
@@ -1088,19 +1113,26 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
                 throw RqlException("invalid-value", "invalid value " + value_text(nv) + " for '" + label + "' on " + item_ref +
                                                         ": the member has no value now, which a failed change could not restore");
             writes.push_back({root, &segs, label, std::move(old), *coerced, owner, item,
-                              origin ? x.ref_of(owner) : item_ref, owned, *coerced, !slot.can_read()});
+                              origin ? x.ref_of(owner) : item_ref, owned, *coerced, !slot.can_read(), container});
         }
     }
 
-    // Write-only members are written last, so a set that also assigns what one is reached through would write it into
-    // another object than the planned one (spec §8).
-    for (auto& w : writes) {
-        if (!w.write_only) continue;
-        for (auto& o : writes)
-            if (!o.write_only && o.item.is_object() && w.item.is_object() && o.item.ptr() == w.item.ptr() && w.label.size() > o.label.size() &&
-                iequals(w.label.substr(0, o.label.size()), o.label) && (w.label[o.label.size()] == '.' || w.label[o.label.size()] == '['))
-                throw RqlException("invalid-plan", "'" + w.label + "' is write-only and written last, but '" + o.label + "' is assigned in the same set; nothing was changed",
-                                   "use two statements, in the order you mean");
+    // A part of something that the same set assigns before it (write-only members are written last) would be written into another
+    // object than the one that was checked, and put back into it (spec §8). Parts of a struct are parts of the same owner.
+    auto same_object = [](const Value& a, const Value& b) { return a.is_object() && b.is_object() && a.ptr() == b.ptr(); };
+    for (size_t i = 0; i < writes.size(); ++i) {
+        const PlannedWrite& w = writes[i];
+        for (size_t k = 0; k < writes.size(); ++k) {
+            const PlannedWrite& o = writes[k];
+            if (o.write_only || (!w.write_only && k >= i) || !same_object(o.item, w.item) || o.segments->size() >= w.segments->size()) continue;
+            bool part = true;
+            for (size_t n = 0; n < o.segments->size() && part; ++n) part = same_step((*o.segments)[n], (*w.segments)[n]);
+            if (!part) continue;
+            if (!w.write_only && o.planned.is_struct() && w.container.is_struct() && same_object(o.owner, w.owner)) continue;
+            throw RqlException("invalid-plan", w.write_only ? "'" + w.label + "' is write-only and written last, but '" + o.label + "' is assigned in the same set; nothing was changed"
+                                                            : "'" + w.label + "' is a part of '" + o.label + "', which is assigned before it in the same set; nothing was changed",
+                               "use two statements, in the order you mean");
+        }
     }
 
     auto to_records = [&] {
@@ -1122,12 +1154,12 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
         size_t applied = 0;
         auto restore = [&](PlannedWrite& w) { return !capture_failure([&] { assign(x, w.item, *w.segments, w.old_value); }); };
         std::optional<std::string> failure = capture_failure([&] {
-            for (; applied < order.size(); ++applied) assign(x, order[applied]->item, *order[applied]->segments, order[applied]->new_value);
+            for (; applied < order.size(); ++applied) assign(x, order[applied]->item, *order[applied]->segments, order[applied]->new_value, order[applied]);
         });
         if (failure) {
             // The failed write itself is restored too: adapter setters may change state before throwing.
             PlannedWrite& failed = *order[applied];
-            const bool self_restored = !failed.write_only && restore(failed);
+            const bool self_restored = !failed.write_only && (failed.refused || restore(failed));
             size_t rollback_failures = 0, lost = 0;
             std::vector<std::string> lost_labels;  // write-only ones that were written
             for (size_t k = 0; k < applied; ++k)

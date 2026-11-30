@@ -343,6 +343,8 @@ namespace Rql.Execution
                 _json = 0;
                 _itemStart = _size;
             }
+            // A type nested in itself (N<T> whose Next is an N<(T, T)>) has names that double per level.
+            if ((v != null && Describe.TooDeep(v.GetType())) || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack()) return Charged(JsonValue.Create("…"));
             if (v != null && _x.Types.IsDead(v)) return Charged(null); // final guard: destroyed objects encode as null
             if (v != null && (_x.Types.Caps & AdapterCaps.Encode) != 0 && Adapted(v, _x.Types.Info(v.GetType()), depth) is JsonNode adapted) return Charged(adapted);
             return TryScalar(v, out var scalar) ? Charged(scalar) : Composite(v!, depth, declared);
@@ -594,7 +596,7 @@ namespace Rql.Execution
                 object? mv;
                 try { mv = m.Getter(o); } catch (Exception ex) { mv = new RqlError("getter-threw", ex.Message); }
                 Charge(m.Name.Length + 3);
-                if (mv != null && !(mv is string) && !(mv is RqlError) && !(mv is Missing) && m.Conversion == null
+                if (mv != null && !(mv is string) && !(mv is RqlError) && !(mv is Missing) && m.Conversion == null && !Describe.TooDeep(mv.GetType())
                     && _x.Types.Info(mv.GetType()) is var mi && mi.WriteConversion == null && (!mi.IsContent || mi.IsList || mi.IsMap))
                 {
                     // As everywhere, the adapters of the value's type come first.
@@ -712,15 +714,64 @@ namespace Rql.Execution
             return Adapted(v, info, depth) ?? Converted(m.Conversion, v, depth);
         }
 
-        /// <summary>What the type's adapters show; null: they all defer.</summary>
+        /// <summary>What the type's adapters show; null: they all defer. One that fails shows its error, as a getter does.</summary>
         private JsonNode? Adapted(object v, TypeInfo info, int depth)
+        {
+            if (info.EncodeAdapters.Length == 0) return null;
+            try { return AdapterText(v, info, depth); }
+            catch (Exception ex) when (V.Host(ex))
+            {
+                TryScalar(new RqlError("getter-threw", ex.GetType().Name + ": " + ex.Message), out var error);
+                return error;
+            }
+        }
+
+        private JsonNode? AdapterText(object v, TypeInfo info, int depth)
         {
             if (info.EncodeAdapters.Length == 0) return null;
             var ctx = new EncodeContext(_encode, _summary, depth);
             foreach (var a in info.EncodeAdapters)
-                if (a.Encode(v, ctx) is JsonNode n) return n;
+                if (a.Encode(v, ctx) is JsonNode n) return Own(n, depth);
             return null;
         }
+
+        /// <summary>Levels of an adapter's JSON: what it encodes by the context is limited already.</summary>
+        private const int MaxAdapterDepth = 2 * Compiler.MaxCompareDepth;
+
+        /// <summary>An adapter's JSON as a part of the output: not too deep to be written, its numbers and keys valid, not a part of something else.</summary>
+        private JsonNode? Own(JsonNode n, int depth)
+        {
+            try { if (!Valid(n, 0)) return Copy(n, 0); } // the adapter's own is not changed
+            catch (ArgumentException) // it repeats a key
+            {
+                using var document = JsonDocument.Parse(n.ToJsonString());
+                return Json(document.RootElement, depth, cutMaps: false);
+            }
+            return n.Parent == null ? n : n.DeepClone();
+        }
+
+        private static bool Valid(JsonNode n, int level) => n switch
+        {
+            JsonArray a => level <= MaxAdapterDepth && a.All(part => part == null || Valid(part, level + 1)),
+            JsonObject o => level <= MaxAdapterDepth && o.All(kv => kv.Value == null || Valid(kv.Value, level + 1)),
+            _ => NotFinite((JsonValue)n) == null,
+        };
+
+        private static JsonNode? Copy(JsonNode? n, int level)
+        {
+            if (n == null) return null;
+            if (n is JsonValue v) return NotFinite(v) is double d ? Number(d) : v.DeepClone();
+            if (level > MaxAdapterDepth) return JsonValue.Create("…");
+            if (n is JsonArray a) return new JsonArray(a.Select(part => Copy(part, level + 1)).ToArray());
+            var copy = new JsonObject();
+            foreach (var kv in (JsonObject)n) copy[kv.Key] = Copy(kv.Value, level + 1);
+            return copy;
+        }
+
+        // Such a number cannot be written.
+        private static double? NotFinite(JsonValue v) =>
+            v.TryGetValue<JsonElement>(out _) ? null : v.TryGetValue<double>(out var d) && (double.IsNaN(d) || double.IsInfinity(d)) ? d
+            : v.TryGetValue<float>(out var f) && (float.IsNaN(f) || float.IsInfinity(f)) ? f : (double?)null;
 
         private JsonNode? Converted(JsonConversion conversion, object v, int depth)
         {
@@ -848,6 +899,7 @@ namespace Rql.Execution
         {
             try
             {
+                if (key != null && _x.Types.IsDead(key)) return "null"; // as it reads
                 // As the key's own converter writes it, where that is a text or a number.
                 if (key != null && !(key is string) && _x.Types.Info(key.GetType()).WriteConversion is JsonConversion c)
                 {
@@ -868,15 +920,20 @@ namespace Rql.Execution
         private string CompositeKey(object key)
         {
             var info = _x.Types.Info(key.GetType());
-            var shown = Adapted(key, info, 1);
+            var shown = AdapterText(key, info, 1);
             if (shown is JsonValue v) return v.TryGetValue<string>(out var s) ? s : v.ToJsonString();
             if (shown != null) return (shown as JsonObject)?["$ref"] is JsonValue r ? r.ToString() : shown.ToJsonString(KeyJson);
             if (info.IsContent && Content.TextOf(key, _x.MaxOutputBytes, out int length) is string text) return text.Length < length ? text + "…" : text;
             if (info.IsObject && !info.IsReflection)
-                return info.HasHostIdentity || info.IdMember != null || key.GetType().GetMethod("ToString", Type.EmptyTypes)?.DeclaringType == typeof(object) ? _x.Engine.RefOf(key) : Compiler.ToText(key);
-            if (info.IsStruct && info.ImplicitMembers.Count > 0) return _x.Keys.WholeKey(key);
+                return info.HasHostIdentity || info.IdMember != null || !HasOwnText(key.GetType()) ? _x.Engine.RefOf(key) : Compiler.ToText(key);
+            if (info.IsStruct && (info.ImplicitMembers.Count > 0 || !HasOwnText(key.GetType()))) return _x.Keys.WholeKey(key);
             return Compiler.ToText(key);
         }
+
+        // A record's is the compiler's: every member, those that are ignored too.
+        private static bool HasOwnText(Type t) =>
+            t.GetMethod("ToString", Type.EmptyTypes) is { } text && text.DeclaringType != typeof(object) && text.DeclaringType != typeof(ValueType)
+            && !text.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute), false);
 
         /// <summary>
         /// Encodes keys (<see cref="Exec.Keys"/>): structs and lists whole, whatever the result around them has room for, so a key always
@@ -888,11 +945,26 @@ namespace Rql.Execution
 
         private bool _inKey;
 
+        private const int MaxKeysInKey = 3;
+
+        private int _keysInKey;
+
         /// <summary>The JSON of a struct's members. One longer than a whole result is shortened to the limits of a query.</summary>
         private string WholeKey(object key)
         {
             // A key inside a key is a part of it: lists and maps that hold themselves are seen by one encoder.
-            if (_inKey) return Encode(key, 1)!.ToJsonString(KeyJson);
+            if (_inKey)
+            {
+                // Its quotes are escaped again at every level.
+                if (_keysInKey == MaxKeysInKey) return "…";
+                _keysInKey++;
+                try
+                {
+                    var part = Encode(key, 1)!.ToJsonString(KeyJson);
+                    return part.Length > _x.Engine.Defaults.MaxFullResultBytes ? "…" : part;
+                }
+                finally { _keysInKey--; }
+            }
             _inKey = true;
             try
             {

@@ -203,6 +203,152 @@ namespace Rql.Tests
         public void AnImmutableListIsNotMadeByAdding() =>
             Assert.False(new RqlEngine().TryEvaluateValue("[]", typeof(ImmutableArray<int>), out _, out _));
 
+        public enum Big : ulong { A = 9007199254740992, B = 9007199254740993 }
+        public class Values
+        {
+            public Big A { get; set; } = Big.A;
+            public Big B { get; set; } = Big.B;
+            public List<object> Any { get; set; } = new List<object>();
+            public Dictionary<long, int> Map { get; set; } = new Dictionary<long, int> { [1] = 2 };
+            public System.Numerics.BigInteger Wide { get; set; }
+            public System.Text.StringBuilder Text { get; set; } = new System.Text.StringBuilder("abc");
+            public List<int> Long { get; set; } = Enumerable.Range(0, 3_000_000).ToList();
+            public List<SetOnly> Parts { get; set; } = new List<SetOnly> { new SetOnly(), new SetOnly() };
+        }
+
+        private static RqlEngine Over(Values v)
+        {
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            e.AddSource("v", () => v);
+            return e;
+        }
+
+        [Theory]
+        [InlineData("A < B", true)] [InlineData("A >= B", false)] [InlineData("B > 9007199254740992", true)] [InlineData("9007199254740992 < B", true)] [InlineData("A == 9007199254740992", true)]
+         [InlineData("[B, A].min() == A", true)]
+        public void OrderIsExact(string test, bool holds) => Assert.Equal(holds ? 1 : 0, Over(new Values()).Execute("v | where " + test).Items!.Count);
+
+        // A query ends in its time, whatever it compares, parses or reads through.
+        [Fact]
+        public void EveryQueryEnds()
+        {
+            var v = new Values();
+            v.Any.Add(v.Any);
+            var e = Over(v);
+            var digits = Enumerable.Range(0, 6).Aggregate("\"1\"", (s, _) => $"replace({s}, \"1\", \"1111111111\")");
+            e.AddSource("docs", () => Enumerable.Range(0, 1000).Select(i => JsonDocument.Parse("{\"id\":" + i + ",\"t\":\"" + new string('x', 7000) + "\"}").RootElement).ToList());
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            foreach (var q in new[] { $"range(0, 200) | where v.Map[{digits}] == 1 | count", "range(0, 2000) | where v.Long contains -1 | count", "range(0, 2000) | where -1 in v.Long | count", "v | select Any.X", "v | select Any.$type", "v | select Any.X.Y" })
+                InTime(() => e.Execute(q, new Budgets { TimeoutMs = 1000 }));
+            Assert.False(InTime(() => e.Mutate("v | set Wide = " + digits)).Ok);
+            var groups = InTime(() => e.Execute("docs | group-by $ | count"));
+            Assert.Equal("1000", Json(groups.Value));
+            Assert.True(watch.ElapsedMilliseconds < 25_000, watch.ElapsedMilliseconds.ToString());
+        }
+
+        [Fact]
+        public void JsonGroupsByContent()
+        {
+            var e = new RqlEngine();
+            e.AddSource("d", () => new[] { "{\"a\":1,\"b\":[1,{\"c\":2}]}", "{\"b\":[1.0,{\"c\":2}],\"a\":1.0}", "{\"a\":2}" }.Select(t => JsonDocument.Parse(t).RootElement).ToList());
+            Assert.Equal("2", Json(e.Execute("d | group-by $ | count").Value));
+        }
+
+        [Fact]
+        public void ATextBufferIsSetAsAWhole()
+        {
+            var v = new Values();
+            Assert.Equal("readonly-member", Over(v).Mutate("v | set Text.Length = 1").Diagnostics[0].Code);
+            Assert.Equal("abc", v.Text.ToString());
+        }
+
+        [Fact]
+        public void AnIndexIsThePlaceItMeans() =>
+            Assert.Equal("invalid-plan", Over(new Values()).Mutate("v | set Parts[0].P = 4, Parts[-2] = Parts[1]").Diagnostics[0].Code);
+
+        // ------------------------------------------------------------ output
+
+        public class Odd { public int Kind; }
+        private sealed class OddJson : RqlTypeAdapter<Odd>
+        {
+            private static readonly JsonNode Cached = new JsonArray(1, 2);
+            protected override JsonNode? Encode(Odd v, EncodeContext c)
+            {
+                switch (v.Kind)
+                {
+                    case 0: throw new InvalidOperationException("boom");
+                    case 1: return new JsonArray(JsonValue.Create(float.NaN), JsonValue.Create(double.PositiveInfinity));
+                    case 2: return JsonNode.Parse("{\"a\":1,\"a\":2}");
+                    case 3: return Cached;
+                    default:
+                        JsonNode deep = new JsonArray();
+                        for (int i = 0; i < 60_000; i++) deep = new JsonArray(deep);
+                        return deep;
+                }
+            }
+        }
+
+        // Whatever an adapter writes, the result around it is there, and can be written.
+        [Theory]
+        [InlineData(0, "{\"$error\":\"getter-threw\"}")] [InlineData(1, "[\"NaN\",\"Infinity\"]")] [InlineData(2, "{\"a\":2}")] [InlineData(3, "[1,2]")] [InlineData(4, null)]
+        public void AnAdaptersJsonIsNoWayOut(int kind, string? shown)
+        {
+            var e = new RqlEngine();
+            e.AddAdapter(new OddJson());
+            e.AddSource("s", () => new { V = new Odd { Kind = kind }, W = new Odd { Kind = kind } });
+            foreach (var r in new[] { e.Execute("s | select V W"), e.Present(new Odd { Kind = kind }), e.Present(new List<Odd> { new Odd { Kind = kind }, new Odd { Kind = kind } }) })
+            {
+                Assert.True(r.Ok, r.Diagnostics.FirstOrDefault()?.Message);
+                r.ToJson();
+                AgentFormat.Render(r, OutputFormat.Table);
+                if (shown != null) Assert.Equal(shown, Json(r.Rows != null ? r.Rows[0][1] : r.Items![0]));
+            }
+        }
+
+        public class Nest<T> { public int A => 1; public Nest<(T, T)> Next => new Nest<(T, T)>(); }
+        public struct KeyOfKeys { public Dictionary<KeyOfKeys, int>? D; }
+
+        [Fact]
+        public void WhatGrowsByItselfEnds()
+        {
+            var e = new RqlEngine();
+            Assert.Contains("…", Json(InTime(() => e.Present(new Nest<int>())).Items![0]));
+            var key = new KeyOfKeys();
+            for (int i = 0; i < 30; i++) key = new KeyOfKeys { D = new Dictionary<KeyOfKeys, int> { [key] = 1 } };
+            Assert.InRange(Json(InTime(() => e.Present(key)).Items![0]).Length, 10, 100_000);
+        }
+
+        public record Titled(string Name, [property: RqlIgnore] string Secret);
+        public record struct Sealed([property: RqlIgnore] string Secret);
+        public class Mortal { public bool Dead; public int Asked; public int Id { get { Asked++; return 7; } } }
+
+        [Fact]
+        public void KeysShowNoMoreThanValues()
+        {
+            var e = new RqlEngine();
+            Assert.DoesNotContain("S3CRET", Json(e.Present(new Dictionary<Titled, int> { [new Titled("a", "S3CRET")] = 1 }).Items![0]));
+            Assert.Equal("{\"{}\":1}", Json(e.Present(new Dictionary<Sealed, int> { [new Sealed("S3CRET")] = 1 }).Items![0]));
+            var gone = new Mortal { Dead = true };
+            e.IsAlive = o => !(o is Mortal { Dead: true });
+            Assert.Equal("{\"null\":1}", Json(e.Present(new Dictionary<Mortal, int> { [gone] = 1 }).Items![0]));
+            Assert.Equal(0, gone.Asked);
+        }
+
+        [Fact]
+        public void AMapIsNoReferenceByItsKeysAlone() =>
+            Assert.Contains("q", AgentFormat.Cell(JsonNode.Parse("{\"$ref\":\"X#1\",\"name\":{\"q\":1}}")));
+
+        [Fact]
+        public void DeepTextOnASmallStack()
+        {
+            bool? taken = null;
+            var t = new Thread(() => taken = new RqlEngine().TryEvaluateValue(new string('[', 95) + "1" + new string(']', 95), typeof(object), out _, out _), 160 * 1024);
+            t.Start();
+            t.Join();
+            Assert.NotNull(taken);
+        }
+
         // ------------------------------------------------------------ types and adapters
 
         public class Native { public int Secret { get; set; } = 42; }

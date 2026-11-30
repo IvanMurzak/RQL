@@ -672,6 +672,9 @@ function mapList(x: Exec, list: object, f: (el: unknown) => unknown): unknown[] 
   return out;
 }
 
+/** Lists a member is read through, one in another. */
+const MAX_MAP_DEPTH = 32;
+
 export function member(x: Exec, v: unknown, site: MemberSite): unknown {
   if (v === null || v === undefined) return MISSING;
   if (isAbsent(v)) return v;
@@ -685,14 +688,20 @@ export function member(x: Exec, v: unknown, site: MemberSite): unknown {
         return sizeOf(v, x.types) ?? 0;
       }
       // Implicit map over elements, flattening one level (spec §3).
+      if (x.mapDepth >= MAX_MAP_DEPTH) return MISSING; // a list that holds itself
       const out: unknown[] = [];
-      for (const el of liveElements(x, v as object, info)) {
-        x.visit();
-        const r = member(x, el === undefined ? null : el, site);
-        if (r === MISSING) continue;
-        if (typeof r === 'object' && r !== null && x.types.infoOf(r).isList) {
-          for (const inner of liveElements(x, r)) out.push(inner);
-        } else out.push(r);
+      x.mapDepth++;
+      try {
+        for (const el of liveElements(x, v as object, info)) {
+          x.visit();
+          const r = member(x, el === undefined ? null : el, site);
+          if (r === MISSING) continue;
+          if (typeof r === 'object' && r !== null && x.types.infoOf(r).isList) {
+            for (const inner of liveElements(x, r)) out.push(inner);
+          } else out.push(r);
+        }
+      } finally {
+        x.mapDepth--;
       }
       return out;
     }

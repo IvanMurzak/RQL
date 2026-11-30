@@ -294,3 +294,53 @@ test('a date compares with its text (§4.1)', () => {
     assert.deepEqual([condition, keeps(condition), keeps(`not (${condition})`)], [condition, expected === true, expected === false]);
   }
 });
+
+test('an iterator that answers nonsense is a failing one (§10)', () => {
+  const thrower = { get done(): boolean { throw new Error('done'); } };
+  for (const step of [(): unknown => undefined, (): unknown => thrower, (): unknown => { throw Object.create(null); }]) {
+    const e = new RqlEngine();
+    e.addSource('s', () => ({ V: { [Symbol.iterator]: () => ({ next: step }) } }));
+    for (const q of ['s | select V', 's | recurse | count', 'ref("Nope#1")'])
+      assert.ok(!run(e, q).diagnostics.some((d) => d.code === 'internal-error'), q);
+  }
+});
+
+test('lists that hold themselves and maps that list endless keys end', () => {
+  class Keys extends Map<string, number> {
+    override *keys(): MapIterator<string> {
+      for (let i = 0; ; i++) yield 'k' + i;
+    }
+  }
+  const loop: unknown[] = [];
+  loop.push(loop);
+  const e = new RqlEngine();
+  e.defaults.timeoutMs = 300;
+  e.addSource('s', () => ({ loop, map: new Keys() }));
+  assert.equal(run(e, 's | select loop.X').ok, true);
+  run(e, 's | select map.x');
+});
+
+test('a part of what was assigned before is checked as a part of the new object (§8)', () => {
+  class Part {
+    x = 1;
+  }
+  class Owner {
+    cur = new Part();
+    get same(): Part {
+      return this.cur;
+    }
+  }
+  const o = new Owner();
+  const other = new Part();
+  const first = o.cur;
+  const e = new RqlEngine();
+  e.mutations.enabled = true;
+  e.addSource('o', () => o);
+  e.addFunction('t.other', () => other);
+  assert.equal(run(e, 'o | set cur = t.other(), cur.x = 5').diagnostics[0]?.code, 'invalid-plan');
+  assert.deepEqual([first.x, other.x, o.cur === first], [1, 1, true]);
+  // Through another name only the write shows it: a failed one puts both back.
+  Object.defineProperty(o, 'boom', { enumerable: true, get: () => 0, set: () => { throw new Error('boom'); } });
+  assert.equal(run(e, 'o | set cur = t.other(), same.x = 5, boom = 1').ok, false);
+  assert.deepEqual([first.x, other.x, o.cur === first], [1, 1, true]);
+});

@@ -223,6 +223,7 @@ public:
     std::vector<Value> outer;  // enclosing items while evaluating collection-method arguments
 
     int64_t visited = 0;
+    int map_depth = 0;  // lists a member is read through, one in another
     int64_t members_read = 0;
     int getter_errors = 0;
     std::string first_getter_error;

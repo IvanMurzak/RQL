@@ -184,7 +184,7 @@ namespace Rql.Execution
                 case ulong x when x > max: return x;
                 case decimal x when (x > max || x < -max) && decimal.Truncate(x) == x: return new BigInteger(x);
                 case BigInteger x when BigInteger.Abs(x) > max: return x;
-                case double x when Math.Abs(x) >= MaxExactInteger && PlanCodec.DigitsOf(v) is string digits && BigInteger.TryParse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n): return n; // not "1.5E+20", a double's own text
+                case double x when Math.Abs(x) >= MaxExactInteger && PlanCodec.DigitsOf(v) is string digits && TryDigits(digits, NumberStyles.AllowLeadingSign, out var n): return n; // not "1.5E+20", a double's own text
 #if NET7_0_OR_GREATER
                 case Int128 x when x > max || x < -max: return x;
                 case UInt128 x when x > max: return x;
@@ -192,6 +192,15 @@ namespace Rql.Execution
                 default: return null;
             }
         }
+
+        /// <summary>An integer by its digits. Longer texts than anyone writes are none: reading them takes the square of their length on some runtimes.</summary>
+        public static bool TryDigits(string text, NumberStyles style, out BigInteger value)
+        {
+            value = default;
+            return text.Length <= MaxDigits && BigInteger.TryParse(text, style, CultureInfo.InvariantCulture, out value);
+        }
+
+        private const int MaxDigits = 2_000;
 
         /// <summary>The largest integer up to which every integer has a double of its own (2^53).</summary>
         public const double MaxExactInteger = PlanCodec.MaxExactInteger;
@@ -209,7 +218,7 @@ namespace Rql.Execution
 
         /// <summary>The integer a literal's digits are ("9007199254740993.0", "1.5e20" of more digits than a double is sure to hold); null: none.</summary>
         private static BigInteger? Digits(object? literal) =>
-            PlanCodec.DigitsOf(literal) is string digits && BigInteger.TryParse(digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? n : (BigInteger?)null;
+            PlanCodec.DigitsOf(literal) is string digits && TryDigits(digits, NumberStyles.Float, out var n) ? n : (BigInteger?)null;
 
         /// <summary>The value of any integral number (a double within 2^53 included, which is exactly an integer); null otherwise.</summary>
         public static BigInteger? Integer(object? v)

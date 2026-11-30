@@ -96,7 +96,7 @@ namespace Rql.Execution
         /// </summary>
         private const int MaxGenericDepth = 6;
 
-        private static bool TooDeep(Type t, int depth = 0)
+        internal static bool TooDeep(Type t, int depth = 0)
         {
             if (depth > MaxGenericDepth) return true;
             if (t.HasElementType) return TooDeep(t.GetElementType()!, depth);

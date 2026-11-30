@@ -722,6 +722,8 @@ const TypeDescriptor* scalar_type_of(const Value& v) {
 
 }  // namespace
 
+constexpr int kMaxMapDepth = 32;  // lists a member is read through, one in another
+
 Value member_of(Exec& x, const Value& v, MemberSite& site) {
     if (v.is_null()) return Value::missing();
     if (v.is_absent()) return v;
@@ -732,6 +734,8 @@ Value member_of(Exec& x, const Value& v, MemberSite& site) {
                 return Value::number(static_cast<double>(v.list().size()));
             }
             // Implicit map over elements, flattening one level (spec §3).
+            if (x.map_depth >= kMaxMapDepth) return Value::missing();  // a list that holds itself
+            struct Nested { int& d; explicit Nested(int& v) : d(++v) {} ~Nested() { --d; } } nested(x.map_depth);
             std::vector<Value> out;
             auto& l = v.list();
             size_t n = l.size();

@@ -824,7 +824,11 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   no old value to restore: their assignments are written after all others of the stage (in their own order), so whatever
   fails among the others leaves them alone, and when one of them fails the others are restored and the error names the
   write-only members that could not be. A `set` that also assigns what a write-only member is reached through (`set A.W = 1,
-  A = B`) is `invalid-plan`: the order the query means would be lost. They are not partially writable (`set W.x = …` is `writeonly-member`: assign the
+  A = B`) is `invalid-plan`: the order the query means would be lost. So is one that assigns a part of what it assigned before (`set A = B, A.X = 1`,
+  however the place is written): the part was checked on the old value, and what is put back would reach the new one; the parts of a struct
+  (`set Pos = (1, 2, 3), Pos.x = 5`) are no such parts. A write that reaches another object than the planned one, because an earlier write changed what a
+  getter returns, is checked again on that object before it is made. Once every write is made the change is reported as made: what cannot
+  be shown or compared in time is an error in its cell or a listed change, never a failed query (.NET). Write-only members are not partially writable (`set W.x = …` is `writeonly-member`: assign the
   whole value).
 * **Target limit**: the limit guards the *breadth* of a change — a filter that is wider than intended (a forgotten
   `where`, a name that matches more than expected) — not its correctness: resolution, coercion, validation, batch

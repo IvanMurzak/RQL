@@ -11100,6 +11100,236 @@
       }
     },
     {
+      "name": "adapt-err-writeonly-part-of-assigned",
+      "rql": "g | set Index[\"a\"].command = \"abcd\", Index.a = \"Node#5\"",
+      "then": "ref(\"Node#1\", \"Node#5\") | select $ref Value",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "path": [
+            "g"
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "Index",
+                    {
+                      "key": "a"
+                    },
+                    "command"
+                  ]
+                },
+                "value": {
+                  "lit": "abcd"
+                }
+              },
+              {
+                "target": {
+                  "path": [
+                    "Index",
+                    "a"
+                  ]
+                },
+                "value": {
+                  "lit": "Node#5"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "diagnostics": [
+          {
+            "severity": "error",
+            "code": "invalid-plan"
+          }
+        ]
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            },
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "$ref",
+                "expr": {
+                  "path": [
+                    {
+                      "meta": "ref"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Value",
+                "expr": {
+                  "path": [
+                    "Value"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "$ref",
+          "Value"
+        ],
+        "rows": [
+          [
+            "Node#1",
+            10
+          ],
+          [
+            "Node#5",
+            7
+          ]
+        ],
+        "total": 2
+      }
+    },
+    {
+      "name": "adapt-err-writeonly-part-of-assigned-member",
+      "rql": "g | set Index.a.command = \"abcd\", Index[\"a\"] = \"Node#5\"",
+      "then": "ref(\"Node#1\", \"Node#5\") | select $ref Value",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "path": [
+            "g"
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "Index",
+                    "a",
+                    "command"
+                  ]
+                },
+                "value": {
+                  "lit": "abcd"
+                }
+              },
+              {
+                "target": {
+                  "path": [
+                    "Index",
+                    {
+                      "key": "a"
+                    }
+                  ]
+                },
+                "value": {
+                  "lit": "Node#5"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "diagnostics": [
+          {
+            "severity": "error",
+            "code": "invalid-plan"
+          }
+        ]
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            },
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "$ref",
+                "expr": {
+                  "path": [
+                    {
+                      "meta": "ref"
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "Value",
+                "expr": {
+                  "path": [
+                    "Value"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "$ref",
+          "Value"
+        ],
+        "rows": [
+          [
+            "Node#1",
+            10
+          ],
+          [
+            "Node#5",
+            7
+          ]
+        ],
+        "total": 2
+      }
+    },
+    {
       "name": "adapt-writeonly-set",
       "rql": "ref(\"Node#5\") | set command = \"abcd\"",
       "then": "ref(\"Node#5\") | select Value",

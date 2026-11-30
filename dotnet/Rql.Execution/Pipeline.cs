@@ -1288,7 +1288,7 @@ namespace Rql.Execution
             if (V.TryNumber(o, out var d)) return d.GetHashCode();
             if (V.IsString(o)) return V.AsString(o).GetHashCode();
             if (o is Enum) return o.GetHashCode();
-            if (Content.IsJsonValue(o)) return Content.TryPlain(o, out var plain) ? Hash(plain, depth) : 5;
+            if (Content.IsJsonValue(o)) return Content.TryPlain(o, out var plain) ? Hash(plain, depth) : Content.Hash(o);
             if (o is RowValue row)
             {
                 int h = row.Values.Length;

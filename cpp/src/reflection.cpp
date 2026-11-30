@@ -95,7 +95,7 @@ bool key_number(const Value& key, double& out) {
 bool key_integral(const Value& key, double lo, double hi, double& out) {
     double d = 0;
     if (!key_number(key, d) || !std::isfinite(d)) return false;
-    d = std::nearbyint(d);  // Convert.ChangeType rounds half to even
+    if (std::floor(d) != d) return false;  // a fraction is no key of an integer (spec §8)
     if (d < lo || d > hi) return false;
     out = d;
     return true;

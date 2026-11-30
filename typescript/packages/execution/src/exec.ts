@@ -77,6 +77,8 @@ export class IsSite {
 }
 
 export class Exec {
+  /** The lists a member is read through, one in another. */
+  mapDepth = 0;
   readonly types: TypeModel;
   readonly maxVisited: number;
   readonly maxRows: number;
@@ -127,7 +129,7 @@ export class Exec {
     this.maxDepth = budgets.maxDepth ?? d.maxDepth;
     this.timeoutMs = Math.min(budgets.timeoutMs ?? d.timeoutMs, d.hardTimeoutMs);
     this.maxOutputBytes = budgets.maxOutputBytes ?? d.maxOutputBytes;
-    this.maxValueBytes = Math.max(LEAST_VALUE_BYTES, budgets.maxOutputBytes ?? Math.min(d.maxValueBytes, d.maxOutputBytes));
+    this.maxValueBytes = Math.max(LEAST_VALUE_BYTES, budgets.maxOutputBytes ?? Math.min(Number.isFinite(d.maxValueBytes) ? d.maxValueBytes : 32_768, d.maxOutputBytes));
     // Requests may change the per-request limit, but never beyond the host's hard ceiling (an out-of-range request is
     // refused by the pipeline before anything runs, spec §8).
     this.requestedMaxTargets = budgets.maxMutationTargets;

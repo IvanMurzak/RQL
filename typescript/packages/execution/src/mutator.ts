@@ -42,6 +42,10 @@ interface PlannedWrite {
   new: unknown;
   /** The coerced value the query asked for (`new` becomes the read-back after the write). */
   planned: unknown;
+  /** What the last segment is a part of, as it was checked. */
+  container: object;
+  /** Refused when it was to be written: there is nothing to put back. */
+  refused: boolean;
   /** The member is write-only: there is no old value (spec §8). */
   writeOnly: boolean;
 }
@@ -461,20 +465,28 @@ export class Mutator {
         // A wrapper reads null where there is no value (spec §13 "Members"): null could not be put back.
         if ((old === null || old === undefined) && slot instanceof MemberSlot && slot.m.isNeverNull)
           throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: the member has no value now, which a failed change could not restore`);
-        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, writeOnly: !slot.canRead });
+        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, container, refused: false, writeOnly: !slot.canRead });
       }
     }
 
-    // Write-only members are written last, so a set that also assigns what one is reached through would write it into another
-    // object than the planned one (spec §8).
-    for (const w of writes) {
-      if (!w.writeOnly) continue;
-      const path = w.label.toUpperCase();
-      const o = writes.find((p) => !p.writeOnly && p.item === w.item && path.startsWith(p.label.toUpperCase()) && '.['.includes(path[p.label.length] ?? ' '));
-      if (o !== undefined) {
-        throw new RqlError('invalid-plan', `'${w.label}' is write-only and written last, but '${o.label}' is assigned in the same set; nothing was changed`, undefined, 'use two statements, in the order you mean');
+    // A part of something that the same set assigns before it (write-only members are written last) would be written into another
+    // object than the one that was checked, and put back into it (spec §8). Parts of a struct are parts of the same owner.
+    const isStruct = (v: unknown): boolean => typeof v === 'object' && v !== null && x.types.infoOf(v).kind === 'struct';
+    writes.forEach((w, i) => {
+      for (const [k, o] of writes.entries()) {
+        if (o.writeOnly || (!w.writeOnly && k >= i) || o.item !== w.item || o.segments.length >= w.segments.length) continue;
+        if (!o.segments.every((s, n) => sameStep(s, w.segments[n]!))) continue;
+        if (!w.writeOnly && isStruct(o.planned) && isStruct(w.container) && o.owner === w.owner) continue;
+        throw new RqlError(
+          'invalid-plan',
+          w.writeOnly
+            ? `'${w.label}' is write-only and written last, but '${o.label}' is assigned in the same set; nothing was changed`
+            : `'${w.label}' is a part of '${o.label}', which is assigned before it in the same set; nothing was changed`,
+          undefined,
+          'use two statements, in the order you mean',
+        );
       }
-    }
+    });
 
     const toRecords = (): MutationRecord[] =>
       writes.map((w): MutationRecord => ({ item: w.target, owner: w.owner, member: w.label, old: w.old, oldKnown: !w.writeOnly, new: w.new, args: [] }));
@@ -486,13 +498,13 @@ export class Mutator {
       const order = [...writes.filter((w) => !w.writeOnly), ...writes.filter((w) => w.writeOnly)];
       let applied = 0;
       try {
-        for (; applied < order.length; applied++) this.assign(order[applied]!.item, order[applied]!.segments, order[applied]!.new);
+        for (; applied < order.length; applied++) this.assign(order[applied]!.item, order[applied]!.segments, order[applied]!.new, order[applied]);
       } catch (e) {
         const failed = order[applied]!;
         // Restore the failing write too: an adapter setter may change state before it throws.
         let selfRestored = !failed.writeOnly;
         try {
-          if (selfRestored) this.assign(failed.item, failed.segments, failed.old);
+          if (selfRestored && !failed.refused) this.assign(failed.item, failed.segments, failed.old);
         } catch {
           selfRestored = false;
         }
@@ -644,7 +656,7 @@ export class Mutator {
   }
 
   /** Navigate fresh, write, then write back value-like (struct) containers up the chain. */
-  private assign(root: object, segs: readonly Segment[], value: unknown): void {
+  private assign(root: object, segs: readonly Segment[], value: unknown, planned?: PlannedWrite): void {
     const lbl = segmentsLabel(segs);
     const containers: object[] = [root];
     const slots: Slot[] = [];
@@ -658,12 +670,27 @@ export class Mutator {
       declared = slot.type;
       containers.push(cur);
     }
+    if (planned !== undefined) this.checkMoved(planned, slots[slots.length - 1]!, containers[containers.length - 1]!);
     slots[slots.length - 1]!.set(containers[containers.length - 1]!, value);
     for (let j = containers.length - 1; j >= 1; j--) {
       if (!this.needsWriteBack(slots[j - 1]!, containers[j]!)) break;
       // Writability was checked in resolve().
       slots[j - 1]!.set(containers[j - 1]!, containers[j]);
     }
+  }
+
+  /**
+   * Another object than the one that was checked (an earlier write changed what a getter returns): checked as that one was, and
+   * what it holds is what a failed change puts back.
+   */
+  private checkMoved(w: PlannedWrite, slot: Slot, container: object): void {
+    if (container === w.container || this.x.types.infoOf(container).kind === 'struct') return;
+    w.refused = true;
+    if (!slot.writable(this.x)) throw new RqlError(slot.denyCode, `'${w.label}' is not writable${slot.denyReason} on the object that an earlier write put there`);
+    const rejected = slot.validate(container, w.new);
+    if (rejected !== undefined) throw new RqlError('invalid-value', rejected);
+    if (slot.canRead) w.old = safeGet(slot, container, w.label);
+    w.refused = false;
   }
 
   // ---------------------------------------------------------------- call
@@ -1063,19 +1090,27 @@ function coerceKey(m: MapLike, key: string | number, keyType: TypeRef, caseInsen
   return parseKey(key, m instanceof StringMap ? 'string' : keyType);
 }
 
+/** Whether two segments may be one place: an index from the end may be any. */
+function sameStep(a: Segment, b: Segment): boolean {
+  if (a.kind === 'index' && b.kind === 'index') return a.index === b.index || a.index < 0 !== b.index < 0;
+  const text = (s: Segment): string => (s.kind === 'index' ? String(s.index) : s.kind === 'key' ? (typeof s.key === 'number' ? formatNumber(s.key) : s.key) : s.name).toUpperCase();
+  return text(a) === text(b);
+}
+
 /** A map key converted to the declared key type (raw host form), or undefined when it does not fit. */
 function parseKey(key: unknown, keyType: TypeRef): unknown {
   const kt = unwrapNullable(keyType);
   if (kt === 'string') return typeof key === 'number' ? formatNumber(key) : key instanceof EnumValue ? key.name : key;
   if (kt === 'int' || kt === 'number') {
-    const n = typeof key === 'number' ? key : typeof key === 'string' && key.trim() !== '' ? Number(key) : NaN;
-    if (Number.isNaN(n) || (kt === 'int' && !Number.isInteger(n))) return undefined;
+    const n = typeof key === 'number' ? key : typeof key === 'string' && key.trim() !== '' && (kt === 'number' || /^\s*[+-]?\d+(\.0*)?(e\+?\d+)?\s*$/i.test(key)) ? Number(key) : NaN;
+    // An integer is a key by its own value (spec §8): one of 32 bits, as a value is.
+    if (Number.isNaN(n) || (kt === 'int' && (!Number.isInteger(n) || n < -2147483648 || n > 2147483647))) return undefined;
     return n;
   }
   if (kt === 'bool') return key === true || key === 'true' ? true : key === false || key === 'false' ? false : undefined;
   if (kt instanceof EnumType) {
     const ev = key instanceof EnumValue ? key : typeof key === 'number' ? kt.wrap(key) : typeof key === 'string' ? kt.parse(key) : undefined;
-    return ev !== undefined && ev.type === kt ? ev.value : undefined;
+    return ev !== undefined && ev.type === kt && (kt.isDefined(ev) || kt.flags || (kt.numeric && Number.isSafeInteger(ev.value))) ? ev.value : undefined;
   }
   return key;
 }

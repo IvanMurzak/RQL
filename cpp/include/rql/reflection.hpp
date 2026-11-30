@@ -423,9 +423,16 @@ struct Traits<T, std::enable_if_t<std::is_enum_v<T>>> {
     static bool key_from(TypeRegistry& r, const Value& k, T& out) {
         int64_t e = 0;
         if (k.is_enum() && k.type() == r.descriptor<T>()) e = k.enum_value();
-        else if (k.is_number()) e = static_cast<int64_t>(k.as_number());
+        else if (k.is_number()) {
+            const double d = k.as_number();
+            if (!(d > -9007199254740992.0 && d < 9007199254740992.0)) return false;
+            e = static_cast<int64_t>(d);
+            if (static_cast<double>(e) != d) return false;
+        }
         else if (k.is_string()) { if (!r.descriptor<T>()->enum_parse(k.as_string(), e)) return false; }
         else return false;
+        const TypeDescriptor* t = r.descriptor<T>();
+        if (!t->enum_defined(e) && (e < t->enum_min || e > t->enum_max)) return false;
         out = static_cast<T>(e);
         return true;
     }

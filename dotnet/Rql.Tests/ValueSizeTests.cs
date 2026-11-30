@@ -142,7 +142,7 @@ namespace Rql.Tests
             for (int i = 0; i < 2; i++) Assert.EndsWith("\"]", Json(e.Execute("v").Items![0]));
             Assert.Equal(20_000, kept.Node.AsArray().Count);
             kept.Other = JsonNode.Parse("{\"a\":1,\"a\":\"" + new string('x', 40_000) + "\"}");
-            Assert.Equal("\"…\"", Json(e.Execute("v").Items![0]));
+            Assert.Matches("^\\{\"a\":\"x+…\\+\\d+\"\\}$", Json(e.Execute("v").Items![0]));
             kept.Other = JsonNode.Parse("[1," + new string('9', 40_000) + "]");
             Assert.Equal("[1,\"…\"]", Json(e.Execute("v").Items![0]));
             var keys = Json(Engine().Present(new Dictionary<string, int> { ["a"] = 1, [new string('k', 40_000)] = 2, ["b"] = 3 }).Items![0]);
@@ -170,7 +170,8 @@ namespace Rql.Tests
             Assert.Equal(5000, adapter.Other.AsArray().Count);
             adapter.Other = JsonNode.Parse("{\"a\":1,\"a\":\"" + new string('x', 30_000) + "\"}");
             r = e.Execute("v | select a=$ b=$ c=$");
-            Assert.Equal((true, "\"…\"", "output-truncated"), (r.Ok, Json(r.Rows![0][0]), Assert.Single(r.Diagnostics).Code));
+            Assert.Equal((true, "output-truncated"), (r.Ok, Assert.Single(r.Diagnostics).Code));
+            Assert.Matches("^\\{\"a\":\"x+…\\+\\d+\"\\}$", Json(r.Rows![0][0]));
         }
 
         private sealed class Breaks : IEnumerable<string>

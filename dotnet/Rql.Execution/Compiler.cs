@@ -273,18 +273,24 @@ namespace Rql.Execution
                         return (double)(V.Count(v) ?? 0);
                     }
                     // Implicit map over elements, flattening one level (spec §3).
+                    if (x.MapDepth >= MaxCompareDepth) return Missing.Value; // a list that holds itself
                     var list = new List<object?>();
-                    foreach (var raw in V.Iterate(v))
+                    x.MapDepth++;
+                    try
                     {
-                        x.Visit();
-                        var r = Member(x, x.Types.Live(raw), site);
-                        if (r is Missing) continue;
-                        if (r != null && !(r is string) && V.IsList(r))
+                        foreach (var raw in V.Iterate(v))
                         {
-                            foreach (var inner in V.Iterate(r)) list.Add(inner);
+                            x.Visit();
+                            var r = Member(x, x.Types.Live(raw), site);
+                            if (r is Missing) continue;
+                            if (r != null && !(r is string) && V.IsList(r))
+                            {
+                                foreach (var inner in V.Iterate(r)) list.Add(inner);
+                            }
+                            else list.Add(r);
                         }
-                        else list.Add(r);
                     }
+                    finally { x.MapDepth--; }
                     return list;
                 }
                 if (info.IsMap)
@@ -396,7 +402,7 @@ namespace Rql.Execution
             keyType = Nullable.GetUnderlyingType(keyType) ?? keyType;
             // An integer by its own value (spec §1.1), from a number or the digits a map's keys are shown as.
             if (!keyType.IsEnum && (V.IsNumericType(keyType) || V.IsWideNumber(keyType)) && !V.IsHalf(keyType)
-                && ((key as string ?? PlanCodec.DigitsOf(key)) is string digits ? BigInteger.TryParse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed) ? parsed : (BigInteger?)null : V.Integer(key)) is BigInteger whole)
+                && ((key as string ?? PlanCodec.DigitsOf(key)) is string digits ? V.TryDigits(digits, NumberStyles.AllowLeadingSign, out var parsed) ? parsed : (BigInteger?)null : V.Integer(key)) is BigInteger whole)
                 return V.TryInteger(whole, keyType, out result);
             if (keyType.IsEnum && V.IsNumber(key))
             {
@@ -812,7 +818,7 @@ namespace Rql.Execution
                 if (model?.Info(e.GetType()).EntriesByText is { } entries && entries.TryGetValue(ToText(other), out var shown)) return e.Equals(shown);
                 if (Convert.ToDouble(e, CultureInfo.InvariantCulture) != d) return false;
                 return Math.Abs(d) < V.MaxExactInteger
-                    || V.ExactOrder(Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType()), CultureInfo.InvariantCulture), other, d) == 0;
+                    || V.ExactOrder(NumberOf(e), other, d) == 0;
             }
             if (other is Enum o) return e.GetType() == o.GetType() && e.Equals(o);
             return null;
@@ -840,15 +846,14 @@ namespace Rql.Execution
                     if (sa || sb) return ((float)da).CompareTo((float)db);
                     return da == db ? V.ExactOrder(a, b, da) : da.CompareTo(db);
                 }
-                if (b is Enum eb) return da.CompareTo(Convert.ToDouble(eb, CultureInfo.InvariantCulture));
+                if (b is Enum eb) return Compare(model, kernel, a, NumberOf(eb));
                 return JsonCompare(model, kernel, a, b);
             }
             if (a is Enum ea)
             {
-                var va = Convert.ToDouble(ea, CultureInfo.InvariantCulture);
-                if (b is Enum eb && eb.GetType() == ea.GetType()) return va.CompareTo(Convert.ToDouble(eb, CultureInfo.InvariantCulture));
-                if (V.TryNumber(b, out var db2)) return va.CompareTo(db2);
-                if (b is string bs && TryParseEnum(model, ea.GetType(), bs, out var ev)) return va.CompareTo(Convert.ToDouble(ev, CultureInfo.InvariantCulture));
+                if (b is Enum eb && eb.GetType() == ea.GetType()) return Compare(model, kernel, NumberOf(ea), NumberOf(eb));
+                if (V.IsNumber(b)) return Compare(model, kernel, NumberOf(ea), b);
+                if (b is string bs && TryParseEnum(model, ea.GetType(), bs, out var ev)) return Compare(model, kernel, NumberOf(ea), NumberOf((Enum)ev!));
                 return JsonCompare(model, kernel, a, b);
             }
             if (b is Enum right)
@@ -864,6 +869,8 @@ namespace Rql.Execution
             if (a!.GetType() == b!.GetType() && a is IComparable c && TypeModel.IsScalarType(a.GetType())) return Math.Sign(c.CompareTo(b));
             return null;
         }
+
+        private static object NumberOf(Enum e) => Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType()), CultureInfo.InvariantCulture);
 
         private static bool TryParseEnum(TypeModel? model, Type t, string s, out object? value)
         {
@@ -883,13 +890,23 @@ namespace Rql.Execution
             if (V.IsString(a)) return b != null && V.IsString(b) ? V.AsString(a).IndexOf(V.AsString(b), StringComparison.OrdinalIgnoreCase) >= 0 : (bool?)null;
             if (V.IsList(a))
             {
-                foreach (var el in V.Iterate(a!)) if (Equal(model, model.Live(el), b) == true) return true;
+                var x = Exec.Running;
+                foreach (var el in V.Iterate(a!))
+                {
+                    x?.ReadTick(); // long lists, searched once per item
+                    if (Equal(model, model.Live(el), b) == true) return true;
+                }
                 return false;
             }
             var info = TypeModel.Get(a.GetType());
             if (info.IsMap)
             {
-                foreach (var e in V.EnumerateMap(a, info)) if (Equal(model, ((MapEntry)e!).Key, b) == true) return true;
+                var x = Exec.Running;
+                foreach (var e in V.EnumerateMap(a, info))
+                {
+                    x?.ReadTick();
+                    if (Equal(model, ((MapEntry)e!).Key, b) == true) return true;
+                }
                 return false;
             }
             return null;
@@ -945,7 +962,12 @@ namespace Rql.Execution
         {
             if (V.IsAbsent(a) || V.IsAbsent(b) || b == null) return null;
             if (!V.IsList(b)) return Equal(model, a, b);
-            foreach (var el in V.Iterate(b)) if (Equal(model, a, model.Live(el)) == true) return true;
+            var x = Exec.Running;
+            foreach (var el in V.Iterate(b))
+            {
+                x?.ReadTick();
+                if (Equal(model, a, model.Live(el)) == true) return true;
+            }
             return false;
         }
 
@@ -1900,7 +1922,11 @@ namespace Rql.Execution
         {
             if (v == null || V.IsAbsent(v) || !V.IsList(v)) return null;
             var copy = new List<object?>();
-            foreach (var e in V.Iterate(v)) copy.Add(x.Types.Live(e));
+            foreach (var e in V.Iterate(v))
+            {
+                x.ReadTick();
+                copy.Add(x.Types.Live(e));
+            }
             return copy;
         }
 

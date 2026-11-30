@@ -220,8 +220,8 @@ namespace Rql.Execution
                     return json.Length > 0 && (json[0] == '-' || char.IsDigit(json[0])) && json.IndexOfAny(FractionMarks) >= 0 ? Shortest(json) : json;
                 // A summary; an object shown with its members has its $ref among them (spec §6 "Results").
                 case JsonObject o when o.Count <= 2 && o["$ref"] is JsonValue rv && rv.TryGetValue<string>(out var r) && r.IndexOfAny(ReferenceText.Marks) > 0
-                                       && (o.Count == 1 || o.ContainsKey("name")):
-                    var name = o["name"] is JsonValue nv && nv.TryGetValue<string>(out var ns) ? ns : null;
+                                       && (o.Count == 1 || (o["name"] is JsonValue text && text.TryGetValue<string>(out _))):
+                    var name = o["name"]?.GetValue<string>();
                     if (!nested) return name != null ? r + "(" + name + ")" : r;
                     if (ReferenceText.Show(r, name, Quote) is string shown) return shown;
                     goto default;

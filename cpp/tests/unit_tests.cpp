@@ -1612,6 +1612,10 @@ void wave3_tests() {
           "enum name resolution: ambiguous names are refused with the candidates");
     check(first_code(set("\"Bottom\"")) == "coercion-failed", "enum name resolution: unknown name");
     check(count("\"EAlign::Left\"") == 1 && count("\"Fill\"") == 0, "enum comparisons use the same resolution");
+    for (const char* bad : {"1.5", "1e300", "300000000000"}) {
+        auto r = arun(e, std::string(R"J({"rql":"0.1","source":{"path":["w"]},"stages":[{"op":"set","assign":[{"target":{"path":["Weights",{"key":)J") + bad + R"J(}]},"value":{"lit":1}}]}]})J", true);
+        check(!r.ok && w.Weights.size() == 1, std::string("enum map key ") + bad + " is refused");
+    }
     auto key = arun(e, R"J({"rql":"0.1","source":{"path":["w"]},"stages":[{"op":"select","fields":[{"name":"v","expr":{"path":["Weights",{"key":"Top"}]}}]}]})J");
     check(key.ok && (*key.rows)[0][0].as_number() == 1, "enum map keys use the same resolution");
     // Host aliases (EnumBuilder::alias / TypeDescriptor::enum_aliases) resolve like entry names, before the prefix step.

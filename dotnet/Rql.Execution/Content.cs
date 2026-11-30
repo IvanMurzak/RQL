@@ -52,9 +52,42 @@ namespace Rql.Execution
         /// <summary>Whether two JSON values are the same JSON; null: one cannot be read.</summary>
         public static bool? Same(object a, object b)
         {
+            Exec.Running?.CheckTime(); // long documents, compared once per item
             try { return TryJson(a, out var x) && TryJson(b, out var y) && JsonNode.DeepEquals(JsonNode.Parse(x.GetRawText()), JsonNode.Parse(y.GetRawText())); }
             catch (Exception ex) when (V.Host(ex)) { return null; }
         }
+
+        /// <summary>A hash of a JSON list or object: equal content has the same, whatever the order of its members and however its numbers are written.</summary>
+        public static int Hash(object v)
+        {
+            int left = 64;
+            try { return TryJson(v, out var e) ? Hash(e, 0, ref left) : 5; }
+            catch (Exception ex) when (V.Host(ex)) { return 5; }
+        }
+
+        private static int Hash(JsonElement e, int depth, ref int left)
+        {
+            if (--left < 0 || depth > 8) return 5;
+            switch (e.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    int sum = 17; // the order of members says nothing; their own parts are not looked into, so what is left does not depend on it
+                    foreach (var p in e.EnumerateObject()) sum = unchecked(sum + p.Name.GetHashCode() * 31 + Leaf(p.Value));
+                    return sum;
+                case JsonValueKind.Array:
+                    int h = 19;
+                    foreach (var part in e.EnumerateArray()) { if (left <= 0) break; h = unchecked(h * 31 + Hash(part, depth + 1, ref left)); }
+                    return h;
+                default: return Leaf(e);
+            }
+        }
+
+        private static int Leaf(JsonElement e) => e.ValueKind switch
+        {
+            JsonValueKind.String => e.GetString()!.GetHashCode(),
+            JsonValueKind.Number => e.TryGetDouble(out var d) ? (d == 0 ? 0 : d.GetHashCode()) : 7,
+            _ => (int)e.ValueKind,
+        };
 
         /// <summary>At most <paramref name="max"/> characters of a text buffer, which has <paramref name="length"/>; null for every other value.</summary>
         public static string? TextOf(object v, int max, out int length)

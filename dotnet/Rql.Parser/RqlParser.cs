@@ -479,8 +479,9 @@ namespace Rql
 
         private void Enter()
         {
-            if (++_nesting > MaxNesting)
-                throw Error($"expression nesting deeper than {MaxNesting} levels", Peek());
+            // A thread's stack may be small (an engine's job threads).
+            if (++_nesting > MaxNesting || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+                throw Error($"expression nesting deeper than {Math.Min(_nesting - 1, MaxNesting)} levels", Peek());
         }
 
         private Expr ParseOr()

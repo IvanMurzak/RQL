@@ -67,6 +67,11 @@ export function indexAt(list: object, idx: number): unknown {
  * Map lookup: exact key, then the same key as number/string, then a case-insensitive match of
  * string keys (and enum keys by name). Returns `found: false` when no key matches.
  */
+/** A subclass may list keys of its own. */
+function keysOf(m: MapLike): Iterable<unknown> {
+  return m instanceof Map && m.keys === Map.prototype.keys ? m.keys() : guard(m, () => m.keys() as Iterable<unknown>);
+}
+
 export function findMapKey(m: MapLike, key: unknown): { found: true; key: unknown } | { found: false } {
   if (m instanceof StringMap) {
     const k = typeof key === 'number' ? formatNumber(key) : key instanceof EnumValue ? key.name : key;
@@ -87,7 +92,7 @@ export function findMapKey(m: MapLike, key: unknown): { found: true; key: unknow
   if (typeof key === 'string') {
     const up = key.toUpperCase();
     let resolved: EnumValue | undefined; // the key resolved against the map's enum key type, once (spec §8)
-    for (const k of m.keys()) {
+    for (const k of keysOf(m)) {
       if (typeof k === 'string' && k.toUpperCase() === up) return { found: true, key: k };
       if (k instanceof EnumValue) {
         resolved ??= k.type.parse(key);
@@ -95,7 +100,7 @@ export function findMapKey(m: MapLike, key: unknown): { found: true; key: unknow
       }
     }
   } else if (typeof key === 'number') {
-    for (const k of m.keys()) if (k instanceof EnumValue && k.ordinal === key) return { found: true, key: k };
+    for (const k of keysOf(m)) if (k instanceof EnumValue && k.ordinal === key) return { found: true, key: k };
   }
   return { found: false };
 }

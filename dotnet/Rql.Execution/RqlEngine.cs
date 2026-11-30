@@ -1201,6 +1201,9 @@ namespace Rql.Execution
             public void Dispose() => Running = _outer;
         }
 
+        /// <summary>The lists a member is read through, one in another.</summary>
+        internal int MapDepth;
+
         private bool _outputBegan;
         private long _readDeadline;
 
