@@ -181,6 +181,7 @@ namespace Rql.Execution
             var t = info.Type;
             var constructors = Array.Empty<ConstructorInfo>();
             Parameterless = info.Parameterless;
+            if (info.ConstructorsUnreadable) return;
             // Signatures that do not load (a missing assembly) must not stop a type built without those constructors.
             try
             {

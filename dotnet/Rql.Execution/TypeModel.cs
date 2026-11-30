@@ -152,7 +152,7 @@ namespace Rql.Execution
         internal RqlTypeAdapter[] FactoryAdapters = Array.Empty<RqlTypeAdapter>();
 
         private Construction? _construction;
-        private int _parameterless; // 0: not looked up, 1: yes, 2: no
+        private int _parameterless; // 0: not looked up, 1: yes, 2: no, 3: the lookup failed
 
         /// <summary>Built without a constructor argument (value types, a public parameterless constructor).</summary>
         internal bool Parameterless
@@ -161,15 +161,15 @@ namespace Rql.Execution
             {
                 if (_parameterless == 0)
                 {
-                    bool yes = true;
                     // Signatures that do not load (a missing assembly) must not stop a type built without those constructors.
-                    try { yes = Type.IsValueType || Type.GetConstructor(Type.EmptyTypes) != null; }
-                    catch (Exception ex) when (!(ex is OutOfMemoryException)) { }
-                    _parameterless = yes ? 1 : 2;
+                    try { _parameterless = Type.IsValueType || Type.GetConstructor(Type.EmptyTypes) != null ? 1 : 2; }
+                    catch (Exception ex) when (!(ex is OutOfMemoryException)) { _parameterless = 3; }
                 }
-                return _parameterless == 1;
+                return _parameterless != 2;
             }
         }
+
+        internal bool ConstructorsUnreadable => Parameterless && _parameterless == 3;
 
         internal bool HasConstruction => _construction != null;
 
