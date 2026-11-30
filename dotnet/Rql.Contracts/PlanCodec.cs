@@ -253,7 +253,7 @@ namespace Rql
         public static QueryPlan Deserialize(string json)
         {
             JsonDocument doc;
-            try { doc = JsonDocument.Parse(json); }
+            try { doc = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 4 * Expr.MaxDepth }); } // an object literal takes three of its levels
             catch (JsonException ex) { throw Invalid("plan is not valid JSON: " + ex.Message); }
             using (doc) return ReadPlan(doc.RootElement);
         }
@@ -399,6 +399,13 @@ namespace Rql
         }
 
         public static Expr ReadExpr(JsonElement e)
+        {
+            if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack()) throw Invalid("the expression is nested too deep for the stack of this thread");
+            var read = ReadExprNode(e);
+            return read.Depth <= Expr.MaxDepth ? read : throw Invalid($"expression deeper than {Expr.MaxDepth} levels");
+        }
+
+        private static Expr ReadExprNode(JsonElement e)
         {
             if (e.ValueKind != JsonValueKind.Object) throw Invalid("expression must be an object");
             if (e.TryGetProperty("lit", out var lit))

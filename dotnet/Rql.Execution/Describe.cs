@@ -96,7 +96,23 @@ namespace Rql.Execution
         /// </summary>
         private const int MaxGenericDepth = 6;
 
-        internal static bool TooDeep(Type t, int depth = 0)
+        /// <summary>A type whose name has more parts than anyone writes: one nested in itself (N&lt;T&gt; whose Next is an N&lt;(T, T)&gt;) has twice as many per level.</summary>
+        internal static bool TooLong(Type t)
+        {
+            int left = 64;
+            return t.IsGenericType && !Count(t, ref left);
+
+            static bool Count(Type t, ref int left)
+            {
+                if (--left < 0) return false;
+                if (t.HasElementType) return Count(t.GetElementType()!, ref left);
+                if (!t.IsGenericType) return true;
+                foreach (var a in t.GetGenericArguments()) if (!Count(a, ref left)) return false;
+                return true;
+            }
+        }
+
+        private static bool TooDeep(Type t, int depth = 0)
         {
             if (depth > MaxGenericDepth) return true;
             if (t.HasElementType) return TooDeep(t.GetElementType()!, depth);

@@ -310,7 +310,7 @@ namespace Rql.Execution
                 case char c: return JsonValue.Create(c.ToString());
                 case JsonElement e: return JsonNode.Parse(e.GetRawText());
                 case JsonDocument document: return JsonNode.Parse(document.RootElement.GetRawText());
-                case JsonNode n: return JsonNode.Parse(n.ToJsonString()); // not a copy level by level: it may be of any depth
+                case JsonNode n: return JsonNode.Parse(n.ToJsonString(), documentOptions: new JsonDocumentOptions { MaxDepth = 512 }); // not a copy level by level: it may be of any depth
                 case ObjectValue o:
                 {
                     var obj = new JsonObject();

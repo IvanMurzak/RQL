@@ -150,8 +150,11 @@ namespace Rql.Execution
             public object? Planned;
             public object Owner = null!;
             public IReadOnlyList<object> Owners = null!;
-            /// <summary>What the last segment is a part of, as it was checked.</summary>
-            public object Container = null!;
+            /// <summary>What the segments are parts of, as it was checked.</summary>
+            public IReadOnlyList<object> Containers = null!;
+            public object Container => Containers[Containers.Count - 1];
+            /// <summary>What each segment names: a member, a key, an index.</summary>
+            public IReadOnlyList<object> Steps = null!;
             public Type Type = null!;
             /// <summary>Refused when it was to be written: there is nothing to put back.</summary>
             public bool Refused;
@@ -245,7 +248,8 @@ namespace Rql.Execution
                         throw new RqlException("coercion-failed", $"value for '{label}' on {itemRef} is missing");
                     if (nv is RqlError err)
                         throw new RqlException(err.Code == "stale-ref" ? "stale-ref" : "coercion-failed", $"value for '{label}' on {itemRef} failed: {err.Detail ?? err.Code}");
-                    var slot = Resolve(root, segments, out var container, out var owner, out var owners, out var bound);
+                    var slot = Resolve(root, segments, out var containers, out var steps, out var owner, out var owners, out var bound);
+                    var container = containers[containers.Count - 1];
                     if (holder != null)
                     {
                         if (ReferenceEquals(owner, root)) owner = holder;
@@ -264,7 +268,7 @@ namespace Rql.Execution
                     writes.Add(new PlannedWrite
                     {
                         Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = bound, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced,
-                        Owner = owner, Owners = owners, Container = container, Type = slot.Type,
+                        Owner = owner, Owners = owners, Containers = containers, Steps = steps, Type = slot.Type,
                     });
                 }
             }
@@ -350,27 +354,21 @@ namespace Rql.Execution
         /// </summary>
         private static void CheckOrder(List<PlannedWrite> writes)
         {
-            for (int i = 0; i < writes.Count; i++)
-            {
-                var w = writes[i];
-                if (w.Segments.Count == 1) continue;
-                for (int k = 0; k < writes.Count; k++)
+            // Only writes from one object can be parts of each other.
+            foreach (var of in writes.GroupBy(w => w.Item, RefEq.Instance).Select(g => g.ToList()))
+                for (int i = 0; i < of.Count; i++)
                 {
-                    var o = writes[k];
-                    if (o.WriteOnly || (!w.WriteOnly && k >= i) || !ReferenceEquals(o.Item, w.Item) || o.Segments.Count >= w.Segments.Count
-                        || !o.Segments.Select((s, n) => SameStep(s, w.Segments[n])).All(same => same)) continue;
-                    if (!w.WriteOnly && o.Type.IsValueType && w.Container.GetType().IsValueType && ReferenceEquals(o.Owner, w.Owner)) continue;
-                    throw new RqlException("invalid-plan", w.WriteOnly
-                        ? $"'{w.Label}' is write-only and written last, but '{o.Label}' is assigned in the same set; nothing was changed"
-                        : $"'{w.Label}' is a part of '{o.Label}', which is assigned before it in the same set; nothing was changed", null, "use two statements, in the order you mean");
+                    var w = of[i];
+                    for (int k = 0; w.Steps.Count > 1 && k < of.Count; k++)
+                    {
+                        var o = of[k];
+                        if (o.WriteOnly || (!w.WriteOnly && k >= i) || o.Steps.Count >= w.Steps.Count || !o.Steps.Select((step, n) => Equals(step, w.Steps[n])).All(same => same)) continue;
+                        if (!w.WriteOnly && o.Type.IsValueType && w.Container.GetType().IsValueType && ReferenceEquals(o.Owner, w.Owner)) continue;
+                        throw new RqlException("invalid-plan", w.WriteOnly
+                            ? $"'{w.Label}' is write-only and written last, but '{o.Label}' is assigned in the same set; nothing was changed"
+                            : $"'{w.Label}' is a part of '{o.Label}', which is assigned before it in the same set; nothing was changed", null, "use two statements, in the order you mean");
+                    }
                 }
-            }
-        }
-
-        private static bool SameStep(Segment a, Segment b)
-        {
-            static string Text(Segment s) => s.Kind == SegmentKind.Index ? s.Index.ToString(CultureInfo.InvariantCulture) : s.Kind == SegmentKind.Key ? Compiler.ToText(s.Key) : s.Name ?? "";
-            return string.Equals(Text(a), Text(b), StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>The <c>old</c> cell of a write-only member's receipt row (spec §8).</summary>
@@ -547,7 +545,7 @@ namespace Rql.Execution
             return new MemberSlot(container.GetType(), m);
         }
 
-        private Slot Resolve(object root, IReadOnlyList<Segment> segs, out object container, out object owner, out IReadOnlyList<object> owners, out IReadOnlyList<Segment> bound)
+        private Slot Resolve(object root, IReadOnlyList<Segment> segs, out IReadOnlyList<object> containers, out IReadOnlyList<object> steps, out object owner, out IReadOnlyList<object> owners, out IReadOnlyList<Segment> bound)
         {
             string label = Label(segs);
             object cur = root;
@@ -573,7 +571,7 @@ namespace Rql.Execution
                         if (!chain[j].slot.Writable(_x))
                             throw new RqlException(chain[j].slot.DenyCode, $"'{label}' on {_x.Engine.RefOf(root)} is not writable: '{segs[j]}' is a copy (value type or copy-on-read member) that must be written back through a non-writable member{chain[j].slot.DenyReason}");
                     }
-                    container = cur;
+                    containers = chain.Select(c => c.value).Prepend(root).ToArray();
                     // The owner whose state changes: the nearest enclosing object (never a collection, map view or struct),
                     // e.g. the Material for Uniforms["_Color"], the ParticleSystem for main.duration (spec §13). Inside a
                     // copy-on-read member it is the object holding that member (the copies are not the real state).
@@ -584,7 +582,10 @@ namespace Rql.Execution
                     owner = enclosing[0];
                     owners = enclosing;
                     // A key that had to be made is made once: writing, reading back and restoring mean the same one.
-                    bound = segs.Select((s, k) => (k < chain.Count ? chain[k].slot : slot) is var step && step is MapSlot m ? Segment.ForKey(m.Key) : step is ListSlot at ? Segment.At(at.Index(k == 0 ? root : chain[k - 1].value)) : s).ToList();
+                    var path = chain.Select(c => c.slot).Append(slot).ToArray();
+                    var through = containers;
+                    steps = path.Select((p, k) => p switch { MapSlot m => m.Key, ListSlot at => at.Index(through[k]), _ => (object)((MemberSlot)p).M }).ToArray();
+                    bound = segs.Select((s, k) => path[k] switch { MapSlot m => Segment.ForKey(m.Key), ListSlot at => Segment.At(at.Index(through[k])), _ => s }).ToList();
                     return slot;
                 }
                 if (!slot.CanRead)
@@ -636,7 +637,7 @@ namespace Rql.Execution
                 cur = slot.Get(cur)!;
                 containers.Add(cur);
             }
-            if (planned != null) CheckMoved(planned, slots[slots.Count - 1], containers[containers.Count - 1]);
+            if (planned != null) CheckMoved(planned, slots, containers);
             slots[slots.Count - 1].Set(containers[containers.Count - 1], value);
             int copyRoot = CopyRoot(slots.Take(slots.Count - 1).ToList());
             for (int j = containers.Count - 1; j >= 1; j--)
@@ -649,15 +650,23 @@ namespace Rql.Execution
 
         // Another object than the one that was checked (an earlier write changed what a getter returns): checked as that one was, and
         // what it holds is what a failed change puts back.
-        private void CheckMoved(PlannedWrite w, Slot slot, object container)
+        private void CheckMoved(PlannedWrite w, IReadOnlyList<Slot> slots, IReadOnlyList<object> containers)
         {
-            if (ReferenceEquals(container, w.Container) || container.GetType().IsValueType) return;
+            int last = containers.Count - 1;
+            bool same = true;
+            for (int i = 0; i <= last; i++) same &= ReferenceEquals(containers[i], w.Containers[i]) || containers[i].GetType().IsValueType;
+            if (same) return;
             w.Refused = true;
-            if (!slot.Writable(_x)) throw new RqlException(slot.DenyCode, $"'{w.Label}' is not writable{slot.DenyReason} on the object that an earlier write put there");
-            if (slot.Validate(container, w.New) is string rejected) throw new RqlException("invalid-value", rejected);
-            if (slot.CanRead)
+            for (int i = last; i >= 0; i--)
             {
-                w.Stored = SafeGet(slot, container, w.Label, stored: true);
+                // The copies on the way are written back.
+                if (i < last && !NeedsWriteBack(slots[i], containers[i + 1])) continue;
+                if (!slots[i].Writable(_x)) throw new RqlException(slots[i].DenyCode, $"'{w.Label}' is not writable{slots[i].DenyReason} on the object that an earlier write put there");
+            }
+            if (slots[last].Validate(containers[last], w.New) is string rejected) throw new RqlException("invalid-value", rejected);
+            if (slots[last].CanRead)
+            {
+                w.Stored = SafeGet(slots[last], containers[last], w.Label, stored: true);
                 w.Old = _x.Types.Live(w.Stored);
             }
             w.Refused = false;
@@ -1057,7 +1066,7 @@ namespace Rql.Execution
             {
                 if (t.HasElementType) return IsData(t.GetElementType()!);
                 if (t.IsConstructedGenericType && !t.GetGenericArguments().All(IsData)) return false;
-                return t.IsValueType || TypeModel.IsScalarType(t) || t == typeof(object) || !Construction.IsOfRuntime(t) || typeof(System.Collections.IEnumerable).IsAssignableFrom(t) && !Construction.IsResource(t);
+                return t.IsValueType || TypeModel.IsScalarType(t) || t == typeof(object) || Content.IsJson(t) || !Construction.IsOfRuntime(t) || typeof(System.Collections.IEnumerable).IsAssignableFrom(t) && !Construction.IsResource(t);
             }
 
             public IEnumerable<Type> All => _byName.Values.SelectMany(Live).Distinct();
@@ -1422,6 +1431,7 @@ namespace Rql.Execution
                     return false;
                 }
                 if (NotItsRef(kernel, literal, target, out why)) return false;
+                var keys = new HashSet<object>(); // the literal's: the map may have entries of its own
                 foreach (var kv in literal)
                 {
                     if (!TryKey(kernel, kv.Key, keyType, out var key, probe, convert, outer) || (key == null && !probe))
@@ -1432,7 +1442,7 @@ namespace Rql.Execution
                     if (!Convert(kernel, kv.Value, valueType, probe, outer, out var mv, out var w, out var d)) { why = $"'{kv.Key}': {w}"; depth = d + 1; return false; }
                     try
                     {
-                        if (map != null && map.Contains(key!)) { why = $"the key '{kv.Key}' is named twice"; depth = 1; return false; }
+                        if (map != null && !keys.Add(key!)) { why = $"the key '{kv.Key}' is named twice"; depth = 1; return false; }
                         if (map != null) map[key!] = mv;
                     }
                     catch (Exception ex) when (!(ex is OutOfMemoryException)) { why = $"'{kv.Key}': {ex.Message}"; return false; }

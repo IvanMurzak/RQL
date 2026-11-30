@@ -43,7 +43,9 @@ interface PlannedWrite {
   /** The coerced value the query asked for (`new` becomes the read-back after the write). */
   planned: unknown;
   /** What the last segment is a part of, as it was checked. */
-  container: object;
+  containers: readonly object[];
+  /** What each segment names: a member, a key, an index. */
+  steps: readonly string[];
   /** Refused when it was to be written: there is nothing to put back. */
   refused: boolean;
   /** The member is write-only: there is no old value (spec §8). */
@@ -51,6 +53,8 @@ interface PlannedWrite {
 }
 
 abstract class Slot {
+  /** What the segment names in its container, however it is written. */
+  abstract step(container: object): string;
   abstract readonly type: TypeRef;
   abstract get(container: object): unknown;
   abstract set(container: object, value: unknown): void;
@@ -79,6 +83,9 @@ class MemberSlot extends Slot {
     readonly m: MemberAccessor,
   ) {
     super();
+  }
+  step(): string {
+    return 'm' + this.m.name;
   }
   get type(): TypeRef {
     return this.m.type;
@@ -120,6 +127,9 @@ class ListSlot extends Slot {
   ) {
     super();
   }
+  step(container: object): string {
+    return 'i' + this.idx(container as unknown[]);
+  }
   private idx(l: unknown[]): number {
     return this.index < 0 ? l.length + this.index : this.index;
   }
@@ -140,6 +150,9 @@ class MapSlot extends Slot {
     readonly type: TypeRef,
   ) {
     super();
+  }
+  step(): string {
+    return 'k' + typeof this.key + String(this.key);
   }
   get(container: object): unknown {
     const m = container as MapLike;
@@ -451,7 +464,8 @@ export class Mutator {
           throw new RqlError(nv.code === 'stale-ref' ? 'stale-ref' : 'coercion-failed', `value for '${lbl}' on ${itemRef} failed: ${nv.detail ?? nv.code}`);
         }
         const resolved = this.resolve(root, segments);
-        const { slot, container } = resolved;
+        const { slot } = resolved;
+        const container = resolved.containers[resolved.containers.length - 1]!;
         const owner = holder !== undefined && resolved.owner === root ? holder : resolved.owner;
         if (!slot.writable(x)) throw new RqlError(slot.denyCode, `'${lbl}' on ${itemRef} is not writable${slot.denyReason}`);
         // The outer of an instanced literal is the owning object, never a map, list or struct (spec §4.5).
@@ -465,28 +479,33 @@ export class Mutator {
         // A wrapper reads null where there is no value (spec §13 "Members"): null could not be put back.
         if ((old === null || old === undefined) && slot instanceof MemberSlot && slot.m.isNeverNull)
           throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: the member has no value now, which a failed change could not restore`);
-        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, container, refused: false, writeOnly: !slot.canRead });
+        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, containers: resolved.containers, steps: resolved.steps, refused: false, writeOnly: !slot.canRead });
       }
     }
 
     // A part of something that the same set assigns before it (write-only members are written last) would be written into another
     // object than the one that was checked, and put back into it (spec §8). Parts of a struct are parts of the same owner.
     const isStruct = (v: unknown): boolean => typeof v === 'object' && v !== null && x.types.infoOf(v).kind === 'struct';
-    writes.forEach((w, i) => {
-      for (const [k, o] of writes.entries()) {
-        if (o.writeOnly || (!w.writeOnly && k >= i) || o.item !== w.item || o.segments.length >= w.segments.length) continue;
-        if (!o.segments.every((s, n) => sameStep(s, w.segments[n]!))) continue;
-        if (!w.writeOnly && isStruct(o.planned) && isStruct(w.container) && o.owner === w.owner) continue;
-        throw new RqlError(
-          'invalid-plan',
-          w.writeOnly
-            ? `'${w.label}' is write-only and written last, but '${o.label}' is assigned in the same set; nothing was changed`
-            : `'${w.label}' is a part of '${o.label}', which is assigned before it in the same set; nothing was changed`,
-          undefined,
-          'use two statements, in the order you mean',
-        );
-      }
-    });
+    const byItem = new Map<object, PlannedWrite[]>(); // only writes from one object can be parts of each other
+    for (const w of writes) byItem.get(w.item)?.push(w) ?? byItem.set(w.item, [w]);
+    for (const group of byItem.values()) {
+      group.forEach((w, i) => {
+        if (w.steps.length === 1) return;
+        for (const [k, o] of group.entries()) {
+          if (o.writeOnly || (!w.writeOnly && k >= i) || o.steps.length >= w.steps.length) continue;
+          if (!o.steps.every((s, n) => s === w.steps[n])) continue;
+          if (!w.writeOnly && isStruct(o.planned) && isStruct(w.containers[w.containers.length - 1]) && o.owner === w.owner) continue;
+          throw new RqlError(
+            'invalid-plan',
+            w.writeOnly
+              ? `'${w.label}' is write-only and written last, but '${o.label}' is assigned in the same set; nothing was changed`
+              : `'${w.label}' is a part of '${o.label}', which is assigned before it in the same set; nothing was changed`,
+            undefined,
+            'use two statements, in the order you mean',
+          );
+        }
+      });
+    }
 
     const toRecords = (): MutationRecord[] =>
       writes.map((w): MutationRecord => ({ item: w.target, owner: w.owner, member: w.label, old: w.old, oldKnown: !w.writeOnly, new: w.new, args: [] }));
@@ -615,7 +634,7 @@ export class Mutator {
     return new MemberSlot(info, m);
   }
 
-  private resolve(root: object, segs: readonly Segment[]): { slot: Slot; container: object; owner: object } {
+  private resolve(root: object, segs: readonly Segment[]): { slot: Slot; containers: object[]; steps: string[]; owner: object } {
     const lbl = segmentsLabel(segs);
     let cur: object = root;
     let declared: TypeRef = 'any';
@@ -634,7 +653,9 @@ export class Mutator {
             );
           }
         }
-        return { slot, container: cur, owner: this.ownerOf(root, chain) };
+        const containers = [root, ...chain.map((c) => c.value)];
+        const steps = [...chain.map((c) => c.slot), slot].map((sl, n) => sl.step(containers[n]!));
+        return { slot, containers, steps, owner: this.ownerOf(root, chain) };
       }
       if (!slot.canRead) {
         throw new RqlError(
@@ -670,7 +691,7 @@ export class Mutator {
       declared = slot.type;
       containers.push(cur);
     }
-    if (planned !== undefined) this.checkMoved(planned, slots[slots.length - 1]!, containers[containers.length - 1]!);
+    if (planned !== undefined) this.checkMoved(planned, slots, containers);
     slots[slots.length - 1]!.set(containers[containers.length - 1]!, value);
     for (let j = containers.length - 1; j >= 1; j--) {
       if (!this.needsWriteBack(slots[j - 1]!, containers[j]!)) break;
@@ -683,13 +704,18 @@ export class Mutator {
    * Another object than the one that was checked (an earlier write changed what a getter returns): checked as that one was, and
    * what it holds is what a failed change puts back.
    */
-  private checkMoved(w: PlannedWrite, slot: Slot, container: object): void {
-    if (container === w.container || this.x.types.infoOf(container).kind === 'struct') return;
+  private checkMoved(w: PlannedWrite, slots: readonly Slot[], containers: readonly object[]): void {
+    if (containers.every((c, i) => c === w.containers[i] || this.x.types.infoOf(c).kind === 'struct')) return;
+    const last = containers.length - 1;
     w.refused = true;
-    if (!slot.writable(this.x)) throw new RqlError(slot.denyCode, `'${w.label}' is not writable${slot.denyReason} on the object that an earlier write put there`);
-    const rejected = slot.validate(container, w.new);
+    for (let i = last; i >= 0; i--) {
+      if (i < last && !this.needsWriteBack(slots[i]!, containers[i + 1]!)) continue; // the copies on the way are written back
+      const slot = slots[i]!;
+      if (!slot.writable(this.x)) throw new RqlError(slot.denyCode, `'${w.label}' is not writable${slot.denyReason} on the object that an earlier write put there`);
+    }
+    const rejected = slots[last]!.validate(containers[last]!, w.new);
     if (rejected !== undefined) throw new RqlError('invalid-value', rejected);
-    if (slot.canRead) w.old = safeGet(slot, container, w.label);
+    if (slots[last]!.canRead) w.old = safeGet(slots[last]!, containers[last]!, w.label);
     w.refused = false;
   }
 
@@ -1088,13 +1114,6 @@ function coerceKey(m: MapLike, key: string | number, keyType: TypeRef, caseInsen
   const existing = findMapKey(m, key);
   if (existing.found && (caseInsensitive || typeof existing.key !== 'string' || typeof key !== 'string' || existing.key === key)) return existing.key;
   return parseKey(key, m instanceof StringMap ? 'string' : keyType);
-}
-
-/** Whether two segments may be one place: an index from the end may be any. */
-function sameStep(a: Segment, b: Segment): boolean {
-  if (a.kind === 'index' && b.kind === 'index') return a.index === b.index || a.index < 0 !== b.index < 0;
-  const text = (s: Segment): string => (s.kind === 'index' ? String(s.index) : s.kind === 'key' ? (typeof s.key === 'number' ? formatNumber(s.key) : s.key) : s.name).toUpperCase();
-  return text(a) === text(b);
 }
 
 /** A map key converted to the declared key type (raw host form), or undefined when it does not fit. */

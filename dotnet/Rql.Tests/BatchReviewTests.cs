@@ -8,6 +8,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Threading;
 using Rql.Execution;
+using Rql.Parsing;
 using Xunit;
 using static Rql.Tests.Shown;
 
@@ -70,6 +71,54 @@ namespace Rql.Tests
                 Assert.Equal((1, 100), (first.X, other.X));
                 Assert.Same(first, h.Cur);
             }
+        }
+
+        public struct Pos { public int X { get; set; } }
+        public class Ob { public Pos P { get; set; } = new Pos { X = 9 }; public int Hp { get; set; } = 9; public List<int> L { get; set; } = new List<int> { 9 }; }
+        public class LockOb : Ob { }
+        public class Scene2 { public List<Ob> All { get; set; } = new List<Ob>(); public int Sel { get; set; } public Ob Cur => All[Sel]; public int Boom { get => 0; set => throw new InvalidOperationException("boom"); } public Dictionary<string, Ob> M { get; set; } = new Dictionary<string, Ob> { ["a"] = new Ob(), ["A"] = new Ob() }; }
+
+        // Whatever lies between: a struct's copy, a list.
+        [Theory, InlineData("Cur.Hp"), InlineData("Cur.P.X"), InlineData("Cur.L[0]")]
+        public void WhatMovedIsCheckedAndPutBack(string path)
+        {
+            var s = new Scene2 { All = { new Ob { P = new Pos { X = 1 }, Hp = 1, L = { [0] = 1 } }, new Ob() } };
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            e.AddSource("s", () => s);
+            Assert.False(e.Mutate($"s | set Sel = 1, {path} = 5, Boom = 1").Ok);
+            Assert.Equal("{\"P\":{\"X\":1},\"Hp\":1,\"L\":[1]} {\"P\":{\"X\":9},\"Hp\":9,\"L\":[9]} 0", $"{Json(e.Present(s.All[0]).Items![0])} {Json(e.Present(s.All[1]).Items![0])} {s.Sel}");
+            if (path.EndsWith("]", StringComparison.Ordinal)) return; // elements have no policy of their own
+            s.All[1] = new LockOb();
+            e.Mutations.CanWrite = (t, m) => t != typeof(LockOb);
+            Assert.False(e.Mutate($"s | set Sel = 1, {path} = 5").Ok);
+            Assert.Equal((9, 9, 0), (s.All[1].P.X, s.All[1].Hp, s.Sel));
+        }
+
+        [Fact]
+        public void SiblingsAreNoParts()
+        {
+            var s = new Scene2 { All = { new Ob(), new Ob() } };
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            e.AddSource("s", () => s);
+            foreach (var set in new[] { "All[0] = Cur, All[-1].Hp = 4", "M[\"a\"] = Cur, M[\"A\"].Hp = 3" }) Assert.Empty(e.Mutate("s | set " + set).Diagnostics);
+            Assert.Equal("invalid-plan", e.Mutate("s | set All[1] = Cur, All[-1].Hp = 4").Diagnostics[0].Code);
+        }
+
+        public class Preset : Dictionary<string, int> { public Preset() { this["speed"] = 1; } }
+        public class Generic { public List<List<List<List<List<List<List<int>>>>>>>? Deep { get; set; } }
+
+        [Fact]
+        public void WhatWorkedWorks()
+        {
+            var e = new RqlEngine();
+            Assert.True(e.TryEvaluateValue("{speed: 5}", typeof(Preset), out var preset, out var error), error);
+            Assert.Equal(5, ((Preset)preset!)["speed"]);
+            Assert.True(e.TryEvaluateValue("{Deep: [[[[[[[1]]]]]]]}", typeof(Generic), out var deep, out error), error);
+            Assert.Equal("{\"Deep\":[[[[[[[1]]]]]]]}", Json(e.Present(deep).Items![0]));
+            var plan = RqlParser.Parse("s | where " + string.Concat(Enumerable.Repeat("not ", 60)) + "true");
+            Assert.Equal(PlanCodec.Serialize(plan), PlanCodec.Serialize(PlanCodec.Deserialize(PlanCodec.Serialize(plan))));
         }
 
         [Theory, InlineData("W.P = 1, $[\"W\"] = t.o()"), InlineData("$[\"W\"].P = 1, W = t.o()"), InlineData("W.P = 1, W = t.o()")]

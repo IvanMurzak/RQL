@@ -344,7 +344,7 @@ namespace Rql.Execution
                 _itemStart = _size;
             }
             // A type nested in itself (N<T> whose Next is an N<(T, T)>) has names that double per level.
-            if ((v != null && Describe.TooDeep(v.GetType())) || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack()) return Charged(JsonValue.Create("…"));
+            if ((v != null && Describe.TooLong(v.GetType())) || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack()) return Charged(JsonValue.Create("…"));
             if (v != null && _x.Types.IsDead(v)) return Charged(null); // final guard: destroyed objects encode as null
             if (v != null && (_x.Types.Caps & AdapterCaps.Encode) != 0 && Adapted(v, _x.Types.Info(v.GetType()), depth) is JsonNode adapted) return Charged(adapted);
             return TryScalar(v, out var scalar) ? Charged(scalar) : Composite(v!, depth, declared);
@@ -596,7 +596,7 @@ namespace Rql.Execution
                 object? mv;
                 try { mv = m.Getter(o); } catch (Exception ex) { mv = new RqlError("getter-threw", ex.Message); }
                 Charge(m.Name.Length + 3);
-                if (mv != null && !(mv is string) && !(mv is RqlError) && !(mv is Missing) && m.Conversion == null && !Describe.TooDeep(mv.GetType())
+                if (mv != null && !(mv is string) && !(mv is RqlError) && !(mv is Missing) && m.Conversion == null && !Describe.TooLong(mv.GetType())
                     && _x.Types.Info(mv.GetType()) is var mi && mi.WriteConversion == null && (!mi.IsContent || mi.IsList || mi.IsMap))
                 {
                     // As everywhere, the adapters of the value's type come first.

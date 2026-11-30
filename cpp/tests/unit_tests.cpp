@@ -3393,7 +3393,11 @@ void depth_tests() {
 #if defined(__unix__) || defined(__APPLE__)
     pthread_attr_t attr;
     pthread_attr_init(&attr);
+#if defined(__SANITIZE_ADDRESS__)
+    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);  // its frames are many times larger
+#else
     pthread_attr_setstacksize(&attr, 256 * 1024);
+#endif
     pthread_t thread;
     if (pthread_create(&thread, &attr, [](void*) -> void* { depth_run(); return nullptr; }, nullptr) == 0) pthread_join(thread, nullptr);
     else check(false, "depth: no thread");
