@@ -64,7 +64,7 @@ namespace Rql.Tests
             return e;
         }
 
-        private static QueryResult Run(RqlEngine e, string q, bool dry = false) => e.Execute(q, options: new QueryOptions { AllowMutation = true, DryRun = dry });
+        private static QueryResult Run(RqlEngine e, string q, bool dry = false) => e.Mutate(q, dry);
 
         // What results show of an enum is taken: any number of its type; names stay checked.
         [Theory]

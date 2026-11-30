@@ -12,7 +12,7 @@ namespace Rql.Parsing
         private const int MaxType = 256;
 
         /// <summary>The reference at <paramref name="start"/> of a text and where it ends with its name; false: there is none.</summary>
-        public static bool TryRead(string text, int start, out string reference, out int end, out bool named)
+        internal static bool TryRead(string text, int start, out string reference, out int end, out bool named)
         {
             reference = "";
             named = false;
@@ -40,7 +40,7 @@ namespace Rql.Parsing
         }
 
         /// <summary>The type a text names if it is a reference: what stands before its <c>#</c> or <c>@</c>; null: it is none. Ids may hold anything.</summary>
-        public static string? TypeOf(string text)
+        internal static string? TypeOf(string text)
         {
             text = text.Trim();
             if (text.Length == 0 || !Lexer.IsIdentStart(text[0])) return null;
@@ -56,10 +56,10 @@ namespace Rql.Parsing
         }
 
         /// <summary>What ends the type of a reference.</summary>
-        public static readonly char[] Marks = { '#', '@' };
+        internal static readonly char[] Marks = { '#', '@' };
 
         /// <summary>A reference as a value reads it back; null: its text would be read as something else.</summary>
-        public static string? Show(string reference, string? name, Func<string, string> quote)
+        internal static string? Show(string reference, string? name, Func<string, string> quote)
         {
             foreach (var shown in name == null ? new[] { reference } : new[] { reference + "(" + name + ")", reference + "(" + quote(name) + ")" })
                 if (shown.IndexOf('\n') < 0 && TryRead(shown + ",", 0, out var read, out int end, out _) && end == shown.Length && read == reference) return shown;
@@ -70,7 +70,7 @@ namespace Rql.Parsing
         /// The forms of a reference that a text may be, as <see cref="TypeOf"/> found one: the text itself, whose id may hold anything, and
         /// the one before the name in parentheses it ends with. Nothing else of it is ever left out.
         /// </summary>
-        public static string[] Forms(string text)
+        internal static string[] Forms(string text)
         {
             text = text.Trim();
             if (TryParse(text, out var reference, out bool named)) return named ? new[] { text, reference } : new[] { text };

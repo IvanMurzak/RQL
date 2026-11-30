@@ -45,10 +45,10 @@ namespace Rql.Tests
                 if (!e.TryEvaluateValue(text, type, out var v, out var error)) { Assert.Equal((text, expected), (text, "!" + error)); continue; }
                 Assert.Equal((text, expected), (text, v == null ? "" : type == typeof(Floats) || type == typeof(Floats?) ? Json(new System.Text.Json.Nodes.JsonArray(e.Present(v).Items!.Select(i => i?.DeepClone()).ToArray())) : string.Join(" ", e.Present(v).Items!.Select(Json))));
             }
-            var set = e.Execute("o | set F = [7, 8, 9], P = [[1, 2, 3], F], Any = F", options: new QueryOptions { AllowMutation = true });
+            var set = e.Mutate("o | set F = [7, 8, 9], P = [[1, 2, 3], F], Any = F");
             Assert.True(set.Ok, set.Diagnostics.FirstOrDefault()?.Message);
             Assert.Equal((8f, 2f, 1.5f), (o.F[1], o.P[0][1], o.P[1][1]));
-            Assert.Equal("readonly-member", e.Execute("o | set F[0] = 1", options: new QueryOptions { AllowMutation = true }).Diagnostics[0].Code);
+            Assert.Equal("readonly-member", e.Mutate("o | set F[0] = 1").Diagnostics[0].Code);
             Assert.Contains("F float[3]", AgentFormat.TypeSchema(e, typeof(Owner)));
         }
     }

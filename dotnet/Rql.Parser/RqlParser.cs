@@ -99,14 +99,14 @@ namespace Rql
         }
 
         /// <summary>Whether a text is a name, or a <c>$name</c>.</summary>
-        public static bool IsName(string text)
+        internal static bool IsName(string text)
         {
             int start = text.Length > 1 && text[0] == '$' ? 1 : 0;
             return text.Length > start && Lexer.IsIdentStart(text[start]) && Lexer.ReadIdent(text, start) == text.Length;
         }
 
         /// <summary>Whether a text written without quotes inside a value reads back as that text: a name that is no keyword, or a <c>$name</c>.</summary>
-        public static bool IsWord(string text) => text == "$" || (IsName(text) && !Reserved.Contains(text));
+        internal static bool IsWord(string text) => text == "$" || (IsName(text) && !Reserved.Contains(text));
 
         public static bool TryParse(string text, out QueryPlan? plan, out Diagnostic? error)
         {

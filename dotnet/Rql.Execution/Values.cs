@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace Rql.Execution
@@ -67,7 +68,7 @@ namespace Rql.Execution
 
         public static bool IsAbsent(object? v) => v is Missing || v is RqlError || v is Unknown;
 
-        public static bool IsNumber(object? v) => TryNumber(v, out _, out _);
+        public static bool IsNumber(object? v) => v != null && (IsNumericType(v.GetType()) || IsWideNumber(v.GetType()));
 
         public static bool IsNumericType(Type t)
         {
@@ -91,7 +92,7 @@ namespace Rql.Execution
         }
 
         /// <summary>A numeric type of integers only, up to 64 bits.</summary>
-        public static bool IsIntegral(Type t) => IsNumericType(t) && !t.IsEnum && t != typeof(double) && t != typeof(float) && t != typeof(decimal);
+        public static bool IsIntegral(Type t) => IsNumericType(t) && t != typeof(double) && t != typeof(float) && t != typeof(decimal);
 
         /// <summary>
         /// Numeric value; <paramref name="single"/> is true when the source was a float (compare in float precision). The float
@@ -119,6 +120,7 @@ namespace Rql.Execution
         }
 
         /// <summary>The nearest double of a decimal; the runtime's own conversion is not always the nearest.</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)] // its buffer is not for every number that is compared
         private static double ToDouble(decimal m)
         {
             // It is while the digits have a double of their own: one division of exact numbers.
@@ -153,6 +155,7 @@ namespace Rql.Execution
         }
 
         /// <summary>The numeric types without a type code of their own.</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private static bool TryWide(object? v, out double d)
         {
             switch (v)
@@ -191,7 +194,7 @@ namespace Rql.Execution
         }
 
         /// <summary>The largest integer up to which every integer has a double of its own (2^53).</summary>
-        public const double MaxExactInteger = 9007199254740992;
+        public const double MaxExactInteger = PlanCodec.MaxExactInteger;
 
         /// <summary>The order of two numbers whose doubles are equal (<paramref name="d"/>): integers that share it by their own values.</summary>
         public static int ExactOrder(object? a, object? b, double d)
@@ -581,10 +584,11 @@ namespace Rql.Execution
             }
             using var ea = Iterate(a).GetEnumerator();
             using var eb = Iterate(b).GetEnumerator();
+            var x = Exec.Running;
             while (true)
             {
                 bool ma = ea.MoveNext(), mb = eb.MoveNext();
-                Exec.Running?.ReadTick(); // nested small lists multiply without any of them being long
+                x?.ReadTick(); // nested small lists multiply without any of them being long
                 if (ma && mb) { yield return (ea.Current, eb.Current, true); continue; }
                 if (ma || mb) yield return (null, null, false);
                 yield break;

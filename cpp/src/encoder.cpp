@@ -325,10 +325,16 @@ namespace {
 constexpr int64_t kMarker = 20;  // room for the marker that counts what is left out
 constexpr int64_t kFloor = 32;   // the least room a member, or the cell of a row, is shortened to
 
+/// The bytes json_escape_to writes for one.
+int64_t escaped_size(char c) {
+    if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') return 2;
+    return static_cast<unsigned char>(c) < 0x20 ? 6 : 1;
+}
+
 int64_t text_size(const std::string& s) {
-    std::string out;
-    json_escape_to(out, s);
-    return static_cast<int64_t>(out.size());
+    int64_t size = 2;  // the quotes
+    for (char c : s) size += escaped_size(c);
+    return size;
 }
 
 /// What a marker of earlier limits counts ("…+5": 5, "…+?": -1); false: the value is none.
@@ -353,7 +359,7 @@ std::string short_text(const std::string& s, int64_t room) {
     while (end < s.size()) {
         size_t next = end + 1;
         while (next < s.size() && (static_cast<unsigned char>(s[next]) & 0xC0) == 0x80) ++next;
-        used += text_size(s.substr(end, next - end)) - 2;
+        for (size_t i = end; i < next; ++i) used += escaped_size(s[i]);
         if (used > room) break;
         end = next;
     }

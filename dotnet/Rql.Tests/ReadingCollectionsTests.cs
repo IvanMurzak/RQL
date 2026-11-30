@@ -187,7 +187,7 @@ namespace Rql.Tests
         {
             var e = Engine(new Endless());
             var r = InTime(() => e.Execute(query, options: new QueryOptions { AllowMutation = query.Contains("set") }));
-            if (expected.EndsWith("|", StringComparison.Ordinal)) { Assert.NotNull(r); return; } // only: it ends
+            if (expected.EndsWith("|", StringComparison.Ordinal)) { Assert.DoesNotContain(r.Diagnostics, d => d.Code == "internal-error"); return; } // only: it ends
             var actual = !r.Ok ? "!" + r.Diagnostics[0].Code
                 : string.Join(" ", r.Rows != null ? r.Rows.Select(row => row[0]!.ToString()) : r.Items!.Select(i => i!.ToString()));
             Assert.Equal((query, expected.ToLowerInvariant()), (query, actual.ToLowerInvariant()));

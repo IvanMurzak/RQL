@@ -203,4 +203,5 @@
   shown, object literals with a `$ref` are that object (§7 "References as text") — **behaviour change**: they were `coercion-failed`, or maps where any value is taken; a text that names no live
   object is no longer handed to adapters as a name. Results show `"$type"` where the place declares another type, and any value takes it (§4.5, §6; .NET) — **behaviour change**.
   Objects whose identity only an adapter gives are references inside values and show their `$ref` (§6; .NET) — **behaviour change**: they showed their members. Delegates are one text
-  (§6; .NET) — **behaviour change**: they showed `Method` and `Target`, which are now explicit-only. `set` takes what only a member's own converter reads (§13; .NET; it was `coercion-failed`). A string on the left orders with an enum (§4.1).
+  (§6; .NET) — **behaviour change**: they showed `Method` and `Target`, which are now explicit-only. `set` takes what only a member's own converter reads (§13; .NET; it was `coercion-failed`). A string on the left orders with an enum (§4.1). `TryEvaluateValue` refuses a destroyed
+  value — **behaviour change**: it was passed on — and reads a bare `$name` as its text — **behaviour change**: it was null.

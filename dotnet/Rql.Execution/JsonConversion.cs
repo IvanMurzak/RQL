@@ -321,11 +321,8 @@ namespace Rql.Execution
             var info = model.Info(v.GetType());
             if (info.WriteConversion != null) return probe ? null : JsonNode.Parse(info.WriteConversion.Write(model, v).GetRawText());
             if (v is Enum) return JsonValue.Create(v.ToString());
-            if (v is decimal m) return JsonValue.Create(m);
-            if (V.Exact(v) is BigInteger exact) return JsonNode.Parse(exact.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            if (v is float f) return Encoder.Number(double.Parse(V.FormatNumber(f), System.Globalization.CultureInfo.InvariantCulture));
             if (PlanCodec.DigitsOf(v) is string digits) return JsonNode.Parse(digits);
-            if (V.TryNumber(v, out var d)) return Encoder.Number(d);
+            if (Encoder.NumberNode(v) is JsonNode number) return number;
             if (V.ScalarText(v) is string text) return JsonValue.Create(text);
             if (Content.TextOf(v, int.MaxValue, out _) is string buffer) return JsonValue.Create(buffer);
             if (info.IsMap)

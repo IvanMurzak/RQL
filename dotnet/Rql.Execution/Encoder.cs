@@ -375,24 +375,26 @@ namespace Rql.Execution
                 case char c:
                     node = JsonValue.Create(c.ToString());
                     return true;
-                case float f:
-                    node = Number(double.Parse(V.FormatNumber(f), CultureInfo.InvariantCulture));
-                    return true;
                 case double d:
                     node = Number(d);
-                    return true;
-                case decimal m:
-                    node = JsonValue.Create(m);
                     return true;
                 case Enum en:
                     if (_x.Types.Info(en.GetType()).WriteConversion != null) return false;
                     node = JsonValue.Create(en.ToString());
                     return true;
             }
-            if (V.Exact(v) is BigInteger exact) { node = JsonNode.Parse(exact.ToString(CultureInfo.InvariantCulture))!; return true; }
-            if (V.TryNumber(v, out var num)) { node = Number(num); return true; }
-            return false;
+            node = NumberNode(v);
+            return node != null;
         }
+
+        /// <summary>A number as it is shown (spec §6), an integer beyond 2^53 by its own value; null for other values.</summary>
+        internal static JsonNode? NumberNode(object v) => v switch
+        {
+            decimal m => JsonValue.Create(m),
+            float f => Number(double.Parse(V.FormatNumber(f), CultureInfo.InvariantCulture)),
+            _ when V.Exact(v) is BigInteger exact => JsonNode.Parse(exact.ToString(CultureInfo.InvariantCulture)),
+            _ => V.TryNumber(v, out var d) ? Number(d) : null,
+        };
 
         private JsonNode? Composite(object v, int depth, Type? declared)
         {
@@ -927,7 +929,7 @@ namespace Rql.Execution
 
         internal static JsonNode Number(double d)
         {
-            if (Math.Abs(d) < 9007199254740992d && Math.Floor(d) == d) return JsonValue.Create((long)d);
+            if (Math.Abs(d) < V.MaxExactInteger && Math.Floor(d) == d) return JsonValue.Create((long)d);
             if (double.IsNaN(d) || double.IsInfinity(d)) return JsonValue.Create(V.FormatNumber(d));
             // Raw number text, so the output does not depend on the runtime's double formatting (Mono prints 17 digits).
             return JsonNode.Parse(V.FormatNumber(d))!;

@@ -255,8 +255,9 @@ namespace Rql.Execution
         {
             if (v == null) return Missing.Value;
             if (V.IsAbsent(v)) return v;
-            if (x.Types.IsDead(v)) return Missing.Value; // members of a destroyed object read like members of null
             var type = v.GetType();
+            var info = ReferenceEquals(type, site.CachedType) ? site.CachedInfo! : x.Types.Info(type);
+            if (x.Types.LivenessOn && x.Types.IsDead(v, info)) return Missing.Value; // members of a destroyed object read like members of null
             MemberAccessor? m;
             if (ReferenceEquals(type, site.CachedType))
             {
@@ -264,7 +265,6 @@ namespace Rql.Execution
             }
             else
             {
-                var info = x.Types.Info(type);
                 if (info.IsList)
                 {
                     if (string.Equals(site.Name, "Count", StringComparison.OrdinalIgnoreCase) || string.Equals(site.Name, "Length", StringComparison.OrdinalIgnoreCase))
@@ -321,10 +321,11 @@ namespace Rql.Execution
                     if (site.MissTypes.Count < 8) site.MissTypes.Add(info);
                     return Missing.Value;
                 }
+                if (!m.CanRead) return WriteOnly(x, type, m, site);
                 site.CachedType = type;
+                site.CachedInfo = info;
                 site.CachedMember = m;
             }
-            if (!m!.CanRead) return WriteOnly(x, type, m, site);
             site.Hits++;
             x.MembersRead++;
             try
@@ -402,7 +403,7 @@ namespace Rql.Execution
                 if (model.Info(keyType).EntriesByText is { } shown && shown.TryGetValue(ToText(key), out result)) return true;
                 return V.Integer(key) is BigInteger value && V.TryInteger(value, keyType, out result);
             }
-            if (PlanCodec.DigitsOf(key) is string written && keyType == typeof(decimal)) return Coerce.FromDigits(written, keyType, out result, out _) == true;
+            if (keyType == typeof(decimal) && PlanCodec.DigitsOf(key) is string written) return Coerce.FromDigits(written, keyType, out result, out _) == true;
             if (key is double d)
             {
                 if (V.IsIntegral(keyType)) return false; // 1.5 is no key of an integer
@@ -809,8 +810,9 @@ namespace Rql.Execution
             {
                 // The number it is shown as (spec §13).
                 if (model?.Info(e.GetType()).EntriesByText is { } entries && entries.TryGetValue(ToText(other), out var shown)) return e.Equals(shown);
-                var number = Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType()), CultureInfo.InvariantCulture);
-                return V.TryNumber(number, out var n) && n == d && V.ExactOrder(number, other, d) == 0;
+                if (Convert.ToDouble(e, CultureInfo.InvariantCulture) != d) return false;
+                return Math.Abs(d) < V.MaxExactInteger
+                    || V.ExactOrder(Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType()), CultureInfo.InvariantCulture), other, d) == 0;
             }
             if (other is Enum o) return e.GetType() == o.GetType() && e.Equals(o);
             return null;

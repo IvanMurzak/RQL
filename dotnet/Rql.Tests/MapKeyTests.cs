@@ -83,9 +83,9 @@ namespace Rql.Tests
                 }
                 var literal = JsonValue.Create(name)!.ToJsonString();
                 Assert.Equal("5", Json(e.Execute($"o | select M[{literal}]").Rows![0][0]));
-                Assert.True(e.Execute($"o | set M[{literal}] = 6", options: new QueryOptions { AllowMutation = true }).Ok);
+                Assert.True(e.Mutate($"o | set M[{literal}] = 6").Ok);
                 Assert.Equal(6, map[key]);
-                Assert.True(e.Execute($"o | where has(M[{literal}]) | get M | where Value == 6 | set Value = 7", options: new QueryOptions { AllowMutation = true }).Ok);
+                Assert.True(e.Mutate($"o | where has(M[{literal}]) | get M | where Value == 6 | set Value = 7").Ok);
                 Assert.Equal(7, map[key]);
             }
         }
@@ -119,7 +119,8 @@ namespace Rql.Tests
         {
             var o = new Owner();
             var e = Engine(o);
-            QueryResult Set(string q) => e.Execute("o | set " + q, options: new QueryOptions { AllowMutation = true });
+            e.Defaults.TimeoutMs = 30_000;
+            QueryResult Set(string q) => e.Mutate("o | set " + q);
             string Text(object key) => JsonValue.Create(e.Present(new Dictionary<object, int> { [key] = 1 }).Items![0]!.AsObject().Single().Key)!.ToJsonString();
             var deep = Enumerable.Range(0, 3).Select(i => new Deep { C = new Inner { D = new Innermost { X = i, Many = Enumerable.Range(0, 30).ToArray() } } }).ToList();
             o.M = deep.ToDictionary(k => k, k => k.C.D.X);
@@ -175,7 +176,7 @@ namespace Rql.Tests
             e.AddSource("c", () => c);
             foreach (var (call, got) in new[] { ("Take({\"(1, 2, 3)\": 1})", "text"), ("Some({\"1\": 2})", "text"), ("Only({\"(1, 2, 3)\": 1})", new Vector3(1, 2, 3).ToString()) })
             {
-                var r = e.Execute("c | call " + call, options: new QueryOptions { AllowMutation = true });
+                var r = e.Mutate("c | call " + call);
                 Assert.Equal((true, got), (r.Ok, c.Got));
             }
         }

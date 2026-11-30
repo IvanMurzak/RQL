@@ -27,6 +27,9 @@ namespace Rql
     /// <summary>Canonical JSON codec for <see cref="QueryPlan"/> (fixed key order, defaults omitted).</summary>
     public static class PlanCodec
     {
+        /// <summary>The largest integer up to which every integer has a double of its own (2^53).</summary>
+        internal const double MaxExactInteger = 9007199254740992;
+
         private static readonly JsonWriterOptions WriterOptions = new JsonWriterOptions
         {
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
@@ -62,7 +65,7 @@ namespace Rql
 
         public static void WriteNumber(Utf8JsonWriter w, double d)
         {
-            if (Math.Abs(d) < 9007199254740992d && Math.Floor(d) == d && !(d == 0 && double.IsNegative(d)))
+            if (Math.Abs(d) < MaxExactInteger && Math.Floor(d) == d && !(d == 0 && double.IsNegative(d)))
                 w.WriteNumberValue((long)d);
             else
                 w.WriteNumberValue(d);
@@ -328,11 +331,11 @@ namespace Rql
         /// The value of a number literal (spec §12): a double, which keeps its digits (<see cref="DigitsOf"/>) when it was written with
         /// more than a double is sure to hold; an integer beyond 2^53 that no double holds and 64 bits do: that integer.
         /// </summary>
-        public static object NumberLiteral(string digits, double d)
+        internal static object NumberLiteral(string digits, double d)
         {
             object value = d;
             if (Significant(digits) <= 15) return value;
-            if (Math.Abs(d) >= 9007199254740992d && BigInteger.TryParse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) && n != new BigInteger(d))
+            if (Math.Abs(d) >= MaxExactInteger && BigInteger.TryParse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) && n != new BigInteger(d))
             {
                 if (n >= long.MinValue && n <= long.MaxValue) return (long)n;
                 if (n > long.MaxValue && n <= ulong.MaxValue) return (ulong)n;
@@ -353,10 +356,10 @@ namespace Rql
         private static readonly ConditionalWeakTable<object, string> Written = new ConditionalWeakTable<object, string>();
 
         /// <summary>The digits a literal was written with, where its double may not hold them; null: the value says all.</summary>
-        public static string? DigitsOf(object? literal) => literal is double && Written.TryGetValue(literal, out var digits) ? digits : null;
+        internal static string? DigitsOf(object? literal) => literal is double && Written.TryGetValue(literal, out var digits) ? digits : null;
 
         /// <summary>The negative of a number literal; null for other values.</summary>
-        public static object? Negate(object? literal) => literal switch
+        internal static object? Negate(object? literal) => literal switch
         {
             double d when DigitsOf(literal) is string digits => NumberLiteral(digits[0] == '-' ? digits.Substring(1) : "-" + digits, -d),
             double d => -d,
@@ -515,7 +518,7 @@ namespace Rql
             value = 0;
             if (v.TryGetInt64(out value)) return true;
             var d = v.GetDouble();
-            if (Math.Floor(d) != d || Math.Abs(d) > 9007199254740992d) return false;
+            if (Math.Floor(d) != d || Math.Abs(d) > MaxExactInteger) return false;
             value = (long)d;
             return true;
         }

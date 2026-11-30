@@ -257,16 +257,6 @@ namespace Rql.Execution
 
         private static readonly char[] NoBackticks = { '`', '\n', '\r' };
 
-        private static bool IsPlain(string key)
-        {
-            for (int i = 0; i < key.Length; i++)
-            {
-                char c = key[i];
-                if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 0 && c >= '0' && c <= '9'))) return false;
-            }
-            return key.Length > 0 && Array.IndexOf(Keywords, key.ToLowerInvariant()) < 0;
-        }
-
-        private static readonly string[] Keywords = { "and", "or", "not", "in", "is", "null", "true", "false" };
+        private static bool IsPlain(string key) => key.Length > 0 && key[0] != '$' && key.IndexOf('-') < 0 && RqlParser.IsWord(key);
     }
 }

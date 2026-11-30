@@ -286,7 +286,8 @@ app.Tables | get Rows | where Value.IsElite | set Value.Health = Value.Health * 
   name or host alias, then the part after `Type::` / `Type.`, then case-insensitive, then without the entry prefix
   (`"Fill"` → `HAlign_Fill`); several candidates are refused as ambiguous. Lists from any list (a list literal, a
   computed list, another member's list or a host array: `set Weights = Ids` turns an `int[]` into a `List<double>`),
-  element by element; maps and objects from object literals, references from `ref(…)`.
+  element by element; maps and objects from object literals, references from `ref(…)`, the text results show
+  (`"Enemy#12(Goblin)"`) or `{$ref: "Enemy#12"}`; .NET: dates, times, ids, URIs and versions from the text they are shown as.
 - **A typo that empties a mutation is an error.** When no item reaches `set` / `call` because a member read missed on
   every item and no known type declares that name, the query fails with `unknown-member` instead of reporting zero
   changes. A real member that the matched items lack stays a warning.

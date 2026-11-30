@@ -106,11 +106,13 @@ namespace Rql.Tests
             e.Defaults.TimeoutMs = 300;
             e.AddSource("w", () => new { A = new Wrapper(), B = new Wrapper() });
             foreach (var q in new[] { "w", "w | select A", "w | recurse | count", "w | where A == B | count", "w | distinct A", "w | sort A", "w | select A.contains(B)" })
-                InTime(() => e.Execute(q));
-            InTime(() => e.Present(new Wrapper()));
-            InTime(() => e.Present(new { A = new Wrapper() }));
+                Ends(() => e.Execute(q));
+            Ends(() => e.Present(new Wrapper()));
+            Ends(() => e.Present(new { A = new Wrapper() }));
             // A host that compares outside of a query, where there is no time to run out.
             Assert.Null(InTime(() => e.Types.ReadKernel.Equal(new Wrapper(), new Wrapper())));
+
+            static void Ends(Func<QueryResult> f) => Assert.DoesNotContain(InTime(f).Diagnostics, d => d.Code == "internal-error");
         }
 
         public interface IShape { }

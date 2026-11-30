@@ -246,7 +246,7 @@ namespace Rql.Tests
             bool read = e.TryEvaluateValue($"{{{member}: {literal}}}", typeof(Order), out var made, out var error);
             Assert.Equal(expected, read ? Only(Show(made, e), member) : "!" + error);
             // … and as a value set by path.
-            var r = e.Execute($"o | set {member} = {literal}", options: new QueryOptions { AllowMutation = true });
+            var r = e.Mutate($"o | set {member} = {literal}");
             if (read) Assert.Equal(expected, Only(Show(order, e), member));
             else Assert.Contains(expected.Substring(expected.IndexOf("': ", StringComparison.Ordinal) + 3), r.Diagnostics.Single(d => d.Severity == DiagnosticSeverity.Error).Message);
         }
@@ -283,7 +283,7 @@ namespace Rql.Tests
                 ("o | select Price.Amount", "500"), ("o | select Place.Color", "255"), ("o | where Place.Color == 255 | select $type", "\"Order\""),
                 ("o | recurse Temp | where $ is Temp | select Celsius", "1"),
             }) Assert.Equal(expected, Cell(query));
-            Assert.True(e.Execute("o | set Place.Color = 16, Temp.Scale = \"K\"", options: new QueryOptions { AllowMutation = true }).Ok);
+            Assert.True(e.Mutate("o | set Place.Color = 16, Temp.Scale = \"K\"").Ok);
             Assert.Equal((16, "K"), (order.Place.Color, order.Temp.Scale));
             // Nothing walks into it on its own: no recursion (Others), no id of a member, no member-wise ==.
             order.Temp.Others = new List<Temp> { new Temp(2) };
@@ -500,7 +500,7 @@ namespace Rql.Tests
         [InlineData("A(\"x\")", "new"), InlineData("B(\"x\")", "new"), InlineData("D(\"5 USD\")", "new"), InlineData("E([1])", "new"), InlineData("F({X: 1})", "new"), InlineData("G({v: \"Slow\"})", "new")]
         public void LaterConversionsChooseLater(string call, string got)
         {
-            var r = Engine(new Picks()).Execute("o | call " + call, options: new QueryOptions { AllowMutation = true });
+            var r = Engine(new Picks()).Mutate("o | call " + call);
             Assert.True(r.Ok, r.Diagnostics.FirstOrDefault()?.Message);
             Assert.Equal(got, (string?)r.Rows![0][2]);
         }
@@ -542,18 +542,18 @@ namespace Rql.Tests
             foreach (var member in new[] { "El", "Node" })
             {
                 var values = new Values();
-                var r = Engine(values).Execute($"o | set {member} = {value}", options: new QueryOptions { AllowMutation = true });
+                var r = Engine(values).Mutate($"o | set {member} = {value}");
                 if (expected[0] == '!') Assert.Contains(expected.Substring(1), r.Diagnostics.Single().Message);
                 else Assert.Equal((true, expected), (r.Ok, member == "El" ? values.El.GetRawText() : Shown.Json(values.Node)));
             }
-            Assert.Contains("its JSON cannot be read", Engine(new Values()).Execute("o | set Node = Undefined", options: new QueryOptions { AllowMutation = true }).Diagnostics.Single().Message);
+            Assert.Contains("its JSON cannot be read", Engine(new Values()).Mutate("o | set Node = Undefined").Diagnostics.Single().Message);
         }
 
         [Fact]
         public void ALiveValueForAMemberWithAConverterIsThatValue()
         {
             var values = new Values();
-            Assert.True(Engine(values).Execute("o | set Place = {Color: Place.Color, Field: \"10\"}", options: new QueryOptions { AllowMutation = true }).Ok);
+            Assert.True(Engine(values).Mutate("o | set Place = {Color: Place.Color, Field: \"10\"}").Ok);
             Assert.Equal((255, 16), (values.Place.Color, values.Place.Field));
         }
 
@@ -704,12 +704,12 @@ namespace Rql.Tests
             foreach (var dry in new[] { true, false })
             {
                 Runs = 0;
-                var r = e.Execute("o | call " + call, options: new QueryOptions { AllowMutation = true, DryRun = dry });
+                var r = e.Mutate("o | call " + call, dry);
                 Assert.Equal((expected != "!", runs), (r.Ok, Runs));
                 Assert.Equal(dry || expected == "!" ? "" : expected, shop.Last);
             }
             Runs = 0;
-            Assert.True(e.Execute("o | set Price = \"5 USD\"", options: new QueryOptions { AllowMutation = true, DryRun = true }).Ok);
+            Assert.True(e.Mutate("o | set Price = \"5 USD\"", dry: true).Ok);
             Assert.Equal((3, 0L), (Runs, shop.Price.Amount)); // read once, the receipt's old and new values written
         }
 
@@ -749,7 +749,7 @@ namespace Rql.Tests
                 Assert.Equal(new[] { "Shown", "Written", "Read", "Never", "Nested" }, e.LiteralShapes(typeof(Marks))[0].Select(k => k.Name));
                 Assert.Equal("[1,2,3,null]", "[" + string.Join(",", e.Execute("o | select Hidden ByNewtonsoft ByContract Transient").Rows!.Single().Select(Shown.Json)) + "]");
                 Assert.Equal("{\"name\":\"Hidden\",\"type\":\"int\",\"writable\":true,\"explicitOnly\":true}", Shown.Json(e.DescribeTypes().First(t => (string?)t["name"] == "Marks")["members"]!.AsArray().First(m => (string?)m!["name"] == "Hidden")));
-                var set = e.Execute("o | set Hidden = Hidden + 1", options: new QueryOptions { AllowMutation = true });
+                var set = e.Mutate("o | set Hidden = Hidden + 1");
                 Assert.True(set.Ok);
                 marks.Hidden--;
                 Assert.Equal("{\"Name\":\"a\"}", Read("{Name: \"a\"}", typeof(Secret), e).value);
@@ -825,7 +825,7 @@ namespace Rql.Tests
         [Fact]
         public void IncludedMembersAreNotSetByPath()
         {
-            var r = Engine(new Included()).Execute("o | set Size = 1", options: new QueryOptions { AllowMutation = true });
+            var r = Engine(new Included()).Mutate("o | set Size = 1");
             Assert.Equal("readonly-member", r.Diagnostics.Single().Code);
         }
 

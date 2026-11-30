@@ -348,7 +348,7 @@ unique (`syntax-error` / `invalid-plan` otherwise); `{}` is empty. It behaves as
 
 * references (§7 "References as text"), then type adapters' coercion (§13) come first;
 * a **map** type is built entry by entry (keys coerced to the key type, values to the value type);
-* where **any value** is taken (`object`), it stays a map, unless `"$type"` is the full name of a public concrete class or struct that is
+* where **any value** is taken (`object`), it stays a map, unless (.NET) `"$type"` is the full name of a public concrete class or struct that is
   data: no host object, no resource (.NET `IDisposable`), not excluded, not of the runtime's own libraries. That type is built as below, also inside the lists and maps of such a value, where references are objects as well and nothing may have failed (.NET), so a shown value (§6 "Results") can be given back;
 * an **object or struct** type is constructed and its members assigned: the concrete type is the target type, or the
   type named by the key `"$type"` (short or full name; in .NET also a constructed generic type as schemas write it, `"Pair<int, Vector3>"`)
@@ -1097,7 +1097,7 @@ a lossy member (`set(get())` changes state, e.g. the fixture's case-folding `tit
 exposes. Validation runs while the mutation is planned, before any write, and rejects with a reason
 (→ `invalid-value`, naming the value as the query wrote it, e.g. `invalid value 99 for 'layer'`; a member validated while an
 object literal is constructed fails that construction with `coercion-failed`); a setter that throws at write time triggers the rollback. Virtual setters on value types are
-rejected at configuration (they would write to a copy).
+rejected at configuration (they would write to a copy); a wrapped member's setter gets the copy that is written back.
 
 **Host write hooks.** Hosts may observe mutations: a *before-write* hook receives every planned change (item, owner,
 member, old, new; for `call` the method) after planning and before any write, and may veto by failing

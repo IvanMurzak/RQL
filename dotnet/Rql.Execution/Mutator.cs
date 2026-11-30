@@ -399,7 +399,7 @@ namespace Rql.Execution
             public override Type Type => M.Type;
             public override JsonConversion? Conversion => M.Conversion;
             public override object? Get(object container) => M.Getter(container);
-            public override object? GetStored(object container) => (M.Stored ?? M.Getter)(container);
+            public override object? GetStored(object container) => M.StoredGetter(container);
             public override bool CanRead => M.CanRead;
             public override void Set(object container, object? value) => M.SetValue(container, value);
             public override string? Validate(object container, object? value) => M.Validate?.Invoke(container, value);
@@ -1170,7 +1170,7 @@ namespace Rql.Execution
             var literal = v as ObjectValue;
             object? given = v;
             if (literal != null) { if (!literal.TryGetValue("$ref", out given)) return false; }
-            else if (!(v is string { Length: > 2 } typed) || (typed.IndexOfAny(RefMarks) < 0 && typed.IndexOf("ref", StringComparison.Ordinal) < 0)) return false;
+            else if (!(v is string { Length: > 2 } typed) || (typed.IndexOfAny(Parsing.ReferenceText.Marks) < 0 && typed.IndexOf("ref", StringComparison.Ordinal) < 0)) return false;
             if (!(Exec.Running is Exec x) || !ReferenceEquals(x.Types, kernel.Types)) return false;
             var info = kernel.Types.Info(target);
             bool any = target == typeof(object);
@@ -1797,13 +1797,11 @@ namespace Rql.Execution
 
         private static bool TryReference(Exec x, string text, TypeInfo type, out object? result)
         {
-            result = type.IsObject && text.IndexOfAny(RefMarks) > 0 ? x.Engine.ResolveRef(text, out _, x) : null;
+            result = type.IsObject && text.IndexOfAny(Parsing.ReferenceText.Marks) > 0 ? x.Engine.ResolveRef(text, out _, x) : null;
             if (type.Type.IsInstanceOfType(result)) return true;
             result = null;
             return false;
         }
-
-        private static readonly char[] RefMarks = { '#', '@' };
 
         /// <summary>A key that is the JSON of a value's members, as a literal; null: it is none.</summary>
         private static object? Literal(string text)

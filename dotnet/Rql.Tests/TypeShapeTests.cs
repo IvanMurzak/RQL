@@ -74,7 +74,7 @@ namespace Rql.Tests
             Assert.Equal((3, "x"), (((Settable)v!).Capacity, ((Settable)v).Label));
             Assert.Equal("{\"Label\":\"x\",\"Capacity\":3}", e.Present(v).Items!.Single()!.ToJsonString());
             e.AddSource("s", () => (Settable)v);
-            Assert.True(e.Execute("s | set Capacity = 4", options: new QueryOptions { AllowMutation = true }).Ok);
+            Assert.True(e.Mutate("s | set Capacity = 4").Ok);
             Assert.Equal(4, ((Settable)v).Capacity);
             e.AddSource<Settable>("t", () => throw new InvalidOperationException("never read"));
             Assert.Equal(typeof(Settable), e.Sources["t"].DeclaredType);
@@ -177,9 +177,9 @@ namespace Rql.Tests
                 e.Mutations.Enabled = true;
                 e.AddSource("d", () => d);
                 Assert.Equal("{\"F\":20,\"V\":10,\"Shadowed\":\"field\",\"HalfGet\":40,\"HalfSet\":5}", e.Present(d).Items![0]!.ToJsonString());
-                Assert.True(e.Execute("d | set F = 21, V = 11, Shadowed = \"s\", HalfSet = 6, HalfGet = 7", options: new QueryOptions { AllowMutation = true }).Ok);
+                Assert.True(e.Mutate("d | set F = 21, V = 11, Shadowed = \"s\", HalfSet = 6, HalfGet = 7").Ok);
                 Assert.Equal((21, 2, 11, "s", 3, 12), (d.F, ((Base)d).F, d.V, d.Shadowed, ((Base)d).Shadowed, d.HalfSet));
-                Assert.True(e.Execute("d | set Wide = 33", options: new QueryOptions { AllowMutation = true }).Ok);
+                Assert.True(e.Mutate("d | set Wide = 33").Ok);
                 Assert.Equal(33, d.F);
                 Assert.Equal("{\"$error\":\"writeonly-member\"}", e.Execute("d | select Wide").Rows![0][0]!.ToJsonString());
             }

@@ -9,4 +9,8 @@
   <ItemGroup>
     <ProjectReference Include="..\Rql.Contracts\Rql.Contracts.csproj" />
   </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Rql.Execution" />
+    <InternalsVisibleTo Include="Rql.Tests" />
+  </ItemGroup>
 </Project>

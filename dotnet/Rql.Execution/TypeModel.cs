@@ -129,13 +129,13 @@ namespace Rql.Execution
         /// The attribute that keeps the member out of literals ("[JsonIgnore]"), null: none. Such a member is explicit-only and
         /// may still be set by path (spec §13 "Serializer attributes").
         /// </summary>
-        public string? IgnoredBy { get; private set; }
+        internal string? IgnoredBy { get; private set; }
         /// <summary>The other name a literal may use for the member ([JsonPropertyName]); null: none.</summary>
-        public string? JsonName { get; private set; }
+        internal string? JsonName { get; private set; }
         /// <summary>Whether a key of an object literal may set the member (§4.5); <see cref="CanWrite"/> is about paths.</summary>
         public bool InLiterals => IgnoredBy == null && (CanWrite || ((LiteralOnly || InitOnly) && !WriteDenied));
         /// <summary>The setter is init-only: the member is set while a value is built (a literal), never afterwards (spec §4.5).</summary>
-        public bool InitOnly { get; internal set; }
+        internal bool InitOnly { get; set; }
         /// <summary>A literal sets it, a path does not: the identity of a plain object, a setter that is not public but [JsonInclude] opens.</summary>
         internal bool LiteralOnly { get; set; }
         /// <summary>The class of the member's own System.Text.Json converter (<see cref="TypeInfo.JsonConverterName"/>); null: none.</summary>
@@ -578,7 +578,9 @@ namespace Rql.Execution
         internal bool LivenessOn => (Caps & AdapterCaps.Liveness) != 0 || _hostAlive != null;
 
         /// <summary>The one liveness verdict: first adapter that answers, then the host hook, else alive.</summary>
-        internal bool IsAlive(object o) => ((Caps & AdapterCaps.Liveness) == 0 ? null : AdapterVerdict(Info(o.GetType()), o)) ?? (_hostAlive == null || _hostAlive(o));
+        internal bool IsAlive(object o) => IsAlive(o, Info(o.GetType()));
+
+        private bool IsAlive(object o, TypeInfo info) => AdapterVerdict(info, o) ?? (_hostAlive == null || _hostAlive(o));
 
         private static bool? AdapterVerdict(TypeInfo info, object o)
         {
@@ -593,13 +595,11 @@ namespace Rql.Execution
         /// <summary>A destroyed object (e.g. Unity's fake-null) reads as null everywhere (spec §13).</summary>
         // Only objects (class instances, not collections, maps or scalars) and the structs an adapter covers (handles) have liveness,
         // so host hooks are only ever asked about host objects.
-        internal bool IsDead(object o)
-        {
-            if (!LivenessOn || o is string || o.GetType().IsPrimitive) return false;
-            var info = Info(o.GetType());
-            if (info.LivenessAdapters.Length > 0 && (info.IsObject || info.IsStruct) && AdapterVerdict(info, o) is bool alive) return !alive;
-            return info.IsObject && _hostAlive != null && !_hostAlive(o);
-        }
+        internal bool IsDead(object o) => LivenessOn && !(o is string) && !o.GetType().IsPrimitive && IsDead(o, Info(o.GetType()));
+
+        /// <param name="info">The type of <paramref name="o"/>.</param>
+        internal bool IsDead(object o, TypeInfo info) =>
+            info.IsObject ? !IsAlive(o, info) : info.IsStruct && AdapterVerdict(info, o) == false;
 
         /// <summary>Whether a value of a member's type may be dead: an object, or a struct that a liveness adapter covers.</summary>
         private bool MayDie(Type t)

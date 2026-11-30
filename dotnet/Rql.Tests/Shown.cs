@@ -3,6 +3,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading.Tasks;
+using Rql.Execution;
 using Xunit;
 
 namespace Rql.Tests
@@ -29,6 +30,9 @@ namespace Rql.Tests
 
         /// <summary>As <see cref="Json"/> without the "$type" of values in places of another type (GivenBackTests).</summary>
         public static string Data(JsonNode? n) => System.Text.RegularExpressions.Regex.Replace(Json(n), @"""\$type"":""[^""]*"",?", "");
+
+        public static QueryResult Mutate(this RqlEngine e, string query, bool dry = false) =>
+            e.Execute(query, options: new QueryOptions { AllowMutation = true, DryRun = dry });
 
         public static T InTime<T>(Func<T> f)
         {

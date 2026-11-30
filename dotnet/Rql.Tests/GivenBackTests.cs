@@ -247,19 +247,6 @@ namespace Rql.Tests
             Assert.Same(dag, InTime(() => e.TryConvertValue(dag, typeof(object), out var v, out _) ? v : null));
         }
 
-        [Fact]
-        public void BudgetsStayBudgets()
-        {
-            var e = new RqlEngine();
-            e.Mutations.Enabled = true;
-            var all = Enumerable.Range(0, 50).Select(i => new Unlisted { Id = i }).ToList();
-            var slot = new HasUnlisted();
-            e.AddSource("s", () => slot);
-            e.AddSource("all", () => all);
-            var r = e.Execute("s | set U = \"Unlisted#8(x)\"", new Budgets { MaxVisited = 3 }, new QueryOptions { AllowMutation = true });
-            Assert.Equal("budget-exceeded", r.Diagnostics[0].Code);
-        }
-
         // Slow sources: what must be a reference is looked up with the query's time, not with the share that names have.
         [Fact]
         public void AReferenceIsFoundHoweverSlowTheSourcesAre()
@@ -269,15 +256,15 @@ namespace Rql.Tests
             var slot = new HasUnlisted();
             var all = Enumerable.Range(0, 50).Select(i => new Unlisted { Id = i }).ToList();
             e.AddSource("s", () => slot);
-            e.AddSource("slow", () => { System.Threading.Thread.Sleep(60); return all; });
-            var budgets = new Budgets { TimeoutMs = 400 };
+            e.AddSource("slow", () => { System.Threading.Thread.Sleep(500); return all; });
+            var budgets = new Budgets { TimeoutMs = 4000 };
             var allow = new QueryOptions { AllowMutation = true };
             Assert.Empty(e.Execute("s | set U = \"Unlisted#10\"", budgets, allow).Diagnostics);
             Assert.Same(all[10], slot.U);
             Assert.Empty(e.Execute("s | set Any = {$ref: \"Unlisted#11\"}", budgets, allow).Diagnostics);
             Assert.Same(all[11], slot.Any);
             // And within its budgets.
-            foreach (var text in new[] { "set U = \"Unlisted#40\"", "set Any = {$ref: \"Unlisted#40\"}" })
+            foreach (var text in new[] { "set U = \"Unlisted#40\"", "set U = \"Unlisted#8(x)\"", "set Any = {$ref: \"Unlisted#40\"}" })
                 Assert.Equal("budget-exceeded", e.Execute("s | " + text, new Budgets { MaxVisited = 3 }, allow).Diagnostics[0].Code);
         }
 
@@ -335,9 +322,9 @@ namespace Rql.Tests
             var b = new Thing { Number = 13, name = "B" };
             var rich = new Rich { Number = 12, name = "A", Kids = { b } };
             var (e, _) = Host(rich, b);
-            var text = "{$ref: \"Rich#12\", " + keys + ", Size: 1}".Replace(", Size: 1}", keys.StartsWith("Size", StringComparison.Ordinal) ? "}" : ", Size: 1}");
+            var text = "{$ref: \"Rich#12\", " + keys + (keys.StartsWith("Size", StringComparison.Ordinal) ? "}" : ", Size: 1}");
             if (taken) Assert.Same(rich, Given(e, text, typeof(Thing)));
-            else Refused(e, text, typeof(Thing));
+            else Assert.DoesNotContain("expected '", Refused(e, text, typeof(Thing))); // no syntax error
         }
 
         // The host's lookup may fail; text that cannot be a reference never walks the sources.
@@ -561,7 +548,7 @@ namespace Rql.Tests
             e.Mutations.Enabled = true;
             var timer = new Timer { Maybe = TimeSpan.Zero };
             e.AddSource("t", () => timer);
-            var r = e.Execute($"t | set {member} = {value}", options: new QueryOptions { AllowMutation = true });
+            var r = e.Mutate($"t | set {member} = {value}");
             Assert.True(r.Ok, r.Diagnostics.FirstOrDefault()?.Message);
             Assert.Equal(seconds, (member == "Wait" ? timer.Wait : timer.Maybe)?.TotalSeconds);
         }
@@ -572,7 +559,7 @@ namespace Rql.Tests
             var e = new RqlEngine();
             e.Mutations.Enabled = true;
             e.AddSource("t", () => new Timer());
-            Assert.Contains("Seconds (JSON converter of TimeSpan) does not read it", e.Execute("t | set Wait = \"soon\"", options: new QueryOptions { AllowMutation = true }).Diagnostics.Single().Message);
+            Assert.Contains("Seconds (JSON converter of TimeSpan) does not read it", e.Mutate("t | set Wait = \"soon\"").Diagnostics.Single().Message);
         }
 
         [Theory]

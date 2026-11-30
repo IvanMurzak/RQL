@@ -50,6 +50,7 @@ identity of a plain object and boolean or character keys were shown and not take
 * An empty key `""` in a map: object literals have non-empty keys (§4.5).
 * `"NaN"` and the infinities for a number (the text of §6 is no number; an expression makes one).
 * An object inside itself, and what a budget cut (`"…"`, `"…+N"`): the reference or marker is no value of the type.
+  (Since ADR-0021 a reference that resolves is the object.)
 * Objects that only their host makes (engine objects by a literal, delegates, interfaces without `"$type"`), keys of classes with their own
   `ToString`, elements of sequences that failed.
 * (Until ADR-0021: the agent text left out the quotes of texts that are not words.) It showed 15 digits of a fraction, so a longer one copied from it is another number by display (§6 "Display numbers").
@@ -59,5 +60,6 @@ identity of a plain object and boolean or character keys were shown and not take
 
 * Query cells, also the `result` column of a `call`, keep the compact form: `Item#7(Sword)`.
 * Objects whose identity the host gives without an identity member (Unity's `GameObject`) go on showing members in results, to the
-  third level, as they always did.
+  third level, as they always did. (Since ADR-0021 they
+  are references inside values, and on their own or inside another host object show their `$ref` with the members.)
 * TypeScript and C++ have no results (`Present`), no text for keys that are structs or objects, no decimals and no `init`.

@@ -109,22 +109,21 @@ namespace Rql.Tests
             ("4 wrappers", () => new Of<Of<Of<int>>> { V = new Of<Of<int>> { V = new Of<int> { V = 1 } } }, "{\"V\":{\"V\":{\"V\":1,\"L\":null},\"L\":null},\"L\":null}"),
         };
 
-        [Fact]
-        public void AsResults()
+        public static IEnumerable<object[]> ResultCases => from mode in new[] { AccessorMode.Compiled, AccessorMode.Reflection } from r in Results select new object[] { mode, r.name };
+
+        [Theory, MemberData(nameof(ResultCases))]
+        public void AsResults(AccessorMode mode, string name)
         {
-            foreach (var mode in new[] { AccessorMode.Compiled, AccessorMode.Reflection })
-                foreach (var (name, make, json) in Results)
-                {
-                    var e = new RqlEngine(mode);
-                    Assert.Equal((name, $"{{\"V\":{json}}}"), (name, InTime(() => Data(e.Present(new Box { V = make() }, 5).Items![0]))));
-                    // As a query result, streamed, as a key, described and compared: no crash, whatever the answer.
-                    e.AddSource("b", () => new Box { V = make() });
-                    foreach (var query in new[] { "b | select V", "b | get V", "b | distinct V", "b | group-by V", "b | describe", "b | get V | describe", "b | where V == V", "b | sort V", "b | recurse", "b | select V.Count V[0] len(V)", "b | where V > 1" })
-                    {
-                        var r = InTime(() => e.Execute(query));
-                        Assert.True(r.Ok || r.Diagnostics[0].Code == "getter-threw", $"{name}: {query}: {r.Diagnostics.FirstOrDefault()?.Message}");
-                    }
-                }
+            var (_, make, json) = Results.Single(r => r.name == name);
+            var e = new RqlEngine(mode);
+            Assert.Equal($"{{\"V\":{json}}}", InTime(() => Data(e.Present(new Box { V = make() }, 5).Items![0])));
+            // As a query result, streamed, as a key, described and compared: no crash, whatever the answer.
+            e.AddSource("b", () => new Box { V = make() });
+            foreach (var query in new[] { "b | select V", "b | get V", "b | distinct V", "b | group-by V", "b | describe", "b | get V | describe", "b | where V == V", "b | sort V", "b | recurse", "b | select V.Count V[0] len(V)", "b | where V > 1" })
+            {
+                var r = InTime(() => e.Execute(query));
+                Assert.True(r.Ok || r.Diagnostics[0].Code == "getter-threw", $"{query}: {r.Diagnostics.FirstOrDefault()?.Message}");
+            }
         }
 
         /// <summary>
@@ -162,26 +161,25 @@ namespace Rql.Tests
 
         private abstract class SafeHandle : System.Runtime.InteropServices.SafeHandle { private SafeHandle() : base(IntPtr.Zero, true) { } }
 
-        [Fact]
-        public void AsArguments()
+        public static IEnumerable<object[]> ArgumentCases => from mode in new[] { AccessorMode.Compiled, AccessorMode.Reflection } from i in Enumerable.Range(0, Arguments.Length) select new object[] { mode, i };
+
+        [Theory, MemberData(nameof(ArgumentCases))]
+        public void AsArguments(AccessorMode mode, int index)
         {
-            foreach (var mode in new[] { AccessorMode.Compiled, AccessorMode.Reflection })
-                foreach (var (type, text, expected) in Arguments)
-                {
-                    var e = new RqlEngine(mode);
-                    e.Mutations.Enabled = true;
-                    string what = $"{TypeModel.FriendlyName(type)} {text}";
-                    var actual = InTime(() => e.TryEvaluateValue(text, type, out var v, out var error) ? Data(e.Present(new Box { V = v }, 5).Items![0]).Substring(5).TrimEnd('}') : "!" + error);
-                    if (expected[0] == '!') Assert.True(actual.StartsWith(expected, StringComparison.Ordinal), what + " => " + actual);
-                    else Assert.Equal((what, expected.TrimEnd('}')), (what, actual));
-                    // The same through a member write: what was refused stays refused and changes nothing.
-                    var of = Activator.CreateInstance(typeof(Of<>).MakeGenericType(type))!;
-                    e.AddSource("of", () => of);
-                    var before = of.GetType().GetProperty("V")!.GetValue(of);
-                    var set = InTime(() => e.Execute("of | set V = " + text, options: new QueryOptions { AllowMutation = true }));
-                    Assert.Equal((what, expected[0] != '!'), (what, set.Ok));
-                    if (!set.Ok) Assert.True(Equals(before, of.GetType().GetProperty("V")!.GetValue(of)), what + " changed the member");
-                }
+            var (type, text, expected) = Arguments[index];
+            var e = new RqlEngine(mode);
+            e.Mutations.Enabled = true;
+            string what = $"{TypeModel.FriendlyName(type)} {text}";
+            var actual = InTime(() => e.TryEvaluateValue(text, type, out var v, out var error) ? Data(e.Present(new Box { V = v }, 5).Items![0])[5..^1] : "!" + error);
+            if (expected[0] == '!') Assert.True(actual.StartsWith(expected, StringComparison.Ordinal), what + " => " + actual);
+            else Assert.Equal((what, expected), (what, actual));
+            // The same through a member write: what was refused stays refused and changes nothing.
+            var of = Activator.CreateInstance(typeof(Of<>).MakeGenericType(type))!;
+            e.AddSource("of", () => of);
+            var before = of.GetType().GetProperty("V")!.GetValue(of);
+            var set = InTime(() => e.Mutate("of | set V = " + text));
+            Assert.Equal((what, expected[0] != '!'), (what, set.Ok));
+            if (!set.Ok) Assert.True(Equals(before, of.GetType().GetProperty("V")!.GetValue(of)), what + " changed the member");
         }
 
         // Integers share doubles past 2^53: never matched, ordered, grouped or copied as their neighbour.
@@ -198,13 +196,13 @@ namespace Rql.Tests
             Assert.Equal("9007199254740993", Values("i | where V > 9007199254740992 | select V"));
             Assert.Equal("9007199254740992 9007199254740993", Values("i | sort V | select V"));
             Assert.Equal("9007199254740993 9007199254740992", Values("i | distinct V | select V"));
-            Assert.True(e.Execute("i | first 1 | set V = 9007199254740995", options: new QueryOptions { AllowMutation = true }).Ok);
+            Assert.True(e.Mutate("i | first 1 | set V = 9007199254740995").Ok);
             Assert.Equal(9007199254740995, items[0].V);
             var wide = new Of<ulong>();
             e.AddSource("w", () => wide);
             e.AddSource("n", () => items[0]);
             e.AddFunction("t.big", _ => b);
-            Assert.True(e.Execute("w | set V = t.big()", options: new QueryOptions { AllowMutation = true }).Ok); // another integer type
+            Assert.True(e.Mutate("w | set V = t.big()").Ok); // another integer type
             Assert.Equal((ulong)b, wide.V);
             // The plan carries it exactly.
             var plan = RqlParser.Parse("i | where V == 18446744073709551615 and V != -9007199254740993");
@@ -236,7 +234,7 @@ namespace Rql.Tests
             var e = new RqlEngine();
             e.Mutations.Enabled = true;
             e.AddSource("k", () => k);
-            QueryResult Set(string q) => e.Execute("k | set " + q, options: new QueryOptions { AllowMutation = true });
+            QueryResult Set(string q) => e.Mutate("k | set " + q);
             foreach (var (expr, expected) in new[]
                      {
                          ("M[9007199254740993]", "\"b\""), ("M[9007199254740992]", "\"a\""), ("M[\"9007199254740993\"]", "\"b\""), ("M[L]", "\"b\""), ("U[18446744073709551615]", "\"u\""), ("B[5]", "\"five\""),
@@ -298,13 +296,13 @@ namespace Rql.Tests
             e.AddFunction("x.nodes", _ => new List<Node> { new Node(), new Node() });
             foreach (var (call, called) in new[] { ("F(\"abc\")", "string"), ("G(5)", "int"), ("G(9007199254740993)", "BigInteger"), ("Uri(\"a\")", "Uri"), ("K({\"00000000-0000-0000-0000-000000000001\": 1})", "string keys") })
             {
-                var r = e.Execute("t | call " + call, options: new QueryOptions { AllowMutation = true });
+                var r = e.Mutate("t | call " + call);
                 Assert.True(r.Ok, r.Diagnostics.FirstOrDefault()?.Message);
                 Assert.Equal((call, called), (call, t.Called));
             }
             Assert.True(e.TryEvaluateValue("{href: \"x\"}", typeof(Link), out var link, out var error), error);
             Assert.Equal("string", ((Link)link!).Made);
-            Assert.True(e.Execute("o | set V = x.nodes()", options: new QueryOptions { AllowMutation = true }).Ok); // Add returns the element
+            Assert.True(e.Mutate("o | set V = x.nodes()").Ok); // Add returns the element
             Assert.Equal(2, of.V.Count);
         }
 
@@ -315,7 +313,7 @@ namespace Rql.Tests
             var e = new RqlEngine();
             e.Mutations.Enabled = true;
             e.AddSource("g", () => grid);
-            QueryResult Set(string q) => e.Execute(q, options: new QueryOptions { AllowMutation = true });
+            QueryResult Set(string q) => e.Mutate(q);
             Assert.Equal("[[3,4],[3,4],3,2,[1,2,3,4],\"!\"]", "[" + string.Join(",", e.Execute("g | select V[1] V[-1] V[1][0] V.Count all = [V[0][0], V[0][1], V[1][0], V[1][1]]").Rows![0].Select(Json)) + ",\"!\"]");
             Assert.Equal("readonly-member", Set("g | set V[0][1] = 5").Diagnostics[0].Code);
             Assert.Equal("readonly-member", Set("g | set V[0] = [5, 6]").Diagnostics[0].Code);
@@ -369,7 +367,7 @@ namespace Rql.Tests
             e.AddSource("d", () => new Box { V = day });
             e.AddSource("u", () => new[] { new Box { V = new Uri("http://a/b") }, new Box { V = new Uri("http://a/b") }, new Box { V = new Version(1, 2) }, new Box { V = new Version(1, 2) } });
             Assert.Equal("3", Json(e.Execute($"o | select V[\"{id}\"]").Rows![0][0]));
-            Assert.True(e.Execute($"o | set V[\"{id}\"] = 4", options: new QueryOptions { AllowMutation = true }).Ok);
+            Assert.True(e.Mutate($"o | set V[\"{id}\"] = 4").Ok);
             Assert.Equal(4, of.V[id]);
             Assert.Equal("\"at 2020-01-02T00:00:00.0000000Z\"", Json(e.Execute("d | select r = (\"at \" + V)").Rows![0][0]));
             Assert.Equal(2, e.Execute("u | distinct V").Total);

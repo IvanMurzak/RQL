@@ -221,6 +221,9 @@ namespace Rql.Execution
 
         public TypeModel Types { get; private set; }
 
+        /// <summary>The engine's own model, which it configures: the shared one is nobody's.</summary>
+        private TypeModel OwnTypes() => ReferenceEquals(Types, TypeModel.Shared) ? Types = new TypeModel(Types.Mode) : Types;
+
         /// <summary>
         /// Never expose members whose type (or element / generic argument type) matches <paramref name="excluded"/>,
         /// e.g. <c>t => t.Assembly.GetName().Name == "Unity.TextMeshPro"</c> (spec §13). Configure before queries run.
@@ -228,8 +231,7 @@ namespace Rql.Execution
         public RqlEngine ExcludeTypes(Func<Type, bool> excluded)
         {
             if (excluded == null) throw new ArgumentNullException(nameof(excluded));
-            if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-            Types.ExcludeTypes(excluded);
+            OwnTypes().ExcludeTypes(excluded);
             InvalidateKnownMembers();
             return this;
         }
@@ -272,8 +274,7 @@ namespace Rql.Execution
         public RqlEngine AddAdapter(RqlTypeAdapter adapter)
         {
             if (adapter == null) throw new ArgumentNullException(nameof(adapter));
-            if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-            Types.AddAdapter(adapter);
+            OwnTypes().AddAdapter(adapter);
             Recording?.Adapters.Add(adapter);
             InvalidateKnownMembers();
             return this;
@@ -298,8 +299,7 @@ namespace Rql.Execution
             get => Types.JsonOptions;
             set
             {
-                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-                Types.JsonOptions = value;
+                OwnTypes().JsonOptions = value;
             }
         }
 
@@ -313,8 +313,7 @@ namespace Rql.Execution
             set
             {
                 if (value == Types.SerializerAttributes) return;
-                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-                Types.SerializerAttributes = value;
+                OwnTypes().SerializerAttributes = value;
                 InvalidateKnownMembers();
             }
         }
@@ -328,8 +327,7 @@ namespace Rql.Execution
             get => Types.TypeWarning;
             set
             {
-                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-                Types.TypeWarning = value;
+                OwnTypes().TypeWarning = value;
             }
         }
 
@@ -339,8 +337,7 @@ namespace Rql.Execution
             get => Types.HostAlive;
             set
             {
-                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-                Types.HostAlive = value;
+                OwnTypes().HostAlive = value;
             }
         }
 
@@ -355,8 +352,7 @@ namespace Rql.Execution
             get => Types.EnumAliases;
             set
             {
-                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-                Types.EnumAliases = value;
+                OwnTypes().EnumAliases = value;
             }
         }
 
@@ -371,8 +367,7 @@ namespace Rql.Execution
             get => Types.TypeDisplayName;
             set
             {
-                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-                Types.TypeDisplayName = value;
+                OwnTypes().TypeDisplayName = value;
                 InvalidateKnownMembers();
             }
         }
@@ -747,8 +742,9 @@ namespace Rql.Execution
         /// Host API: <paramref name="value"/> as a result (spec §6 "Results") — one item per element of a list, one item
         /// otherwise (scalars as a scalar result) — e.g. to show a tool's return value in the agent format. A result up to
         /// <see cref="EngineDefaults.MaxFullResultBytes"/> is written out whole, at most <paramref name="expand"/> levels deep; a larger
-        /// one within the limits of a query, three levels deep. The host's own objects (identity or liveness by an adapter) are
-        /// references, and so are nested objects that <c>ref()</c> resolves; every other object shows its members.
+        /// one within the limits of a query, three levels deep. The host's own objects with an identity member are references; one whose
+        /// identity only an adapter gives is a reference inside another value, and on its own or inside another host object shows its
+        /// <c>$ref</c> and its members. Nested objects that <c>ref()</c> gives back are references; every other object shows its members.
         /// No item is longer than <see cref="EngineDefaults.MaxValueBytes"/>: what does not fit is counted in it (<c>"…+N"</c>) and reported
         /// by an <c>output-truncated</c> warning that says where, which texts made of the items alone should carry too.
         /// A sequence that is endless or too long to count within the default budgets is shown in part, without a <see cref="QueryResult.Total"/>.
@@ -781,7 +777,7 @@ namespace Rql.Execution
         }
 
         /// <summary>The levels <see cref="Present"/> writes out unless the caller says otherwise.</summary>
-        public const int MaxPresentLevels = 32;
+        internal const int MaxPresentLevels = 32;
 
         // ------------------------------------------------------------ references
 
@@ -1111,7 +1107,7 @@ namespace Rql.Execution
             using var running = _own.Run();
             try
             {
-                return _x.Engine.ResolveStableRef is Func<string, string, object?> lookup ? ReferenceEquals(lookup(info.ShortName, id), o) : Walk(o, info, id);
+                return _x.Engine.ResolveStableRef is Func<string, string, object?> lookup ? ReferenceEquals(lookup(info.ShortName, id), o) : ReferenceEquals(First(info.ShortName, id), o);
             }
             finally
             {
@@ -1120,8 +1116,6 @@ namespace Rql.Execution
                 _x.ReadLater(spent);
             }
         }
-
-        private bool Walk(object o, TypeInfo info, string id) => ReferenceEquals(First(info.ShortName, id), o);
 
         /// <summary>The object of the type with that id, which ref() finds too; null: none, or not found in time.</summary>
         public object? Find(string type, string id)
@@ -1237,12 +1231,7 @@ namespace Rql.Execution
         /// </summary>
         public void ReadTick()
         {
-            if ((++_reads & 15) == 0) CheckReadTime();
-        }
-
-        private void CheckReadTime()
-        {
-            if (ReadTimeUp) throw TimedOut();
+            if ((++_reads & 15) == 0 && ReadTimeUp) throw TimedOut();
         }
 
         /// <summary>The request's own target limit, when it set one.</summary>
@@ -1445,6 +1434,7 @@ namespace Rql.Execution
         /// <summary>Read inside has(): a miss is the guard's answer, never the cause of an empty mutation (spec §8).</summary>
         public bool Guarded;
         public Type? CachedType;
+        public TypeInfo? CachedInfo;
         public MemberAccessor? CachedMember;
     }
 }

@@ -1299,9 +1299,10 @@ namespace Rql.Execution
             {
                 int h = 17;
                 if (depth >= Compiler.MaxCompareDepth) return h;
+                var x = Exec.Running;
                 foreach (var e in V.Iterate(o))
                 {
-                    Exec.Running?.ReadTick(); // nested small lists multiply without any of them being long
+                    x?.ReadTick(); // nested small lists multiply without any of them being long
                     h = unchecked(h * 31 + Hash(_model.Live(e), depth + 1));
                 }
                 return h;

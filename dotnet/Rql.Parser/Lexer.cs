@@ -41,7 +41,7 @@ namespace Rql.Parsing
         public static List<Token> Tokenize(string text) => Tokenize(text, references: false);
 
         /// <param name="references">Whether <c>Enemy#12(Goblin)</c> is a token (a value, spec §7 "References as text").</param>
-        public static List<Token> Tokenize(string text, bool references)
+        internal static List<Token> Tokenize(string text, bool references)
         {
             var tokens = new List<Token>();
             int i = 0;

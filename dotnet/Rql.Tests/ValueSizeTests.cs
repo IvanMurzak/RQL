@@ -100,7 +100,7 @@ namespace Rql.Tests
             Assert.InRange(row.Sum(Size), 60_000, 65_536);
             Assert.Equal("1", Json(row[2]));
             Assert.InRange(Size(e.Execute("v | get a", new Budgets { MaxOutputBytes = 64 }).Items![0]), 1_000, 1_024);
-            var receipt = e.Execute("v | set a = \"x\"", options: new QueryOptions { AllowMutation = true });
+            var receipt = e.Mutate("v | set a = \"x\"");
             Assert.Contains("not the change", Assert.Single(receipt.Diagnostics).Hint);
             e.Defaults.BudgetsAdjustable = false;
             e.Defaults.MaxValueBytes = 5_000;

@@ -29,35 +29,23 @@ namespace Rql.Tests
         public static IEnumerable<object[]> Cases =>
             from layout in new[] { Layout.Inside, Layout.Outside }
             from part in UnloadScenario.Parts.Keys.Append("")
-            select new object[] { layout, part };
+            from unload in new[] { true, false }
+            select new object[] { layout, part, unload };
 
         public static IEnumerable<object[]> PartNames => UnloadScenario.Parts.Keys.Append("").Select(p => new object[] { p });
 
         [Theory, MemberData(nameof(Cases))]
-        public void ItUnloads(Layout layout, string part)
+        public void ItUnloads(Layout layout, string part, bool unload) // or is only dropped
         {
             // What lives longer: RQL's own statics outside, and an engine of the host.
             var host = new RqlEngine();
             object? current = null;
             host.AddSource("plugin", () => current);
-            var died = Run(layout, part, host, v => current = v);
+            var died = Run(layout, part, host, v => current = v, unload);
             current = null;
             Collect(died);
             Assert.False(died.IsAlive, $"{layout}: {(part == "" ? "everything" : part)} keeps the context alive");
             Assert.True(host.Execute("plugin").Ok);
-        }
-
-        // A context that is never asked to unload, only dropped.
-        [Theory, MemberData(nameof(Cases))]
-        public void ADroppedContextUnloads(Layout layout, string part)
-        {
-            var host = new RqlEngine();
-            object? current = null;
-            host.AddSource("plugin", () => current);
-            var died = Run(layout, part, host, v => current = v, unload: false);
-            current = null;
-            Collect(died);
-            Assert.False(died.IsAlive, $"{layout}: {part}");
         }
 
         // Met only after its context began to unload, or was dropped: nothing says so any more.
@@ -306,14 +294,6 @@ namespace Rql.Tests
             }
         }
 
-        private sealed class Vec : NumericTupleAdapter<Vector3>
-        {
-            protected override string Expected => "(x, y, z)";
-            protected override int Width => 3;
-            protected override float Part(Vector3 v, int i) => i == 0 ? v.X : i == 1 ? v.Y : v.Z;
-            protected override Vector3? Make(float[] f) => f.Length == 3 ? new Vector3(f[0], f[1], f[2]) : null;
-        }
-
         private static Thing[] Things() => new[] { new Thing(), new Thing { Id = 2, Name = "other", Tone = Tone.Low, Children = { new Thing { Id = 3 } } } };
 
         private static void Queries(RqlEngine e, Action<object?>? source, params string[] queries)
@@ -361,7 +341,7 @@ namespace Rql.Tests
                 var own = new RqlEngine();
                 own.AddAdapter(new ThingAdapter());
                 own.AddAdapter(new CellAdapter());
-                own.AddAdapter(new Vec());
+                own.AddAdapter(new VectorAdapter());
                 own.EnumAliases = t => t == typeof(Tone) ? new Dictionary<string, string> { ["loud"] = "High" } : null;
                 own.TypeWarning = (t, text) => { };
                 Queries(own, s, Reads.Concat(new[] { "things | select double", "things | where Tone == \"loud\" | set Cell = \"(3)\"", "things | select $ref | first 1", "things | where Name == \"thing\" | set Name = \"b\"" }).ToArray());

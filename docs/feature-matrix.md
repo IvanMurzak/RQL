@@ -1,7 +1,7 @@
 # Feature matrix
 
-Conformance status (latest local run): **.NET 1027/1027** golden checks (compiled and reflection
-accessors) · **TypeScript 1027/1027** · **C++ 806 passed, 51 skipped** (text-only cases; no parser
+Conformance status (latest local run): **.NET 1064/1064** golden checks (compiled and reflection
+accessors) · **TypeScript 1064/1064** · **C++ 843 passed, 51 skipped** (text-only cases; no parser
 by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++](feature-matrix-cpp.md).
 
 | Feature | .NET | TS | C++ |

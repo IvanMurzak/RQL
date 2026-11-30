@@ -219,6 +219,17 @@ AgentFormat.Render(result, OutputFormat.Table, maxReceiptRows: 0);    // every r
 AgentFormat.Render(result, OutputFormat.Table, 50, moreRowsNote: "query the rest by name");   // "" drops the note
 ```
 
+**Tool arguments and results** (.NET). `TryEvaluateValue(text, type, …)` reads one argument as RQL text: bare words are text, references are
+taken as they are shown, a destroyed object is refused (the reason ends with `RqlEngine.DestroyedValue`). `TryConvertValue(raw, type, …)`
+takes a value as it is: a `JsonElement` keeps its digits, a destroyed object converts as null. `IsReference(text, type)` says whether a text is
+a reference, and so never a name. `Present` shows a result whole up to `Defaults.MaxFullResultBytes` (16 384) and an item within
+`Defaults.MaxValueBytes` (32 768); `AgentFormat.NestedText` / `NestedKey` quote texts inside values as it does. A host that walks members itself
+reads `MemberAccessor.StoredGetter` (a destroyed value as it is stored) and knows by `HasHostGetter` that an adapter reads the member.
+
+**Collectible contexts** (.NET, ADR-0020). RQL keeps no `AssemblyLoadContext` alive, but an engine keeps its adapters, hooks and sources: a host that
+outlives a plugin must not register the plugin's in its engine. Converters that call the serializer for other types of the plugin, and
+converters of members, fill System.Text.Json's own caches.
+
 **Several statements** (spec §14, ADR-0014): `Execute(text)` (TS `execute(text)`) runs text with `;`-separated statements
 in order and returns one result with `Statements` (TS `statements`), which `AgentFormat` renders as one `[i/n]` block
 per statement; one statement returns the single result exactly as before. Nothing changes for tools that pass the
@@ -247,6 +258,8 @@ with `moreRowsNote`. TypeScript and C++ return JSON only (Unreal-MCP renders thr
 | Hint texts | `SchemaHint`, `MutateHint`, `FindHint`, `IsKnownMember` | `schemaHint`, `mutateHint`, `findHint`, `isKnownMember` | `schema_hint`, `mutate_hint`, `find_hint`, `is_known_member` |
 | Type and enum names | `TypeDisplayName`, `EnumAliases` | `TypeSpec.name` / `interfaces`, `EnumType` `aliases` | registry name / `also_is`, `EnumBuilder::alias` |
 | Budget advice | `Defaults.BudgetsAdjustable` | `defaults.budgetsAdjustable` | `defaults().budgets_adjustable` |
+| Value size | `Defaults.MaxValueBytes` | `defaults.maxValueBytes` | `defaults().max_value_bytes` |
+| Wrapped members | `MemberTable.Wrap` | `wrap` | `MemberTable::wrap` |
 | Language rules | `RqlLanguageGuide.Rules` / `RulesFor` / `RulesWith` | `LANGUAGE_RULES` / `languageRules` | `language_rules` / `_for` / `_with` |
 | Modules | `IRqlModule`, `AddModulesFrom`, `RqlModuleReport` | — | — |
 | Several statements | `RqlParser.SplitStatements`, `RqlScript.Run`, `QueryResult.Statements` | `splitStatements`, `runStatements`, `statements` | — (no text parser) |

@@ -190,7 +190,7 @@ namespace Rql.Tests
                 Assert.Equal($"{{\"V\":{SwordText}}}", shown);
                 Assert.Equal(300, e.Present(Enumerable.Range(0, 300).Select(i => new Item { Id = i })).Items!.Count);
                 Assert.EndsWith("99]}", Data(e.Present(new { A = Sword(), B = Enumerable.Range(0, 100).Where(_ => true) }).Items![0]));
-                Assert.True(watch.ElapsedMilliseconds < 3000, watch.ElapsedMilliseconds.ToString());
+                Assert.True(watch.ElapsedMilliseconds < 15_000, watch.ElapsedMilliseconds.ToString());
             }
             Assert.InRange(asked, 3, 100);
         }

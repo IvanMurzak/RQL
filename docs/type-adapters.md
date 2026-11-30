@@ -69,7 +69,7 @@ only configure members or describe a type, e.g. one for `typeof(object)`, are no
 
 **Safety rules.** Validation runs before any write, and a setter that throws triggers the normal rollback. Virtual
 setters should round-trip their getter (the rollback writes the old value back through the setter; a write-only member has none and is written last). Virtual setters on
-value types are rejected (they would write to a copy). Configuring a member that does not exist fails the query with
+value types are rejected (they would write to a copy; a wrapped setter gets the copy that is written back). Configuring a member that does not exist fails the query with
 `internal-error` and names the member. Adapters are per engine: engines without adapters keep the shared,
 adapter-free type model. Objects reachable only through explicit-only members are not found by `ref("Type#id")`
 search, so give such hosts a `ResolveStableRef`. `distinct` / `group-by` don't use adapter equality in 0.1 (structs key by
