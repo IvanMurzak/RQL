@@ -1104,10 +1104,10 @@ namespace Rql.Execution
             var info = x.Types.Info(found.GetType());
             foreach (var kv in literal)
             {
-                if (kv.Key == "$ref" || kv.Key == "$type") continue;
+                if (kv.Key == "$ref" || kv.Key == "$type" || (kv.Key == "name" && literal.Count == 2)) continue; // the name only says which it is
                 if (Referenced(kernel, kv.Value ?? "", typeof(object), out var part, out var why) == null) return $"'{kv.Key}': {why}";
                 if (kv.Value == null) part = null!;
-                var m = info.FindKey(kv.Key) ?? (kv.Key == "name" ? info.DisplayMember : null);
+                var m = info.FindKey(kv.Key);
                 if (m == null || !m.CanRead) return $"no member '{kv.Key}' on {info.ShortName} (a literal with $ref is that object)";
                 object? now;
                 try { now = m.Getter(found); }

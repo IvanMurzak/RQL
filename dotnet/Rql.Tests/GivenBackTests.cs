@@ -174,7 +174,8 @@ namespace Rql.Tests
             Assert.Same(one, Given(e, "{$ref: \"Thing#12\", name: \"A\", Size: 1}", typeof(Thing)));
             Assert.StartsWith("Size of Thing#12 is another value now", Refused(e, "{$ref: \"Thing#12\", Size: 2}", typeof(Thing)));
             Assert.StartsWith("no member 'Colour' on Thing", Refused(e, "{$ref: \"Thing#12\", Colour: 2}", typeof(Thing)));
-            Assert.StartsWith("name of Thing#12 is another value now", Refused(e, "{$ref: \"Thing#12\", name: \"B\"}", typeof(Thing)));
+            Assert.StartsWith("name of Thing#12 is another value now", Refused(e, "{$ref: \"Thing#12\", name: \"B\", Size: 1}", typeof(Thing)));
+            Assert.Same(one, Given(e, "{$ref: \"Thing#12\", name: \"its old name\"}", typeof(Thing))); // as in Thing#12(its old name)
         }
 
         // Ids may hold anything (paths of assets), type names may be generic.

@@ -609,7 +609,7 @@ conformance form.
     object, before any adapter reads the text. One that does not resolve is `coercion-failed`, never another reading of the text, when it has the name or some type of the
     host's objects (or of the target) is called so; else it is a text as any other (`"Enemy#2"` may be a name);
   * an object literal with a `$ref` of that form is that object for any target but a map, JSON, a struct and a type with a member `$ref`: it resolves or is
-    `coercion-failed`. Its other keys are what the result showed beside: `name` the display text, the others the object's members with their current
+    `coercion-failed`. Its other keys are what the result showed beside: `name` alone only says which object it is, as in the text; else they are the object's members with their current
     values; one that says something else is `coercion-failed` (such a literal changes nothing; `set` does).
 * Object identity (for cycles, `distinct`, `==`) is reference identity in the owning runtime.
 * The identity member that backs `$ref` is always read-only to `set` (`readonly-member`). A literal builds a new object, which has

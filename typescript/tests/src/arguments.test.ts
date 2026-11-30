@@ -179,6 +179,6 @@ test('references as they are shown', () => {
   assert.equal(set('T', '{$ref: "Thing#Assets/My Mats/Red (1).mat"}'), 'B');
   for (const form of ['"Thing#99"', '"Thing#99(A)"', '"Gone#1(A)"', '{$ref: "Gone#1"}']) assert.ok(set('R', form).includes('does not resolve'), form);
   assert.equal(set('R', '"Enemy#2"'), 'path Enemy#2');
-  assert.ok(set('T', '{$ref: "Thing#12", name: "B"}').includes('changes nothing of it'));
+  assert.ok(set('T', '{$ref: "Thing#12", Name: "B"}').includes('changes nothing of it'));
   assert.equal(set('A', '{"$ref": "#/x"}'), 'object');
 });

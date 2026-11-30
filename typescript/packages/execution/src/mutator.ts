@@ -1313,9 +1313,8 @@ function referenced(model: TypeModel, v: unknown, t: TypeRef, rules: CoerceRules
     if (!isInstance(model, found, t.ctor, ti)) return { ok: false, why: `${rules.refs.of(found)} is no ${ti?.shortName ?? t.ctor.name}` };
   }
   if (literal !== undefined) {
-    for (const [k, value] of literal) {
-      if (k === '$ref' || k === '$type') continue;
-      if (k === 'name' && model.infoOf(found).displayMemberOf(found)?.get(found) === value) continue;
+    for (const k of literal.keys()) {
+      if (k === '$ref' || k === '$type' || k === 'name') continue; // the name only says which it is
       return { ok: false, why: `a literal with $ref is that object and changes nothing of it: leave out '${k}' (set changes it)` };
     }
   }
