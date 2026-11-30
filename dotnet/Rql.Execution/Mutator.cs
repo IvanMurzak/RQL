@@ -279,12 +279,12 @@ namespace Rql.Execution
                 {
                     // The failed write itself is restored too: adapter setters may change state before throwing.
                     bool selfRestored = !order[applied].WriteOnly;
-                    try { if (selfRestored) Assign(order[applied].Item, order[applied].Segments, order[applied].Stored); } catch { selfRestored = false; }
+                    if (selfRestored) selfRestored = Restore(order[applied]);
                     int rollbackFailures = 0, unrestorable = 0;
                     for (int k = applied - 1; k >= 0; k--)
                     {
                         if (order[k].WriteOnly) { unrestorable++; continue; }
-                        try { Assign(order[k].Item, order[k].Segments, order[k].Stored); } catch { rollbackFailures++; }
+                        if (!Restore(order[k])) rollbackFailures++;
                     }
                     var inner = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
                     int restorable = applied - unrestorable;
@@ -380,6 +380,8 @@ namespace Rql.Execution
             public virtual bool CanRead => true;
             /// <summary>Adapter validation of a coerced value before any write: rejection reason or null.</summary>
             public virtual string? Validate(object container, object? value) => null;
+            /// <summary><see cref="Get"/> with a destroyed object as it is stored.</summary>
+            public virtual object? GetStored(object container) => Get(container);
             public virtual string DenyCode => "readonly-member";
             public virtual string DenyReason => "";
         }
@@ -391,6 +393,7 @@ namespace Rql.Execution
             public MemberAccessor M { get; }
             public override Type Type => M.Type;
             public override object? Get(object container) => M.Getter(container);
+            public override object? GetStored(object container) => (M.Stored ?? M.Getter)(container);
             public override bool CanRead => M.CanRead;
             public override void Set(object container, object? value) => M.SetValue(container, value);
             public override string? Validate(object container, object? value) => M.Validate?.Invoke(container, value);
@@ -403,7 +406,7 @@ namespace Rql.Execution
                 return true;
             }
             public override string DenyCode => _policyDenied ? "permission-denied" : "readonly-member";
-            public override string DenyReason => _policyDenied ? " (denied by host policy)" : M.InitOnly && !M.IsIdentity ? " (init-only member: set the whole value)" : " (read-only member)";
+            public override string DenyReason => _policyDenied ? " (denied by host policy)" : M.InitOnly ? " (init-only member: set the whole value)" : " (read-only member)";
         }
 
         private sealed class ListSlot : Slot
@@ -464,7 +467,7 @@ namespace Rql.Execution
                     foreach (var de in V.Entries(existing))
                         if (de.Key is string dk && string.Equals(dk, ks, StringComparison.OrdinalIgnoreCase)) { key = dk; break; }
                 }
-                if (key == null || !Coerce.TryKey(_x.Kernel, key, info.KeyType, out var k) || k == null)
+                if (key == null || !(Coerce.FindKey(_x, container, info, key, out var k) || Coerce.TryKey(_x.Kernel, key, info.KeyType, out k)) || k == null)
                     throw new RqlException("coercion-failed", $"invalid map key in '{label}'");
                 var entryType = container is IVirtualMap vm && k is string sk ? vm.EntryType(sk) : null;
                 return new MapSlot(k, entryType ?? info.ElementType ?? typeof(object));
@@ -545,12 +548,23 @@ namespace Rql.Execution
 
         private static object? SafeGet(Slot slot, object container, string label, bool stored = false)
         {
-            try { return stored && slot is MemberSlot { M: { Stored: { } get } } ? get(container) : slot.Get(container); }
+            try { return stored ? slot.GetStored(container) : slot.Get(container); }
             catch (Exception ex)
             {
                 var inner = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
                 throw new RqlException("getter-threw", $"reading '{label}' failed: {inner.GetType().Name}: {inner.Message}");
             }
+        }
+
+        /// <summary>Puts back what was stored; a setter that refuses a destroyed object gets the null it reads as.</summary>
+        private bool Restore(PlannedWrite w)
+        {
+            try { Assign(w.Item, w.Segments, w.Stored); return true; }
+            catch (Exception) when (!ReferenceEquals(w.Stored, w.Old))
+            {
+                try { Assign(w.Item, w.Segments, w.Old); return true; } catch { return false; }
+            }
+            catch { return false; }
         }
 
         /// <summary>Navigate fresh, write, then write back modified value-type copies up the chain.</summary>
@@ -751,14 +765,21 @@ namespace Rql.Execution
         /// <param name="outer">The call's target: instanced object literals among the arguments are built for it (spec §4.5).</param>
         public static (CallableMethod? method, object?[]? args, string why, bool denied) Resolve(RqlKernel kernel, IReadOnlyList<CallableMethod> candidates, object?[] given, object? outer)
         {
-            // First without constructors that bind arguments and the conversions that came after them (text to dates and ids, wide
-            // numbers); with them only when a value needs one and nothing else fits.
-            (kernel.ConstructorsOff, kernel.ConstructorSkipped) = (true, false);
-            (kernel.ConversionsOff, kernel.ConversionSkipped) = (true, false);
-            (CallableMethod? method, object?[]? args, string why, bool denied) r;
-            try { r = ResolveOnce(kernel, candidates, given, outer); }
-            finally { kernel.ConstructorsOff = kernel.ConversionsOff = false; }
-            return r.method == null && (kernel.ConstructorSkipped || kernel.ConversionSkipped) ? ResolveOnce(kernel, candidates, given, outer) : r;
+            // Tier by tier: a later one only when a value needs it and nothing fits without it.
+            var before = kernel.Allowed;
+            (kernel.Allowed, kernel.NeedsScalars, kernel.NeedsAll) = (RqlKernel.Tier.Base, false, false);
+            try
+            {
+                while (true)
+                {
+                    var r = ResolveOnce(kernel, candidates, given, outer);
+                    if (r.method != null) return r;
+                    if (kernel.Allowed < RqlKernel.Tier.Scalars && kernel.NeedsScalars) kernel.Allowed = RqlKernel.Tier.Scalars;
+                    else if (kernel.Allowed < RqlKernel.Tier.All && kernel.NeedsAll) kernel.Allowed = RqlKernel.Tier.All;
+                    else return r;
+                }
+            }
+            finally { kernel.Allowed = before; }
         }
 
         private static (CallableMethod? method, object?[]? args, string why, bool denied) ResolveOnce(RqlKernel kernel, IReadOnlyList<CallableMethod> candidates, object?[] given, object? outer)
@@ -992,10 +1013,10 @@ namespace Rql.Execution
                 }
                 // A key's converter is run neither while a value is only checked nor before every overload without it was tried.
                 bool converted = model.Info(keyType).ReadConversion != null && kernel.KindOf(keyType) != LiteralKind.Engine;
-                bool convert = converted && !probe && (!kernel.ConversionsOff || keyType.IsEnum);
-                if (kernel.ConversionsOff && literal.Count > 0 && ((converted && !keyType.IsEnum) || V.TextExample(keyType) != null || V.IsWideNumber(keyType) || HasNoKeyText(model, keyType)))
+                bool convert = converted && !probe && (kernel.Allowed == RqlKernel.Tier.All || keyType.IsEnum);
+                if (literal.Count > 0 && (((V.TextExample(keyType) != null || V.IsWideNumber(keyType)) && !kernel.Allows(RqlKernel.Tier.Scalars))
+                                          || (((converted && !keyType.IsEnum) || HasNoKeyText(model, keyType)) && !kernel.Allows(RqlKernel.Tier.All))))
                 {
-                    kernel.ConversionSkipped = true;
                     why = $"invalid key '{literal.Keys.First()}' for {TypeModel.FriendlyName(target)}";
                     depth = 1;
                     return false;
@@ -1004,8 +1025,8 @@ namespace Rql.Execution
                 {
                     if (!TryKey(kernel, kv.Key, keyType, out var key, probe, convert, outer) || (key == null && !probe))
                     {
-                        if (converted && probe && !kernel.ConversionsOff) key = kv.Key; // its converter may take it
-                        else { kernel.ConversionSkipped |= converted; why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}"; depth = 1; return false; }
+                        if (converted && probe && kernel.Allows(RqlKernel.Tier.All)) key = kv.Key; // its converter may take it
+                        else { why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}"; depth = 1; return false; }
                     }
                     if (!Convert(kernel, kv.Value, valueType, probe, outer, out var mv, out var w, out var d)) { why = $"'{kv.Key}': {w}"; depth = d + 1; return false; }
                     try { if (map != null) map[key!] = mv; }
@@ -1075,11 +1096,7 @@ namespace Rql.Execution
             var ci = model.Info(concrete);
             // Only plain values: an instanced type's outer reaches factories, not constructors.
             bool byConstructor = kind == LiteralKind.Value && ByConstructor(ci, literal);
-            if (byConstructor && kernel.ConstructorsOff)
-            {
-                kernel.ConstructorSkipped = true;
-                byConstructor = false;
-            }
+            byConstructor = byConstructor && kernel.Allows(RqlKernel.Tier.Scalars);
             // In a probe, whether a factory answers is not known: what its value can be assigned passes as for any factory type,
             // and so does what a constructor takes.
             bool factory = probe && kernel.HasFactory(concrete);
@@ -1226,12 +1243,13 @@ namespace Rql.Execution
                 List<(ConstructorCandidate c, int[] slots)> Taking() =>
                     best.Where(b => b.slots.Select((p, i) => p < 0 || MayTake(kernel, values[i], b.c.Parameters[p].Type)).All(ok => ok)).ToList();
                 // As in overload resolution: the one that takes the values without the later conversions, else with them.
-                bool off = kernel.ConversionsOff;
-                kernel.ConversionsOff = true;
-                List<(ConstructorCandidate c, int[] slots)> fit;
-                try { fit = Taking(); }
-                finally { kernel.ConversionsOff = off; }
-                if (fit.Count == 0 && !off) fit = Taking();
+                var allowed = kernel.Allowed;
+                var fit = new List<(ConstructorCandidate c, int[] slots)>();
+                try
+                {
+                    for (kernel.Allowed = RqlKernel.Tier.Base; fit.Count == 0 && kernel.Allowed <= allowed; kernel.Allowed++) fit = Taking();
+                }
+                finally { kernel.Allowed = allowed; }
                 if (fit.Count != 1)
                 {
                     why = $"the keys fit {best.Count} constructors of {info.ShortName} equally well: {Signatures(kernel.Types, best.Select(b => b.c))}; name the parameters of one";
@@ -1365,7 +1383,8 @@ namespace Rql.Execution
         // Keys of these types came from no text before: an overload that fits without them wins.
         private static bool HasNoKeyText(TypeModel model, Type keyType)
         {
-            var t = Nullable.GetUnderlyingType(keyType) ?? keyType;
+            if (Nullable.GetUnderlyingType(keyType) != null) return true;
+            var t = keyType;
             return t == typeof(bool) || t == typeof(char) || V.IsHalf(t) || (t != typeof(object) && !TypeModel.IsScalarType(t) && model.Info(t).ReadConversion == null);
         }
 
@@ -1381,13 +1400,48 @@ namespace Rql.Execution
             var type = Nullable.GetUnderlyingType(keyType!) ?? keyType!;
             var info = kernel.Types.Info(type);
             if (info.ReadConversion != null) return false; // its converter decided
-            if (info.IsObject && Exec.Running is Exec x && text.IndexOfAny(RefMarks) > 0 && x.Engine.ResolveRef(text, out _, x) is object found && type.IsInstanceOfType(found))
-            {
-                result = found;
-                return true;
-            }
+            if (Exec.Running is Exec x && TryReference(x, text, info, out result)) return true;
             if (Convert(kernel, text, type, probe, outer, out result, out _, out _)) return true;
             return Literal(text) is object literal && Convert(kernel, literal, type, probe, outer, out result, out _, out _);
+        }
+
+        /// <summary>
+        /// The key of a map that a path names (spec §3), found without building anything: a scalar, an object by its <c>$ref</c>, what an
+        /// adapter reads of the text, else the key that is shown as the text.
+        /// </summary>
+        internal static bool FindKey(Exec x, object map, TypeInfo info, object? key, out object? result)
+        {
+            if (Compiler.TryCoerceKey(key, info.KeyType, out result, x.Types))
+            {
+                // A time given with its offset is the same instant as a key in UTC.
+                if (result is DateTime { Kind: DateTimeKind.Local } local && map is IDictionary d && !d.Contains(local)) result = local.ToUniversalTime();
+                return true;
+            }
+            result = null;
+            if (!(key is string text) || TypeModel.IsScalarType(info.KeyType!)) return false;
+            var type = Nullable.GetUnderlyingType(info.KeyType!) ?? info.KeyType!;
+            var ki = x.Types.Info(type);
+            if (ki.ReadConversion != null) return false; // its converter decided
+            if (TryReference(x, text, ki, out result)) return true;
+            if (ki.CoerceAdapters.Length > 0 && Convert(x.Types.ReadKernel, text, type, probe: false, null, out result, out _, out _)) return true;
+            result = null;
+            var encoder = new Encoder(x);
+            foreach (MapEntry e in V.EnumerateMap(map, info)!)
+            {
+                x.ReadTick();
+                if (e.Key == null || encoder.KeyText(e.Key) != text) continue;
+                result = e.Key;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryReference(Exec x, string text, TypeInfo type, out object? result)
+        {
+            result = type.IsObject && text.IndexOfAny(RefMarks) > 0 ? x.Engine.ResolveRef(text, out _, x) : null;
+            if (type.Type.IsInstanceOfType(result)) return true;
+            result = null;
+            return false;
         }
 
         private static readonly char[] RefMarks = { '#', '@' };
@@ -1410,11 +1464,7 @@ namespace Rql.Execution
             result = null;
             depth = 0;
             why = "expected " + (Content.IsText(target) ? "a text" : kernel.Types.FriendlyNameOf(target));
-            if (kernel.ConversionsOff)
-            {
-                kernel.ConversionSkipped = true;
-                return false;
-            }
+            if (!kernel.Allows(RqlKernel.Tier.All)) return false;
             if (Content.IsText(target))
             {
                 if (!V.IsString(v)) return false;
@@ -1437,14 +1487,25 @@ namespace Rql.Execution
         /// <summary>An integer as <paramref name="target"/> by its exact value, never through a double.</summary>
         private static bool Integer(BigInteger v, Type target, out object? result, out string why)
         {
+            why = "";
+            if (V.TryInteger(v, target, out result)) return true;
+            why = "out of range for " + TypeModel.FriendlyName(target);
+            return false;
+        }
+
+        /// <summary>A literal with more digits than its double: whether it is a value of a decimal or an integer type; null: its double says it.</summary>
+        internal static bool? FromDigits(string digits, Type target, out object? result, out string why)
+        {
             result = null;
             why = "";
-            try
+            if (target == typeof(decimal))
             {
-                result = V.FromInteger(v, target);
+                if (!decimal.TryParse(digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var m)) { why = "out of range for decimal"; return false; }
+                result = m;
                 return true;
             }
-            catch (OverflowException) { why = "out of range for " + TypeModel.FriendlyName(target); return false; }
+            if (target == typeof(double) || target == typeof(float) || V.IsHalf(target) || !BigInteger.TryParse(digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var n)) return null;
+            return Integer(n, target, out result, out why);
         }
 
         /// <summary>Stands for the object a probed literal would build (nothing is constructed), so its nested values have an outer.</summary>
@@ -1454,16 +1515,15 @@ namespace Rql.Execution
         /// A literal through the converter of its type or member (spec §13 "Serializer attributes"), which is the author's code: a
         /// probe does not run it, and overload resolution asks for it only when nothing else fits.
         /// </summary>
-        private static bool ReadJson(RqlKernel kernel, JsonConversion conversion, object? v, Type target, bool probe, out object? result, out string why)
+        private static bool ReadJson(RqlKernel kernel, JsonConversion conversion, object? v, Type target, bool probe, out object? result, out string why, bool nullable = false)
         {
             result = null;
-            if (kernel.ConversionsOff && (probe || !target.IsEnum))
+            if ((probe || !target.IsEnum) && !kernel.Allows(RqlKernel.Tier.All))
             {
-                kernel.ConversionSkipped = true;
                 why = "expected " + TypeModel.FriendlyName(target);
                 return false;
             }
-            return probe ? JsonForm.TryOf(kernel.Types, v, true, out _, out why) : conversion.TryRead(kernel.Types, v, target, out result, out why);
+            return probe ? JsonForm.TryOf(kernel.Types, v, true, out _, out why) : conversion.TryRead(kernel.Types, v, target, nullable, out result, out why);
         }
 
         /// <summary>What an enum takes whose converter writes other texts than its names; null: its names.</summary>
@@ -1474,12 +1534,7 @@ namespace Rql.Execution
         /// A number without an entry is a value of its enum as well (spec §8), which results show as that number, where no converter
         /// decides what numbers mean; an overload or constructor that takes it without this wins.
         /// </summary>
-        private static bool Unnamed(RqlKernel kernel)
-        {
-            if (!kernel.ConversionsOff) return true;
-            kernel.ConversionSkipped = true;
-            return false;
-        }
+        private static bool Unnamed(RqlKernel kernel) => kernel.Allows(RqlKernel.Tier.All);
 
         // A number its converter read and would write as a number too, as results show it.
         private static bool WrittenAsNumber(JsonConversion conversion, TypeModel model, object value)
@@ -1488,7 +1543,7 @@ namespace Rql.Execution
             catch (RqlException) { return false; }
         }
 
-        private static bool IsLiteral(object? v) => v is string || v is bool || v is double || v is ObjectValue || v is List<object?> || v is decimal || ((v is long || v is ulong || v is BigInteger) && V.Exact(v) != null);
+        private static bool IsLiteral(object? v) => v is string || v is bool || v is double || v is ObjectValue || v is List<object?> || ((v is long || v is ulong) && V.Exact(v) != null);
 
         /// <param name="conversion">The converter of the member the value is for; null: that of the target type, if any.</param>
         private static bool Convert(RqlKernel kernel, object? v, Type target, bool probe, object? outer, out object? result, out string why, out int depth, JsonConversion? conversion = null)
@@ -1561,7 +1616,8 @@ namespace Rql.Execution
             if (conversion == null || model.Info(target).IdentityAdapters.Length > 0) conversion = model.Info(target).ReadConversion;
             if (conversion != null && kernel.KindOf(target) != LiteralKind.Engine)
             {
-                bool read = ReadJson(kernel, conversion, v, target, probe, out result, out why);
+                bool read = ReadJson(kernel, conversion, v, target, probe, out result, out why, under != null);
+                if (read && result == null && !probe) return true; // a converter of T? made null
                 if (!target.IsEnum || (probe && read)) return read;
                 if (read && (Enum.IsDefined(target, result!) || target.IsDefined(typeof(FlagsAttribute), false) || (WrittenAsNumber(conversion, model, result!) && Unnamed(kernel)))) return true;
                 result = null;
@@ -1586,14 +1642,10 @@ namespace Rql.Execution
                     why = EnumTexts(model, target) ?? EnumNames.Expected(target);
                     return false;
                 }
-                if (V.Integer(v) is BigInteger n)
+                if (V.Integer(v) is BigInteger n && V.TryInteger(n, target, out var number) && (Enum.IsDefined(target, number!) || (conversion == null && Unnamed(kernel))))
                 {
-                    try
-                    {
-                        var e = Enum.ToObject(target, V.FromInteger(n, Enum.GetUnderlyingType(target)));
-                        if (Enum.IsDefined(target, e) || (conversion == null && Unnamed(kernel))) { result = e; return true; }
-                    }
-                    catch (OverflowException) { } // no value has it
+                    result = number;
+                    return true;
                 }
                 why = EnumTexts(model, target) ?? EnumNames.Expected(target);
                 return false;
@@ -1601,14 +1653,15 @@ namespace Rql.Execution
 
             if (V.IsNumericType(target))
             {
+                if (target == typeof(decimal) && v is decimal) { result = v; return true; }
+                if (PlanCodec.DigitsOf(v) is string digits && FromDigits(digits, target, out result, out why) is bool exactly) return exactly;
                 if (!V.TryNumber(v, out var d)) { why = "expected a number"; return false; }
                 if (V.Exact(v) is BigInteger exact) return Integer(exact, target, out result, out why);
                 var code = Type.GetTypeCode(target);
-                bool integral = code != TypeCode.Single && code != TypeCode.Double && code != TypeCode.Decimal;
-                if (integral && Math.Floor(d) != d) { why = "expected an integer"; return false; }
+                if (V.IsIntegral(target) && Math.Floor(d) != d) { why = "expected an integer"; return false; }
                 try
                 {
-                    result = code == TypeCode.Decimal && v is decimal ? v : code == TypeCode.Single ? float.IsInfinity((float)d) && !double.IsInfinity(d) ? throw new OverflowException() : (float)d : System.Convert.ChangeType(d, target, CultureInfo.InvariantCulture);
+                    result = code == TypeCode.Single ? float.IsInfinity((float)d) && !double.IsInfinity(d) ? throw new OverflowException() : (float)d : System.Convert.ChangeType(d, target, CultureInfo.InvariantCulture);
                     return true;
                 }
                 catch (OverflowException) { why = "out of range for " + TypeModel.FriendlyName(target); return false; }
@@ -1616,9 +1669,8 @@ namespace Rql.Execution
 
             // Forms that were no value of these types before: an overload or constructor that takes the value as it is wins.
             bool text = V.IsString(v) && V.TextExample(target) != null;
-            if (kernel.ConversionsOff && (text || V.IsWideNumber(target)))
+            if ((text || V.IsWideNumber(target)) && !kernel.Allows(RqlKernel.Tier.Scalars))
             {
-                kernel.ConversionSkipped = true;
                 why = $"expected {TypeModel.FriendlyName(target)}";
                 return false;
             }
@@ -1626,6 +1678,7 @@ namespace Rql.Execution
             {
                 if (V.IsString(v) && BigInteger.TryParse(V.AsString(v), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed) && !V.IsHalf(target))
                     return Integer(parsed, target, out result, out why);
+                if (PlanCodec.DigitsOf(v) is string digits && FromDigits(digits, target, out result, out why) is bool exactly) return exactly;
                 if (!V.TryNumber(v, out var d)) { why = V.IsHalf(target) ? "expected a number" : "expected an integer (or its digits as text)"; return false; }
                 if (V.IsHalf(target))
                 {

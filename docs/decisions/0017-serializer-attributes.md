@@ -26,7 +26,8 @@ A type with `[JsonConverter]` was built and shown member by member: a `Money` it
 5. **Whole values against paths.** Attributes describe JSON, so they rule literals, arguments and values shown in full. A path names a member
    of a live object: hiding a game's field from `rql-mutate` because its save file skips it would take away what RQL is for.
    So `set` of an ignored member by path is allowed, and a member's own converter is not used by paths in either direction.
-6. **Overloads never run converters while checking**, and take one only when nothing else fits: no call changes its meaning.
+6. **Overloads never run converters while checking**, and take one only when nothing else fits, dates and constructors included (ADR-0018):
+   no call changes its meaning, except that a type with a converter is no longer built member by member.
 7. **Enums keep their names.** `[JsonConverter(typeof(JsonStringEnumConverter))]` is common; `"Plain.Slow"`, `"slow"` and host aliases must go on working.
    The converter is asked first because its numbers may mean other entries.
 8. `[NonSerialized]` hides a field (Unity's rule for its objects, and ReflectorNet's). `[IgnoreDataMember]` is treated as

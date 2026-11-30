@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 using Rql.Execution;
 using Xunit;
 using static Rql.Tests.Shown;
@@ -207,12 +208,55 @@ namespace Rql.Tests
             Assert.Equal(new[] { Int128.MaxValue, Int128.MinValue }, v);
             Assert.False(e.TryEvaluateValue(big, typeof(decimal), out _, out error));
             Assert.Equal("out of range for decimal", error);
-            Assert.Equal("5", Json(e.TryEvaluateValue("{V: 0.1234567890123456789}", typeof(Holder2), out v, out _) && ((Holder2)v!).V is decimal ? System.Text.Json.Nodes.JsonValue.Create(5) : null));
         }
 
-        public class Holder2 { public object? V { get; set; } }
+        public class Anything { public object? V { get; set; } [RqlCallable] public string Take(object? v) => v!.GetType().Name; [RqlCallable] public string Wide(BigInteger v) => "wide"; [RqlCallable] public string Wide(double v) => "double"; }
+
+        // The digits are for where they are written to: hosts, adapters and the rest of the language see the number they always saw.
+        [Fact]
+        public void DigitsChangeNothingElse()
+        {
+            var o = new Anything();
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            e.AddSource("o", () => o);
+            e.AddFunction("host.type", a => a[0] is List<object?> l ? "[" + string.Join(",", l.Select(i => i!.GetType().Name)) + "]" : a[0]!.GetType().Name);
+            foreach (var text in new[] { "0.30000000000000004", "-10.100000000000001", "9007199254740992", "100000000000000000000", "2.0000000000000000" })
+            {
+                Assert.Equal((text, "\"Double\" \"[Double]\""), (text, string.Join(" ", e.Execute($"o | select a = host.type({text}) b = host.type([{text}])").Rows![0].Select(Json))));
+                Assert.Equal((text, "Double"), (text, (string?)Run(e, $"o | call Take({text})").Rows![0][2]));
+                foreach (var (value, type) in new[] { ($"{{V: {text}}}", typeof(Anything)), ($"[{text}]", typeof(object[])), (text, typeof(object)) })
+                {
+                    Assert.True(e.TryEvaluateValue(value, type, out var v, out _));
+                    Assert.IsType<double>(v is Anything a ? a.V : v is object[] l ? l[0] : v);
+                }
+            }
+            Assert.Equal("double", (string?)Run(e, "o | call Wide(100000000000000000000)").Rows![0][2]); // as before: the wide type only where nothing else fits
+            Assert.Equal("[1,5,2] [1,5,2] 2", string.Join(" ", e.Execute("o | select a = insert([1, 2], 1.0000000000000000, 5) b = insert([1, 2], 1, 5) c = [1, 2][1.0000000000000000]").Rows![0].Select(Json)));
+            Assert.True(e.Execute("o | first 2.0000000000000000").Ok);
+        }
 
         public struct Point { public int X { get; init; } public int Y { get; set; } }
+        public class SetOnly { private int _x; public int X { init => _x = value; } public int Read() => _x; }
+
+        [Fact]
+        public void AnInitOnlyPropertyWithoutAGetterIsSetByLiterals()
+        {
+            Assert.True(new RqlEngine().TryEvaluateValue("{X: 5}", typeof(SetOnly), out var v, out var error), error);
+            Assert.Equal(5, ((SetOnly)v!).Read());
+        }
+
+        public class Picky { private Node? _target; public Picky(Node n) { _target = n; } public Node? Target { get => _target; set => _target = value?.Gone == true ? throw new InvalidOperationException("gone") : value; } public int Fails { get => 0; set => throw new InvalidOperationException("no"); } }
+
+        // A setter that refuses the destroyed object it held gets the null it reads as.
+        [Fact]
+        public void RollbackOfADestroyedValue()
+        {
+            var e = Engine(new Owner());
+            e.AddSource("p", () => new Picky(new Node { Gone = true }));
+            Assert.Contains("1 earlier write(s) were rolled back", Run(e, "p | set Target = null, Fails = 1").Diagnostics[0].Message);
+        }
+
         public class Own { public int Id { get; set; } public int N { get; set; } }
         private sealed class Owns : RqlTypeAdapter<Own> { protected override void Members(MemberTable<Own> m) => m.Identity("Id"); public override LiteralKind? LiteralKindOf(Type type) => LiteralKind.Value; }
         public readonly record struct Pair(int A, int B);

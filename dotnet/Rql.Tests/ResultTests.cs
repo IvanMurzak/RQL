@@ -148,6 +148,74 @@ namespace Rql.Tests
             object nested = 1;
             for (int i = 0; i < 12; i++) nested = Enumerable.Repeat(nested, 10).ToArray(); // 10^12 values
             Assert.InRange(Text(Engine(), new Holder { V = nested }).Length, 1_000, 600_000);
+            // What is short still counts: references, empty JSON and memory, the names of a converter's object.
+            var self = new Holder();
+            self.V = Enumerable.Repeat(self, 60_000).ToArray();
+            var flat = System.Text.Json.JsonDocument.Parse("[" + string.Join(",", Enumerable.Repeat("{}", 90_000)) + "]");
+            foreach (var v in new object[] { Enumerable.Range(0, 50_000).Select(i => new Kept { Number = i }).ToArray(), self.V, flat, Enumerable.Repeat(new Memory<int>(), 90_000).ToArray() })
+                Assert.InRange(Text(Engine(), new Holder { V = v }).Length, 30, 20_000);
+            var q = Engine();
+            q.AddSource("w", () => new Holder { V = new Wordy() });
+            Assert.InRange(Json(q.Execute("w | select V").Rows![0][0]).Length, 10_000, 200_000);
+            Assert.InRange(Json(q.Present(new Wordy()).Value).Length, 10_000, 200_000);
+        }
+
+        [System.Text.Json.Serialization.JsonConverter(typeof(WordyConverter))] public class Wordy { }
+        public class WordyConverter : System.Text.Json.Serialization.JsonConverter<Wordy>
+        {
+            public override Wordy Read(ref System.Text.Json.Utf8JsonReader reader, Type type, System.Text.Json.JsonSerializerOptions options) => new Wordy();
+            public override void Write(System.Text.Json.Utf8JsonWriter writer, Wordy value, System.Text.Json.JsonSerializerOptions options)
+            {
+                writer.WriteStartObject();
+                for (int i = 0; i < 200_000; i++) writer.WriteNumber("k" + i, i);
+                writer.WriteEndObject();
+            }
+        }
+
+        // The search for references has a time of its own: it neither holds the result up nor takes the time its sequences may be read for.
+        [Fact]
+        public void TheSearchIsBounded()
+        {
+            static IEnumerable<object> Slow() { while (true) { System.Threading.Thread.Sleep(2); yield return new Holder(); } }
+            var sequences = Engine();
+            sequences.AddSource("s", () => new Holder { V = Slow() });
+            sequences.AddSource("t", () => Slow());
+            int asked = 0;
+            var lookup = Engine(null, (_, _) => { asked++; System.Threading.Thread.Sleep(5); return null; });
+            foreach (var e in new[] { sequences, lookup })
+            {
+                e.Defaults.TimeoutMs = 1000;
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                var shown = Json(e.Present(new Holder { V = Sword(), }).Items![0]);
+                Assert.Equal($"{{\"V\":{SwordText}}}", shown);
+                Assert.Equal(300, e.Present(Enumerable.Range(0, 300).Select(i => new Item { Id = i })).Items!.Count);
+                Assert.EndsWith("99]}", Json(e.Present(new { A = Sword(), B = Enumerable.Range(0, 100).Where(_ => true) }).Items![0]));
+                Assert.True(watch.ElapsedMilliseconds < 3000, watch.ElapsedMilliseconds.ToString());
+            }
+            Assert.InRange(asked, 3, 100);
+        }
+
+        // Two objects with one reference: ref() gives back one of them, so only that one is shown by it.
+        [Fact]
+        public void AReferenceToAnotherObjectIsNoReference()
+        {
+            var (first, second) = (Sword(), Sword());
+            var e = Engine(new Root { All = { first, second } });
+            Assert.True(e.TryEvaluateValue("ref(\"Item#7\")", typeof(Item), out var found, out _));
+            foreach (var v in new[] { first, second }) Assert.Equal(ReferenceEquals(v, found), Text(e, new Holder { V = v }).Contains("$ref"));
+            foreach (var v in new[] { second, first }) Assert.Equal(ReferenceEquals(v, found), Text(e, v).Contains("$ref"));
+            Assert.Single(Text(e, new Holder { V = new[] { first, second, first, second } }).Split("$ref").Skip(2)); // in one result
+        }
+
+        [Fact]
+        public void ADestroyedValueIsNullAtTheTopToo()
+        {
+            foreach (var v in new object[] { new Living { N = -1 }, new Wordy() })
+            {
+                var e = Engine();
+                e.IsAlive = o => !(o is Wordy);
+                Assert.Equal((true, "null"), (e.Present(v).HasValue, Json(e.Present(v).Value)));
+            }
         }
     }
 }

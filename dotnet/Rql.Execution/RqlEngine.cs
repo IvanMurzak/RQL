@@ -732,6 +732,7 @@ namespace Rql.Execution
             var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(new LitExpr(null), Array.Empty<Stage>()));
             using var running = x.Run();
             var enc = new Encoder(x, expand);
+            value = Types.Live(value);
             var info = value == null ? null : Types.Info(value.GetType());
             if (info != null && (info.IsContent || info.WriteConversion != null))
             {
@@ -757,7 +758,7 @@ namespace Rql.Execution
             try
             {
                 if (!(StableIdOf(o, info) is string id)) return false;
-                return ResolveStableRef == null ? walk.Reaches(o) : ReferenceEquals(ResolveStableRef(info.ShortName, id), o);
+                return walk.GivesBack(o, info, id);
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; } // a source or the host's lookup failed: the data says more
         }
@@ -772,7 +773,7 @@ namespace Rql.Execution
         }
 
         /// <summary>The "#id" part of a stable reference: adapter identity first, then the id member; null = none.</summary>
-        private static string? StableIdOf(object o, TypeInfo info)
+        internal static string? StableIdOf(object o, TypeInfo info)
         {
             foreach (var a in info.IdentityAdapters)
             {
@@ -1029,29 +1030,63 @@ namespace Rql.Execution
     }
 
     /// <summary>
-    /// What ref() can find, walked only as far as a result asks and only once for it (spec §6 "Results"), within the time the result
-    /// may read for. An object not found by then counts as one ref() does not give back: its data is shown.
+    /// What ref() gives back for the references of one result (spec §6 "Results"): the host's lookup, or one walk of the sources, only as
+    /// far as a result asks and only once for it. Within a time of its own, a part of the result's: an object not answered by then counts as one
+    /// ref() does not give back, and its data is shown.
     /// </summary>
     internal sealed class SourceWalk
     {
-        private readonly Exec _x;
-        private readonly HashSet<object> _found = new HashSet<object>(RefEq.Instance);
+        private readonly Exec _x, _own;
+        private readonly Dictionary<string, List<(object o, TypeInfo info)>> _found = new Dictionary<string, List<(object o, TypeInfo info)>>(StringComparer.Ordinal);
         private IEnumerator<(object o, TypeInfo info)>? _rest;
         private bool _ended;
+        private long _left;
 
-        public SourceWalk(Exec x) { _x = x; }
-
-        public bool Reaches(object o)
+        public SourceWalk(Exec x)
         {
-            if (_found.Contains(o)) return true;
+            _x = x;
+            _own = new Exec(x.Engine, new Budgets(), x.Options, x.Plan);
+            _left = Exec.Ticks(x.TimeoutMs) / 10;
+        }
+
+        public bool GivesBack(object o, TypeInfo info, string id)
+        {
+            if (_left <= 0) return false;
+            // What it takes is not taken from reading the result's own sequences.
+            long began = System.Diagnostics.Stopwatch.GetTimestamp();
+            _own.ReadUntil(began + _left);
+            using var running = _own.Run();
+            try
+            {
+                return _x.Engine.ResolveStableRef is Func<string, string, object?> lookup ? ReferenceEquals(lookup(info.ShortName, id), o) : Walk(o, info, id);
+            }
+            finally
+            {
+                long spent = System.Diagnostics.Stopwatch.GetTimestamp() - began;
+                _left -= spent;
+                _x.ReadLater(spent);
+            }
+        }
+
+        private bool Walk(object o, TypeInfo info, string id)
+        {
+            // The first object of the type with that id is the one ref() finds.
+            if (_found.TryGetValue(id, out var known))
+                foreach (var f in known)
+                    if (f.info.IsA(info.ShortName)) return ReferenceEquals(f.o, o);
             if (_ended) return false;
+            _ended = true; // also when the walk throws or its time is up: what is not found by now never is
             _rest ??= _x.Engine.ReachableFromSources(null).GetEnumerator();
-            _ended = true; // also when the walk throws
-            for (int n = 0; (n & 15) != 0 || !_x.ReadTimeUp; n++)
+            for (int n = 0; (n & 15) != 0 || !_own.ReadTimeUp; n++)
             {
                 if (!_rest.MoveNext()) return false;
-                _found.Add(_rest.Current.o);
-                if (ReferenceEquals(_rest.Current.o, o)) { _ended = false; return true; }
+                var at = _rest.Current;
+                if (!(RqlEngine.StableIdOf(at.o, at.info) is string found)) continue;
+                if (!_found.TryGetValue(found, out var same)) _found[found] = same = new List<(object o, TypeInfo info)>();
+                same.Add(at);
+                if (found != id || !at.info.IsA(info.ShortName)) continue;
+                _ended = false;
+                return ReferenceEquals(at.o, o);
             }
             return false;
         }
@@ -1115,7 +1150,14 @@ namespace Rql.Execution
         }
 
         // In the clock's own ticks: it is read every few elements.
-        private long Deadline() => Stopwatch.GetTimestamp() + (long)(TimeoutMs * (Stopwatch.Frequency / 1000.0));
+        private long Deadline() => Stopwatch.GetTimestamp() + Ticks(TimeoutMs);
+
+        internal static long Ticks(int ms) => (long)(ms * (Stopwatch.Frequency / 1000.0));
+
+        internal void ReadUntil(long deadline) => _readDeadline = deadline;
+
+        /// <summary>Time spent on something else does not count.</summary>
+        internal void ReadLater(long ticks) => _readDeadline += ticks;
 
         /// <summary>Whether the time for reading collections is up (the query's, or the output's once it began).</summary>
         public bool ReadTimeUp => Stopwatch.GetTimestamp() > _readDeadline;
@@ -1288,7 +1330,12 @@ namespace Rql.Execution
 
         public PathNode Member(string name) => new PathNode(this, "." + name);
         public PathNode At(long i) => new PathNode(this, "[" + i.ToString(CultureInfo.InvariantCulture) + "]");
-        public PathNode Key(object? key) => new PathNode(this, "[" + ((key as string ?? V.ScalarText(key) ?? (key == null || TypeModel.IsScalarType(key.GetType()) || Exec.Running == null ? null : Encoder.KeyOf(Exec.Running.Types, key))) is string s ? "\"" + s.Replace("\"", "\\\"") + "\"" : Convert.ToString(key, CultureInfo.InvariantCulture)) + "]");
+        public PathNode Key(object? key)
+        {
+            var text = key as string ?? V.ScalarText(key);
+            if (text == null && key != null && !TypeModel.IsScalarType(key.GetType()) && Exec.Running is Exec x) text = Encoder.KeyOf(x.Types, key);
+            return new PathNode(this, "[" + (text != null ? "\"" + text.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : Convert.ToString(key, CultureInfo.InvariantCulture)) + "]");
+        }
 
         public override string ToString()
         {

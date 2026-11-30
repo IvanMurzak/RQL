@@ -33,6 +33,29 @@ namespace Rql.Execution
             }
         }
 
+        /// <summary>A JSON value of System.Text.Json, other than its list and map (JsonArray, JsonObject).</summary>
+        public static bool IsJsonValue(object? v) => v is JsonElement || v is JsonDocument || v is JsonValue;
+
+        /// <summary>A JSON text, number, bool or null as that value; false for other JSON and every other value.</summary>
+        public static bool TryPlain(object? v, out object? plain)
+        {
+            plain = null;
+            try
+            {
+                if (v == null || !TryJson(v, out var json) || json.ValueKind == JsonValueKind.Object || json.ValueKind == JsonValueKind.Array || json.ValueKind == JsonValueKind.Undefined) return false;
+                plain = JsonForm.Literal(json);
+                return true;
+            }
+            catch (Exception ex) when (V.Host(ex)) { return false; } // a disposed document
+        }
+
+        /// <summary>Whether two JSON values are the same JSON; null: one cannot be read.</summary>
+        public static bool? Same(object a, object b)
+        {
+            try { return TryJson(a, out var x) && TryJson(b, out var y) && JsonNode.DeepEquals(JsonNode.Parse(x.GetRawText()), JsonNode.Parse(y.GetRawText())); }
+            catch (Exception ex) when (V.Host(ex)) { return null; }
+        }
+
         /// <summary>At most <paramref name="max"/> characters of a text buffer, "…" marking the rest; null for every other value.</summary>
         public static string? TextOf(object v, int max)
         {

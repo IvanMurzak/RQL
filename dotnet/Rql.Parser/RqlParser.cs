@@ -627,16 +627,6 @@ namespace Rql
             return left;
         }
 
-        private static object? Negate(object? v) => v switch
-        {
-            double d => -d,
-            long l => -l,
-            ulong u => -(System.Numerics.BigInteger)u,
-            decimal m => -m,
-            System.Numerics.BigInteger n => -n,
-            _ => null,
-        };
-
         private Expr ParseUnary()
         {
             int start = Peek().Start;
@@ -647,7 +637,7 @@ namespace Rql
                 Expr inner;
                 try { inner = ParseUnary(); }
                 finally { _nesting--; }
-                if (inner is LitExpr l && Negate(l.Value) is object negative) return At(new LitExpr(negative), start, PrevEnd);
+                if (inner is LitExpr l && PlanCodec.Negate(l.Value) is object negative) return At(new LitExpr(negative), start, PrevEnd);
                 return At(new OpExpr("neg", new[] { inner }), start, PrevEnd);
             }
             return ParsePostfix();

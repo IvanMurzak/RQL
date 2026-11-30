@@ -349,7 +349,7 @@ namespace Rql.Execution
 
         private static object? MapLookupRaw(Exec x, object map, TypeInfo info, object? key, MemberSite? site)
         {
-            if (!Coerce.TryKey(x.Kernel, key, info.KeyType, out var k))
+            if (!Coerce.FindKey(x, map, info, key, out var k))
             {
                 if (site != null) site.Misses++;
                 return Missing.Value;
@@ -391,21 +391,18 @@ namespace Rql.Execution
             keyType = Nullable.GetUnderlyingType(keyType) ?? keyType;
             // An integer by its own value (spec §1.1), from a number or the digits a map's keys are shown as.
             if (!keyType.IsEnum && (V.IsNumericType(keyType) || V.IsWideNumber(keyType)) && !V.IsHalf(keyType)
-                && (key is string digits ? BigInteger.TryParse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed) ? parsed : (BigInteger?)null : V.Integer(key)) is BigInteger whole)
-            {
-                try { result = V.FromInteger(whole, keyType); return true; }
-                catch (OverflowException) { return false; }
-            }
+                && ((key as string ?? PlanCodec.DigitsOf(key)) is string digits ? BigInteger.TryParse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed) ? parsed : (BigInteger?)null : V.Integer(key)) is BigInteger whole)
+                return V.TryInteger(whole, keyType, out result);
             if (keyType.IsEnum && V.IsNumber(key))
             {
-                if (!(V.Integer(key) is BigInteger value)) return false;
-                try { result = Enum.ToObject(keyType, V.FromInteger(value, Enum.GetUnderlyingType(keyType))); return true; }
-                catch (OverflowException) { return false; }
+                if (model.Info(keyType).EntriesByText is { } shown && shown.TryGetValue(ToText(key), out result)) return true;
+                return V.Integer(key) is BigInteger value && V.TryInteger(value, keyType, out result);
             }
+            if (PlanCodec.DigitsOf(key) is string written && keyType == typeof(decimal)) return Coerce.FromDigits(written, keyType, out result, out _) == true;
             if (key is double d)
             {
-                if (IsIntegral(keyType)) return false; // 1.5 is no key of an integer
-                try { result = Convert.ChangeType(d, keyType, CultureInfo.InvariantCulture); return true; }
+                if (V.IsIntegral(keyType)) return false; // 1.5 is no key of an integer
+                try { result = V.IsHalf(keyType) ? V.ToHalf(d) : Convert.ChangeType(d, keyType, CultureInfo.InvariantCulture); return true; }
                 catch { return false; }
             }
             if (key is string s)
@@ -416,17 +413,15 @@ namespace Rql.Execution
                 if (keyType.IsEnum && convert && model.Info(keyType).EntriesByText is { } entries && entries.TryGetValue(s, out result)) return true;
                 if (keyType.IsEnum && EnumNames.Resolve(keyType, s, model.AliasesOf(keyType), out result, out _) == EnumNames.Outcome.Found) return true;
                 if (keyType == typeof(decimal) && decimal.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var money)) { result = money; return true; }
-                if ((V.IsNumericType(keyType) || V.IsHalf(keyType)) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var dv) && (Math.Floor(dv) == dv || !IsIntegral(keyType)))
+                if ((V.IsNumericType(keyType) || V.IsHalf(keyType)) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var dv) && (Math.Floor(dv) == dv || !V.IsIntegral(keyType)))
                 {
                     try { result = V.IsHalf(keyType) ? V.ToHalf(dv) : Convert.ChangeType(dv, keyType, CultureInfo.InvariantCulture); return true; } catch { return false; }
                 }
                 // The text a converter writes the key as.
-                if (convert && model.Info(keyType).ReadConversion is JsonConversion c) return c.TryRead(model, s, keyType, out result, out _) && result != null;
+                if (convert && model.Info(keyType).ReadConversion is JsonConversion c) return c.TryRead(model, s, keyType, nullable: false, out result, out _) && result != null;
             }
             return false;
         }
-
-        private static bool IsIntegral(Type t) => !t.IsEnum && V.IsNumericType(t) && t != typeof(double) && t != typeof(float) && t != typeof(decimal);
 
         internal static object? IndexAt(Exec x, object? v, long idx) => x.Types.Live(IndexAtRaw(v, idx));
 
@@ -620,9 +615,7 @@ namespace Rql.Execution
                         if (v == null) return Missing.Value;
                         if (V.IsAbsent(v)) return v;
                         var info = x.Types.Info(v.GetType());
-                        if (info.IsMap) return MapLookup(x, v, info, k is double || k is string ? k
-                            : !(V.ScalarText(k) is string text) ? Convert.ToString(k, CultureInfo.InvariantCulture)
-                            : info.KeyType != null && info.KeyType.IsInstanceOfType(k) ? k : text, null);
+                        if (info.IsMap) return MapLookup(x, v, info, k is double || k is string || info.KeyType?.IsInstanceOfType(k) == true ? k : ToText(k), null);
                         if (V.TryNumber(k, out var d) && Math.Floor(d) == d) return IndexAt(x, v, (long)d);
                         if (k is string s) return Member(x, v, new MemberSite(s, null));
                         return Missing.Value;
@@ -651,6 +644,20 @@ namespace Rql.Execution
 
         private static bool? Equal(TypeModel? model, RqlKernel? kernel, object? a, object? b, int depth = 0)
         {
+            var r = EqualCore(model, kernel, a, b, depth);
+            return r == null && (Content.IsJsonValue(a) || Content.IsJsonValue(b)) ? JsonEqual(model, kernel, a, b, depth) : r;
+        }
+
+        // JSON by its content (spec §6): a text, number or bool as that, objects and lists as JSON.
+        private static bool? JsonEqual(TypeModel? model, RqlKernel? kernel, object? a, object? b, int depth)
+        {
+            bool pa = Content.TryPlain(a, out var x), pb = Content.TryPlain(b, out var y);
+            if (pa || pb) return EqualCore(model, kernel, pa ? x : a, pb ? y : b, depth);
+            return Content.IsJsonValue(a) && Content.IsJsonValue(b) ? Content.Same(a!, b!) : (bool?)null;
+        }
+
+        private static bool? EqualCore(TypeModel? model, RqlKernel? kernel, object? a, object? b, int depth)
+        {
             if (V.IsAbsent(a) || V.IsAbsent(b)) return null;
             if (a == null || b == null) return a == null && b == null;
             if (model != null && (model.Caps & AdapterCaps.Equality) != 0 && AdapterEqual(model, kernel!, a, b) is bool adapted) return adapted;
@@ -674,6 +681,7 @@ namespace Rql.Execution
             var tb = b.GetType();
             if (ta == tb && TypeModel.IsScalarType(ta)) return V.ScalarEquals(a, b); // also classes: Uri, Version
             if (V.IsString(b)) return TextEqual(a, V.AsString(b));
+            if (Content.IsJsonValue(a) || Content.IsJsonValue(b)) return null; // JsonEqual
             if (ta.IsValueType || tb.IsValueType)
             {
                 // Structs of one type compare member by member (spec §4.1).
@@ -682,7 +690,7 @@ namespace Rql.Execution
                 return info != null && info.IsStruct ? StructEqual(model!, kernel, info, a, b, depth) : null;
             }
             if (la || lb || TypeModel.Get(ta).IsMap || TypeModel.Get(tb).IsMap) return null;
-            return ReferenceEquals(a, b);
+            return ReferenceEquals(a, b) || (ta == tb && model?.Info(ta).WriteConversion != null && a.Equals(b)); // its members say nothing (§13)
         }
 
         /// <summary>A text scalar equals the text that stands for its value (spec §4.1); unknown for other values.</summary>
@@ -789,6 +797,8 @@ namespace Rql.Execution
             if (other is string s) return TryParseEnum(model, e.GetType(), s, out var ev) && e.Equals(ev);
             if (V.TryNumber(other, out var d))
             {
+                // The number it is shown as (spec §13).
+                if (model?.Info(e.GetType()).EntriesByText is { } entries && entries.TryGetValue(ToText(other), out var shown)) return e.Equals(shown);
                 var number = Convert.ChangeType(e, Enum.GetUnderlyingType(e.GetType()), CultureInfo.InvariantCulture);
                 return V.TryNumber(number, out var n) && n == d && V.ExactOrder(number, other, d) == 0;
             }
@@ -802,6 +812,14 @@ namespace Rql.Execution
         internal static int? Compare(RqlKernel kernel, object? a, object? b) => Compare(kernel.Types, kernel, a, b);
 
         private static int? Compare(TypeModel? model, RqlKernel? kernel, object? a, object? b)
+        {
+            var r = CompareCore(model, kernel, a, b);
+            if (r != null || !(Content.IsJsonValue(a) || Content.IsJsonValue(b))) return r;
+            bool pa = Content.TryPlain(a, out var x), pb = Content.TryPlain(b, out var y);
+            return pa || pb ? CompareCore(model, kernel, pa ? x : a, pb ? y : b) : null;
+        }
+
+        private static int? CompareCore(TypeModel? model, RqlKernel? kernel, object? a, object? b)
         {
             if (a == null || b == null || V.IsAbsent(a) || V.IsAbsent(b)) return null;
             if (model != null && (model.Caps & AdapterCaps.Ordering) != 0 && AdapterCompare(model, kernel!, a, b) is int adapted) return adapted;
@@ -834,14 +852,7 @@ namespace Rql.Execution
         private static bool TryParseEnum(TypeModel? model, Type t, string s, out object? value)
         {
             if (model == null) return EnumNames.Resolve(t, s, null, out value, out _) == EnumNames.Outcome.Found;
-            // Compared once per item: resolved once per text (the engine's aliases and converters belong to the model).
-            if (!model.TryEnumText(t, s, out value))
-            {
-                if (!(model.Info(t).EntriesByText is { } entries && entries.TryGetValue(s, out value)) // the text it is shown as
-                    && EnumNames.Resolve(t, s, model.AliasesOf(t), out value, out _) != EnumNames.Outcome.Found) value = null;
-                model.NoteEnumText(t, s, value);
-            }
-            return value != null;
+            return (value = model.EnumText(t, s)) != null;
         }
 
         private static object Ord(TypeModel model, object? a, object? b, Func<int, bool> test)

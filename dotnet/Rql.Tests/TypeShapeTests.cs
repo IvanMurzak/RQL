@@ -249,7 +249,7 @@ namespace Rql.Tests
 
         public class Uncompiled { public int A => 1; }
 
-        private static bool Compiled(MemberAccessor m) => m.IsCompiled;
+        private static bool Compiled(MemberAccessor m) => !m.IsGetterPending;
 
         [Theory]
         [InlineData(typeof(Derived), "V", true)]

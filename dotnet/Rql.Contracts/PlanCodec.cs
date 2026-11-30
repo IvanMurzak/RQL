@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Numerics;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 
@@ -74,11 +75,10 @@ namespace Rql
                 case null: w.WriteNullValue(); break;
                 case bool b: w.WriteBooleanValue(b); break;
                 case string s: w.WriteStringValue(s); break;
+                case double _ when DigitsOf(v) is string digits: w.WriteRawValue(digits); break;
                 case double d: WriteNumber(w, d); break;
                 case long l: w.WriteNumberValue(l); break;
                 case ulong u: w.WriteNumberValue(u); break;
-                case decimal m: w.WriteNumberValue(m); break;
-                case BigInteger n: w.WriteRawValue(n.ToString(CultureInfo.InvariantCulture)); break;
                 default: throw new ArgumentException("Unsupported literal type " + v.GetType());
             }
         }
@@ -239,11 +239,9 @@ namespace Rql
         public static string FormatKey(object? key) => key switch
         {
             string s => JsonSerializer.Serialize(s),
-            double d => d.ToString("R", CultureInfo.InvariantCulture),
+            double d => DigitsOf(key) ?? d.ToString("R", CultureInfo.InvariantCulture),
             long l => l.ToString(CultureInfo.InvariantCulture),
             ulong u => u.ToString(CultureInfo.InvariantCulture),
-            decimal m => m.ToString(CultureInfo.InvariantCulture),
-            BigInteger n => n.ToString(CultureInfo.InvariantCulture),
             _ => "null",
         };
 
@@ -327,23 +325,40 @@ namespace Rql
         }
 
         /// <summary>
-        /// The value of a number literal written with more digits than a double is sure to hold (spec §12): an integer from 2^53 on as
-        /// long, ulong or BigInteger, a fraction of more than 15 digits as decimal (where that computes as the same double); null for every
-        /// other number, which stays a double.
+        /// The value of a number literal (spec §12): a double, which keeps its digits (<see cref="DigitsOf"/>) when it was written with
+        /// more than a double is sure to hold; an integer beyond 2^53 that no double holds and 64 bits do: that integer.
         /// </summary>
-        public static object? ExactNumber(string text, double d)
+        public static object NumberLiteral(string digits, double d)
         {
-            if (Math.Abs(d) >= 9007199254740992d && BigInteger.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n))
+            object value = d;
+            if (Significant(digits) <= 15) return value;
+            if (Math.Abs(d) >= 9007199254740992d && BigInteger.TryParse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) && n != new BigInteger(d))
             {
                 if (n >= long.MinValue && n <= long.MaxValue) return (long)n;
-                return n > long.MaxValue && n <= ulong.MaxValue ? (object)(ulong)n : n;
+                if (n > long.MaxValue && n <= ulong.MaxValue) return (ulong)n;
             }
-            if (Digits(text) <= 15 || !decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var m)) return null;
-            return ToDouble(m) == d ? m : (object?)null;
+            Written.Add(value, digits);
+            return value;
         }
 
+        // By the boxed literal itself: wherever it is handed on, to a list, an argument or a member, it is the same object.
+        private static readonly ConditionalWeakTable<object, string> Written = new ConditionalWeakTable<object, string>();
+
+        /// <summary>The digits a literal was written with, where its double may not hold them; null: the value says all.</summary>
+        public static string? DigitsOf(object? literal) => literal is double && Written.TryGetValue(literal, out var digits) ? digits : null;
+
+        /// <summary>The negative of a number literal; null for other values.</summary>
+        public static object? Negate(object? literal) => literal switch
+        {
+            double d when DigitsOf(literal) is string digits => NumberLiteral(digits[0] == '-' ? digits.Substring(1) : "-" + digits, -d),
+            double d => -d,
+            long l => -l,
+            ulong u => NumberLiteral("-" + u.ToString(CultureInfo.InvariantCulture), -(double)u),
+            _ => null,
+        };
+
         /// <summary>The significant digits of a number's text (leading zeros not counted).</summary>
-        private static int Digits(string text)
+        private static int Significant(string text)
         {
             int count = 0;
             foreach (var c in text)
@@ -352,20 +367,6 @@ namespace Rql
                 if (c >= '0' && c <= '9' && (count > 0 || c != '0')) count++;
             }
             return count;
-        }
-
-        /// <summary>The nearest double of a decimal; the runtime's own conversion is not always the nearest.</summary>
-        public static double ToDouble(decimal m)
-        {
-            // The nearest while the digits have a double of their own: one division of exact numbers.
-#if NET6_0_OR_GREATER
-            Span<int> bits = stackalloc int[4];
-            decimal.GetBits(m, bits);
-#else
-            var bits = decimal.GetBits(m);
-#endif
-            if (bits[2] == 0 && (uint)bits[1] < 1 << 21 && ((bits[3] >> 16) & 0xFF) <= 22) return (double)m;
-            return double.Parse(m.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
         }
 
         private static object? ReadLiteral(JsonElement v, string ctx)
@@ -379,7 +380,7 @@ namespace Rql
                 {
                     var d = v.GetDouble();
                     if (double.IsInfinity(d) || double.IsNaN(d)) throw Invalid($"{ctx} number is out of range");
-                    return ExactNumber(v.GetRawText(), d) ?? d;
+                    return NumberLiteral(v.GetRawText(), d);
                 }
                 case JsonValueKind.String: return v.GetString();
                 default: throw Invalid($"{ctx} must be a scalar literal");

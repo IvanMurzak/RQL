@@ -401,6 +401,97 @@ namespace Rql.Tests
             Assert.Equal("expected one of 1, 2, true", Read("7", typeof(Ver)).error);
         }
 
+        [Flags, JsonConverter(typeof(Kebab))] public enum Speeds { VerySlow = 1, VeryFast = 2 }
+        public class Kebab : JsonStringEnumConverter<Speeds> { public Kebab() : base(JsonNamingPolicy.KebabCaseLower) { } }
+        [JsonConverter(typeof(Twenty))] public enum Coded { Slow = 0, Fast = 1 }
+        public class Twenty : JsonConverter<Coded>
+        {
+            public override Coded Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => reader.TokenType == JsonTokenType.Number && reader.GetInt32() is var n && n % 20 == 0 ? (Coded)(n / 20) : throw new JsonException("?");
+            public override void Write(Utf8JsonWriter writer, Coded value, JsonSerializerOptions options) => writer.WriteNumberValue((int)value * 20);
+        }
+        public class OptInt : JsonConverter<int?>
+        {
+            public override int? Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => reader.TokenType == JsonTokenType.String ? null : reader.GetInt32();
+            public override void Write(Utf8JsonWriter writer, int? value, JsonSerializerOptions options) => writer.WriteStringValue(value?.ToString() ?? "");
+        }
+        [JsonConverter(typeof(RecConverter))] public record Rec(int A);
+        public class RecConverter : JsonConverter<Rec>
+        {
+            public override Rec Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => new Rec(reader.GetInt32());
+            public override void Write(Utf8JsonWriter writer, Rec value, JsonSerializerOptions options) => writer.WriteNumberValue(value.A);
+        }
+        public class Shows
+        {
+            public Speeds F { get; set; } = Speeds.VerySlow | Speeds.VeryFast;
+            public Coded S { get; set; } = Coded.Fast;
+            public Dictionary<Coded, int> Map { get; } = new Dictionary<Coded, int> { [Coded.Fast] = 2 };
+            [JsonConverter(typeof(OptInt))] public int? A { get; set; } = 1;
+            public Rec R1 { get; } = new Rec(1);
+            public Rec R2 { get; } = new Rec(1);
+            public JsonElement JA { get; } = JsonDocument.Parse("[1,2,2]").RootElement;
+            public List<JsonElement> Js { get; } = JsonDocument.Parse("[2,1,2]").RootElement.EnumerateArray().ToList();
+            public JsonElement JO { get; } = JsonDocument.Parse("{\"a\":1,\"t\":\"x\"}").RootElement;
+            public JsonElement JP { get; } = JsonDocument.Parse("{\"t\": \"x\", \"a\": 1}").RootElement;
+            public Dictionary<DateTime, int> At { get; } = new Dictionary<DateTime, int> { [new DateTime(2020, 1, 1, 22, 0, 0, DateTimeKind.Utc)] = 9 };
+        }
+
+        // What is shown of a converter's value or of JSON is what it compares with and is indexed by.
+        [Theory]
+        [InlineData("F == \"very-slow, very-fast\""), InlineData("F == \"VerySlow, VeryFast\""), InlineData("S == 20"), InlineData("S == \"20\""), InlineData("S == \"Fast\""), InlineData("Map[20] == 2"), InlineData("Map[\"20\"] == 2"), InlineData("R1 == R2"), InlineData("JO == JP"), InlineData("JA == JA"), InlineData("At[\"2020-01-02T00:00:00+02:00\"] == 9"), InlineData("At[\"2020-01-01T22:00:00Z\"] == 9")]
+        public void ShownIsComparedWith(string condition)
+        {
+            var e = Engine(new Shows());
+            Assert.Equal("1", Shown.Json(e.Execute($"o | where {condition} | count").Value));
+        }
+
+        [Fact]
+        public void JsonIsItsContent()
+        {
+            var e = Engine(new Shows());
+            Assert.Equal("2 1", string.Join(" ", e.Execute("o | get Js | distinct").Items!.Select(Shown.Json)));
+            Assert.Equal("2", Shown.Json(e.Execute("o | get Js | where $ == 2 and $ > 1 | count").Value));
+            Assert.Equal("1 2 2", string.Join(" ", e.Execute("o | get Js | sort $").Items!.Select(Shown.Json)));
+            Assert.Equal("{\"A\":null}", Read("{A: \"\"}", typeof(Opt)).value);
+        }
+
+        public class Opt { [JsonConverter(typeof(OptInt))] public int? A { get; set; } }
+
+        // The options may change: so do the texts of enums. A hook that throws is the converter's failure.
+        [Fact]
+        public void OptionsAreAskedAnew()
+        {
+            var e = Engine(new Shows());
+            Assert.Equal("1", Shown.Json(e.Execute("o | where F == \"very-slow, very-fast\" | count").Value));
+            e.JsonOptions = () => throw new InvalidOperationException("no options");
+            Assert.Contains("\"$error\":\"getter-threw\"", Shown.Json(e.Execute("o | select R1").Rows![0][0]));
+            Assert.False(e.Present(new Rec(1)).Ok);
+            e.JsonOptions = null;
+            Assert.Equal("1", Shown.Json(e.Execute("o | select R1").Rows![0][0]));
+        }
+
+        public class Picks
+        {
+            [RqlCallable] public string A(JsonElement v) => "new"; [RqlCallable] public string A(DateTime v) => "old";
+            [RqlCallable] public string B(System.Text.StringBuilder v) => "new"; [RqlCallable] public string B(DateTime v) => "old";
+            [RqlCallable] public string C(Memory<char> v) => "new"; [RqlCallable] public string C(Uri v) => "old";
+            [RqlCallable] public string D(Money v) => "new"; [RqlCallable] public string D(DateTime v) => "old";
+            [RqlCallable] public string E(JsonElement v) => "new"; [RqlCallable] public string E(Point2 v) => "old";
+            [RqlCallable] public string F(JsonElement v) => "new"; [RqlCallable] public string G(Of v) => v.Which;
+        }
+        public record Point2(int X);
+        public class Of { public string Which { get; } public Of(Plain v) { Which = "new"; } public Of(DateTime v) { Which = "old"; } }
+
+        // Dates, ids and constructors were there before converters and JSON: what resolved with them still does.
+        [Theory]
+        [InlineData("A(\"2020-01-02\")", "old"), InlineData("B(\"2020-01-02\")", "old"), InlineData("C(\"2020-01-02\")", "old"), InlineData("D(\"2020-01-02\")", "old"), InlineData("E({X: 1})", "old"), InlineData("G({v: \"2020-01-02\"})", "old")]
+        [InlineData("A(\"x\")", "new"), InlineData("B(\"x\")", "new"), InlineData("D(\"5 USD\")", "new"), InlineData("E([1])", "new"), InlineData("F({X: 1})", "new"), InlineData("G({v: \"Slow\"})", "new")]
+        public void LaterConversionsChooseLater(string call, string got)
+        {
+            var r = Engine(new Picks()).Execute("o | call " + call, options: new QueryOptions { AllowMutation = true });
+            Assert.True(r.Ok, r.Diagnostics.FirstOrDefault()?.Message);
+            Assert.Equal(got, (string?)r.Rows![0][2]);
+        }
+
         public class Values
         {
             public JsonElement El { get; set; }
@@ -678,7 +769,7 @@ namespace Rql.Tests
         [InlineData(typeof(Named), "{other: 1}", "!no member 'other' on Named")] // two have it
         [InlineData(typeof(Named), "{secret: 1}", "!member 'Hidden' of Named is marked [JsonIgnore]: a literal cannot set it")]
         [InlineData(typeof(NamedOver), "{n: \"a\"}", "{\"Label\":\"a\",\"Count\":0}")] // a parameter's own name first
-        [InlineData(typeof(IncludedId), "{Id: 5}", "{\"Id\":5}")] // an identity never changes
+        [InlineData(typeof(IncludedId), "{Id: 5}", "{\"Id\":5}")] // a new object has no identity yet
         [InlineData(typeof(NamedCtor), "{t: \"a\"}", "{\"Title\":\"a\"}")]
         [InlineData(typeof(NamedCtor), "{Title: \"a\"}", "{\"Title\":\"a\"}")]
         [InlineData(typeof(Included), "{Size: 5}", "{\"Size\":5,\"Plain\":0,\"Locked\":0}")]

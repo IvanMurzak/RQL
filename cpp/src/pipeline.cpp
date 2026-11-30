@@ -31,8 +31,8 @@ PathPtr path_key(const PathPtr& parent, const Value& key) {
     if (key.is_string()) {
         std::string s;
         for (char c : key.as_string()) {
-            if (c == '"') s += "\\\"";
-            else s.push_back(c);
+            if (c == '"' || c == '\\') s.push_back('\\');
+            s.push_back(c);
         }
         return path_text(parent, "[\"" + s + "\"]");
     }

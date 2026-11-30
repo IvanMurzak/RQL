@@ -1188,6 +1188,12 @@ namespace Rql.Execution
         private bool Equals(object? a, object? b, int depth)
         {
             if (a == null || b == null) return a == null && b == null;
+            if (Content.IsJsonValue(a) || Content.IsJsonValue(b))
+            {
+                bool pa = Content.TryPlain(a, out var x), pb = Content.TryPlain(b, out var y);
+                if (pa || pb) return Equals(pa ? x : a, pb ? y : b, depth);
+                return Content.IsJsonValue(a) && Content.IsJsonValue(b) && Content.Same(a, b) == true;
+            }
             if (V.TryNumber(a, out var da) && V.TryNumber(b, out var db)) return da.Equals(db) && V.ExactOrder(a, b, da) == 0; // NaN groups with NaN
             if (a is Enum && b is Enum) return a.Equals(b);
             if (V.IsString(a) && V.IsString(b)) return V.AsString(a) == V.AsString(b);
@@ -1214,7 +1220,9 @@ namespace Rql.Execution
                 var info = _model.Info(a.GetType());
                 return info.IsStruct ? StructEquals(info, a, b, depth) : a.Equals(b);
             }
-            return ReferenceEquals(a, b) || (a.GetType() == b.GetType() && TypeModel.IsScalarType(a.GetType()) && V.ScalarEquals(a, b)); // Uri, Version
+            if (ReferenceEquals(a, b)) return true;
+            if (a.GetType() != b.GetType()) return false;
+            return TypeModel.IsScalarType(a.GetType()) ? V.ScalarEquals(a, b) : _model.Info(a.GetType()).WriteConversion != null && a.Equals(b); // Uri, Version
         }
 
         /// <summary>Struct levels a key looks into: the struct and two nested levels (spec §5 "Struct keys"), like encoding.</summary>
@@ -1275,6 +1283,7 @@ namespace Rql.Execution
             if (o == null) return 0;
             if (V.TryNumber(o, out var d)) return d.GetHashCode();
             if (V.IsString(o)) return V.AsString(o).GetHashCode();
+            if (Content.IsJsonValue(o)) return Content.TryPlain(o, out var plain) ? Hash(plain, depth) : 5;
             if (o is RowValue row)
             {
                 int h = row.Values.Length;
@@ -1311,7 +1320,8 @@ namespace Rql.Execution
                 finally { _structDepth--; }
                 return h;
             }
-            return TypeModel.IsScalarType(o.GetType()) ? V.ScalarHash(o) : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
+            return TypeModel.IsScalarType(o.GetType()) ? V.ScalarHash(o)
+                : _model.Info(o.GetType()).WriteConversion != null ? o.GetHashCode() : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
         }
     }
 

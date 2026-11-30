@@ -1201,7 +1201,7 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
       // Enum name resolution (spec §8): exact, qualified, case-insensitive, entry prefix; ambiguity refused.
       const r = t.resolve(v);
       if (!('value' in r)) return { ok: false, why: r.why };
-      return t.isDefined(r.value) || t.flags || unnamed(rules) ? { ok: true, value: r.value } : fail;
+      return t.isDefined(r.value) || t.flags || (t.numeric && Number.isSafeInteger(r.value.value) && unnamed(rules)) ? { ok: true, value: r.value } : fail;
     }
     const n = toNumber(v);
     if (n !== undefined && Math.floor(n) === n) {

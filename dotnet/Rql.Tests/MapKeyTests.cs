@@ -1,3 +1,4 @@
+#pragma warning disable CS8714 // keys of nullable types are tested
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -21,14 +22,6 @@ namespace Rql.Tests
         public class Plain { public int N { get; set; } }
         public record Named(string Text) { public override string ToString() => "named " + Text; }
         public class Owner { public IDictionary? M { get; set; } public int Hits { get; set; } }
-
-        private sealed class VectorAdapter : NumericTupleAdapter<Vector3>
-        {
-            protected override string Expected => "(x, y, z)";
-            protected override int Width => 3;
-            protected override float Part(Vector3 v, int i) => i == 0 ? v.X : i == 1 ? v.Y : v.Z;
-            protected override Vector3? Make(float[] f) => f.Length == 3 ? new Vector3(f[0], f[1], f[2]) : null;
-        }
 
         private sealed class NodeAdapter : RqlTypeAdapter<Node>
         {
@@ -112,7 +105,35 @@ namespace Rql.Tests
             Assert.Equal("{\"named a\":1}", Json(e.Present(new Dictionary<Named, int> { [new Named("a")] = 1 }).Items![0]));
         }
 
-        public class Calls { public string? Got; [RqlCallable] public void Take(Dictionary<string, int> m) => Got = "text"; [RqlCallable] public void Take(Dictionary<Vector3, int> m) => Got = "vector"; [RqlCallable] public void Only(Dictionary<Vector3, int> m) => Got = m.Keys.Single().ToString(); }
+        public class Built { public static int Made; public Built() { Made++; } public string? N { get; set; } }
+        private sealed class Listed : RqlTypeAdapter<HostText> { protected override JsonNode? Encode(HostText v, EncodeContext c) => new JsonArray(v.N, v.N); }
+
+        // A path builds nothing and asks no policy; keys an adapter encodes as a list stay apart; $path is the path.
+        [Fact]
+        public void PathsFindKeys()
+        {
+            var o = new Owner { M = new Dictionary<Built, int> { [new Built { N = "a" }] = 5 } };
+            var e = Engine(o);
+            e.Mutations.CanWrite = (_, _) => false;
+            Built.Made = 0;
+            Assert.Equal("null", Json(e.Execute("o | select M[\"{\\\"N\\\":\\\"a\\\"}\"]").Rows![0][0]));
+            o.M = new Dictionary<Cell, int> { [new Cell { X = 1 }] = 6 };
+            Assert.Equal("6", Json(e.Execute("o | select M[\"{\\\"X\\\":1,\\\"Y\\\":0}\"]").Rows![0][0]));
+            Assert.Equal(0, Built.Made);
+            o.M = new Dictionary<Nested, int> { [new Nested { Tag = "a\"b\\c\n" }] = 7 };
+            var path = (string)e.Execute("o | get M | select $path").Rows![0][0]!;
+            Assert.Equal("7", Json(e.Execute(path.Replace("o.M", "o | get M").Replace("[", "[").Replace("o | get M", "o | select M")).Rows![0][0]));
+            e.AddAdapter(new Listed());
+            Assert.Equal("{\"[1,1]\":1,\"[2,2]\":2}", Json(e.Present(new Dictionary<HostText, int> { [new HostText { N = 1 }] = 1, [new HostText { N = 2 }] = 2 }).Items![0]));
+            // Computed keys.
+            foreach (var (map, key) in new (IDictionary, string)[] { (new Dictionary<bool, int> { [true] = 5 }, "true"), (new Dictionary<bool, int> { [true] = 5 }, "1 < 2"), (new Dictionary<Half, int> { [(Half)1.5] = 5 }, "1.5"), (new Dictionary<Half, int> { [(Half)1.5] = 5 }, "1 + 0.5"), (new Dictionary<int?, int> { [3] = 5 }, "1 + 2") })
+            {
+                o.M = map;
+                Assert.Equal((key, "5"), (key, Json(e.Execute($"o | select M[({key})]").Rows![0][0])));
+            }
+        }
+
+        public class Calls { public string? Got; [RqlCallable] public void Take(Dictionary<string, int> m) => Got = "text"; [RqlCallable] public void Take(Dictionary<Vector3, int> m) => Got = "vector"; [RqlCallable] public void Some(Dictionary<int?, int> m) => Got = "int?"; [RqlCallable] public void Some(Dictionary<string, int> m) => Got = "text"; [RqlCallable] public void Only(Dictionary<Vector3, int> m) => Got = m.Keys.Single().ToString(); }
 
         // A key's text chooses no overload that a map of texts takes.
         [Fact]
@@ -121,7 +142,7 @@ namespace Rql.Tests
             var c = new Calls();
             var e = Engine();
             e.AddSource("c", () => c);
-            foreach (var (call, got) in new[] { ("Take({\"(1, 2, 3)\": 1})", "text"), ("Only({\"(1, 2, 3)\": 1})", new Vector3(1, 2, 3).ToString()) })
+            foreach (var (call, got) in new[] { ("Take({\"(1, 2, 3)\": 1})", "text"), ("Some({\"1\": 2})", "text"), ("Only({\"(1, 2, 3)\": 1})", new Vector3(1, 2, 3).ToString()) })
             {
                 var r = e.Execute("c | call " + call, options: new QueryOptions { AllowMutation = true });
                 Assert.Equal((true, got), (r.Ok, c.Got));

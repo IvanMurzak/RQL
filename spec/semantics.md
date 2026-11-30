@@ -190,6 +190,8 @@ path; the same object reached by another query has another `$path`. Hosts expose
   not equal (like an enum's). A date without a time is its midnight. A text without an offset is
   compared by its clock time with a `DateTime` of any kind; one with an offset (or `Z`) is an instant, compared as one with a UTC or
   local `DateTime` and by the clock time written with one of no kind; a `DateTimeOffset` needs the offset in the text.
+  JSON (.NET `JsonElement`, `JsonDocument`, `JsonValue`) compares, orders, groups and is told apart as what it shows: a JSON text, number or bool as that,
+  objects and lists as JSON. An object written by a converter (§13) equals another by the type's own equality.
 * `<`, `<=`, `>`, `>=`: numbers, strings (ordinal), enums (underlying value), text scalars of one type or against their text
   (a string that stands for none is incomparable). Otherwise `unknown`.
 * `contains`, `starts-with`, `ends-with`: on strings — ordinal **case-insensitive** substring test.
@@ -353,7 +355,8 @@ unique (`syntax-error` / `invalid-plan` otherwise); `{}` is empty. It behaves as
   type named 'BoxMsh' derives from Mesh (did you mean 'BoxMesh'?)"); the type must be constructible (a default/parameterless constructor, a factory
   (below), a constructor whose parameters the keys name ("Constructors", below) or an adapter that coerces object
   literals); every other key must name a writable member of that type or a parameter of that constructor (unknown or
-  read-only → `coercion-failed`; a member only construction may set, .NET `init`, is one a literal sets and `set` refuses, below), the host's per-member write policy applies to it exactly as to `set` (`permission-denied`), and
+  read-only → `coercion-failed`; a literal also sets what only construction may set, .NET `init` members and the identity member of
+  a plain object (§7), which `set` refuses), the host's per-member write policy applies to it exactly as to `set` (`permission-denied`), and
   its value is coerced recursively to the member type and validated like a `set`. Excluded types (§13) are never
   constructed. Every other object or struct type has a **literal kind** (§13 "Literal construction"), which separates
   *having an identity* from *being a live scene object*:
@@ -393,7 +396,7 @@ assigned like any member.
 * *When.* A type that the rules above build is built exactly as they say: the adapters' coercion, then the factory, then
   the parameterless constructor (every struct has one) win. A constructor with parameters is used only when no factory
   answers and either the type has no public parameterless constructor, or a key names a member that cannot be assigned
-  (a get-only property, a readonly field) and that some candidate constructor takes. Engine objects
+  (a get-only property, a readonly field, an identity the host gives) and that some candidate constructor takes. Engine objects
   and abstract types stay refused; *instanced* types are built only by factories and parameterless constructors.
 * *Candidates* are the public constructors with at least one parameter, except the copy constructor (one parameter of
   the type itself that corresponds to no member) and constructors with by-reference (`ref`, `out`), pointer or stack-only
@@ -524,8 +527,8 @@ It is encoded as above with these differences, because the agent may have no oth
   show their members, within the limits of a query (what they hold can be queried). Every other object shows its members, the
   top-level one (and each element of a top-level list) always. A *nested* object with an identity member (`Id`, `[RqlId]`) is a summary only when `ref()` of its
   `$ref` gives back that very object; otherwise the summary would be all that is left of it. A top-level one that `ref()` gives
-  back shows its `$ref` before its members. The search of the sources runs once per result and stops at `timeoutMs`; what was not
-  found by then shows its members.
+  back shows its `$ref` before its members. The search (the host's lookup, or one walk of the sources per result) has a tenth of `timeoutMs`, which is not taken from
+  reading the result; what was not found by then shows its members.
 * *Size.* A result is bounded by its size, not by its shape: up to a budget (.NET `EngineDefaults.MaxFullResultBytes`, 16 384) lists
   and maps show all their elements and structs, objects and collections nest up to 32 levels. A result that passes it has the
   limits of a query's values throughout (`maxListItems`, structs to depth 2) and objects and their collections to depth 3 (deeper:
@@ -604,7 +607,7 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   the host's hard ceiling (target limit, below). A value outside that range (`0`, `1001` with the default ceiling) is refused with `invalid-value` before anything runs, naming
   the limit argument (§10) and the range — never clamped, so a caller never believes it raised the limit when it did not.
 * `set p = e`: for each item, evaluate `e` against the item, coerce to the member type of `p`
-  (number→integral only if integral and in range, number→floating-point only if the result is finite or the number was not; string→enum by enum name resolution, below; an integer→enum, its underlying value, with or without an entry; null only for nullable /
+  (number→integral only if integral and in range, number→floating-point only if the result is finite or the number was not; string→enum by enum name resolution, below; an integer→enum, its underlying value, with or without an entry (a converter of the enum decides instead, §13); null only for nullable /
   reference types; a list → list/array type, element by element with the element coercion and validation of a list
   literal: list literals, computed lists and any other list value (a host array or collection, another member's list;
   never a string, a map or an enumerable object, §1.1; a value that is no list is never filled from one); text → a **text scalar** in the form
@@ -652,9 +655,12 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
      with no extra overload. An overload that takes the literal itself (one object, struct or map parameter) wins over
      binding by name; a literal next to other arguments is never bound by name.
 
-  Both steps first run without constructors that bind arguments (§4.5 "Constructors") and without the conversions of text to
-  text scalars (map keys too), to numbers wider than 64 bits, of numbers to enum values without an entry, to JSON, text buffers and memory, and by a type's own
-  converter (§13 "Serializer attributes"); when no overload fits and a value needed one of them, they run again with them. The same order decides between equal constructors (§4.5).
+  Conversions that were added later choose later, so a call that resolved without them always resolves the same way: both steps
+  first run without constructors that bind arguments (§4.5 "Constructors"), conversions of text to text scalars (map keys too) and
+  to numbers wider than 64 bits; when no overload fits and a value needed one of them, they run again with them; and then, when a
+  value needed one, with converters (§13 "Serializer attributes"), JSON, text buffers and memory, numbers of enums without an entry
+  and the keys of other types (booleans, characters, half floats, nullables, structs, objects; "Map keys" below). The same order
+  decides between equal constructors (§4.5).
 
   Validators, batch validation, the before-write hook, receipts (`method` is the chosen overload's signature) and
   dry runs are the same whichever way the arguments were bound. When no overload fits, the stage fails with
@@ -749,13 +755,13 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   steps, and a lenient step never picks between two entries. **Host aliases**: a host MAY declare alias names for
   enum entries (an engine's display names, `"Fill"` for `HAlign_Fill`); they take part in steps 1 to 3 like entry
   names (not in step 4), encoding still uses the entry name.
-* **Map keys** have one text: the one results show (§6, and `$path`) is the one a literal and a path name the key by.
+* **Map keys** have one text (except for classes with a `ToString` of their own, below): the one results show (§6, and `$path`) is
+  the one a literal and a path name the key by. A path finds it among the map's keys and builds nothing.
   Scalars have their own text (`"true"`, `"1.5"`, enum names, the text scalars' forms; an integer key takes no fraction). A value whose type adapter encodes it
   as text or a number has that (`"(1, 2, 3)"`), read back by the adapters' coercion; a key of another struct its members as
   JSON (`"{\"X\":1,\"Y\":2}"`), read back as an object literal; an object its `$ref`, which resolves to that object. In .NET a class
   with its own `ToString` and neither identity nor adapter is shown by that text, which names no key. A host's text coercion (below)
-  reads keys too. A text that is none of these is `coercion-failed` (`invalid key '…'`). Overload resolution tries maps with such keys
-  (booleans, characters, structs, objects) only when nothing else fits (above).
+  reads keys too. A text that is none of these is `coercion-failed` (`invalid key '…'`).
 * **Host text coercion**: a host MAY register a text coercion that converts a string written to a struct or object
   type that no type adapter coerces (an engine's own text form, `"(Minimum=(X=0.5,Y=0),Maximum=(X=0.5,Y=0))"`). It
   runs after the adapters and before the built-in rules, on every write coercion (`set`, `call` arguments, object
@@ -976,7 +982,7 @@ Recorded from the TypeScript and C++ ports (`typescript/SPEC-QUESTIONS.md`, `cpp
 | `$type` of scalars/collections | Portable only for objects, structs and enums (the short declared type name). For scalars and collections it is runtime-specific. |
 | Session handles without a liveness hook | Hosts SHOULD provide liveness. Without it a runtime MAY re-validate `Type@n` by reachability over owning members (an object only reachable through references then reports `stale-ref`). |
 | Integers in JSON | Any JSON number with an integral value (`2`, `2.0`) — in plans and budgets. |
-| Digits beyond a double | Numbers are doubles. A runtime with wider integers (.NET) keeps an integer literal that no double holds exactly (in text and in plans, of any width, nested in other literals too), compares and converts two integers by their own values and encodes integers exactly. One with decimals (.NET) keeps a fraction literal of more than 15 digits as a decimal (28 digits, where that computes as the same double), so a decimal member, argument or map key gets every digit; it compares and computes as the double. Arithmetic and aggregates are in doubles. TypeScript and C++ read such literals as the nearest double (feature matrix): portable plans pass such ids as text through a host function. |
+| Digits beyond a double | Numbers are doubles. A runtime with wider integers (.NET) keeps an integer literal that no double holds exactly (in text and in plans), compares and converts two integers by their own values and encodes integers exactly. A literal of more than 15 digits keeps them besides the number (.NET; nested in other literals and in plans too), so a decimal (28 digits), an integer of any width, a map key or JSON it is written to gets every digit; everything else, host functions and adapters included, sees the double. Arithmetic and aggregates are in doubles. TypeScript and C++ read such literals as the nearest double (feature matrix): portable plans pass such ids as text through a host function. |
 | List assignment | Uses the runtime's natural semantics (alias in .NET/JS, copy in C++). Portable callers must not rely on aliasing. |
 | Extension stages | SHOULD be lazy (pull-based) so `first` bounds work; a runtime whose extension contract materializes input must say so. |
 | `maxOutputBytes` | Advisory size budget in UTF-8 bytes of the compact JSON encoding; runtimes may approximate within ±10%. |

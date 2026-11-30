@@ -90,6 +90,9 @@ namespace Rql.Execution
             }
         }
 
+        /// <summary>A numeric type of integers only, up to 64 bits.</summary>
+        public static bool IsIntegral(Type t) => IsNumericType(t) && !t.IsEnum && t != typeof(double) && t != typeof(float) && t != typeof(decimal);
+
         /// <summary>
         /// Numeric value; <paramref name="single"/> is true when the source was a float (compare in float precision). The float
         /// is not widened: comparisons cast it back anyway, so only the two-argument overload (arithmetic, aggregates) pays for it.
@@ -104,7 +107,7 @@ namespace Rql.Execution
                 case int x: d = x; return true;
                 case float x: d = x; single = true; return true;
                 case long x: d = x; return true;
-                case decimal x: d = PlanCodec.ToDouble(x); return true;
+                case decimal x: d = ToDouble(x); return true;
                 case short x: d = x; return true;
                 case byte x: d = x; return true;
                 case uint x: d = x; return true;
@@ -115,12 +118,26 @@ namespace Rql.Execution
             }
         }
 
+        /// <summary>The nearest double of a decimal; the runtime's own conversion is not always the nearest.</summary>
+        private static double ToDouble(decimal m)
+        {
+            // It is while the digits have a double of their own: one division of exact numbers.
+#if NET6_0_OR_GREATER
+            Span<int> bits = stackalloc int[4];
+            decimal.GetBits(m, bits);
+#else
+            var bits = decimal.GetBits(m);
+#endif
+            if (bits[2] == 0 && (uint)bits[1] < 1 << 21 && ((bits[3] >> 16) & 0xFF) <= 22) return (double)m;
+            return double.Parse(m.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
+        }
+
         /// <summary>The numeric types without a type code of their own.</summary>
         private static bool TryWide(object? v, out double d)
         {
             switch (v)
             {
-                case BigInteger x: d = ToDouble(x); return true;
+                case BigInteger x: d = (double)x; return true;
 #if NET7_0_OR_GREATER
                 // Like a float (Widen): the double of its shortest decimal.
                 case Half x: d = Half.IsFinite(x) ? double.Parse(x.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture) : (double)x; return true;
@@ -144,6 +161,7 @@ namespace Rql.Execution
                 case ulong x when x > max: return x;
                 case decimal x when (x > max || x < -max) && decimal.Truncate(x) == x: return new BigInteger(x);
                 case BigInteger x when BigInteger.Abs(x) > max: return x;
+                case double x when Math.Abs(x) >= MaxExactInteger && PlanCodec.DigitsOf(v) is string digits && BigInteger.TryParse(digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var n): return n;
 #if NET7_0_OR_GREATER
                 case Int128 x when x > max || x < -max: return x;
                 case UInt128 x when x > max: return x;
@@ -231,8 +249,18 @@ namespace Rql.Execution
             d;
 #endif
 
-        /// <summary>An integer as a numeric type; <see cref="OverflowException"/> when it is out of its range.</summary>
-        public static object FromInteger(BigInteger v, Type t)
+        /// <summary>An integer as a numeric type or as the value of an enum that it is the number of; false: out of its range.</summary>
+        public static bool TryInteger(BigInteger v, Type t, out object? result)
+        {
+            try
+            {
+                result = t.IsEnum ? Enum.ToObject(t, FromInteger(v, Enum.GetUnderlyingType(t))) : FromInteger(v, t);
+                return true;
+            }
+            catch (OverflowException) { result = null; return false; }
+        }
+
+        private static object FromInteger(BigInteger v, Type t)
         {
             if (t == typeof(BigInteger)) return v;
 #if NET7_0_OR_GREATER
@@ -244,15 +272,11 @@ namespace Rql.Execution
                 case TypeCode.Int64: return (long)v;
                 case TypeCode.UInt64: return (ulong)v;
                 case TypeCode.Decimal: return (decimal)v;
-                case TypeCode.Double: return Finite(ToDouble(v));
-                case TypeCode.Single: return (float)Finite((float)ToDouble(v));
+                case TypeCode.Double: return Finite((double)v);
+                case TypeCode.Single: return (float)Finite((float)(double)v);
                 default: return Convert.ChangeType((long)v, t, CultureInfo.InvariantCulture);
             }
         }
-
-        /// <summary>The nearest double; the runtime's own conversion cuts digits off.</summary>
-        private static double ToDouble(BigInteger v) =>
-            v >= long.MinValue && v <= long.MaxValue ? (double)(long)v : double.Parse(v.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
 
         private static double Finite(double d) => double.IsInfinity(d) ? throw new OverflowException() : d;
 

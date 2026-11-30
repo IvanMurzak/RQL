@@ -24,6 +24,7 @@ namespace Rql.Execution
         {
             try
             {
+                if (Construction.IsByRefLike(t)) return 0; // no value of it can be boxed
                 foreach (var a in t.GetCustomAttributesData())
                     if (a.AttributeType.FullName == Attribute && a.ConstructorArguments[0].Value is int n) return n;
             }

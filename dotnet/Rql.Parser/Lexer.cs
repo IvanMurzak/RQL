@@ -140,7 +140,7 @@ namespace Rql.Parsing
             var digits = text.Substring(start, i - start);
             var d = double.Parse(digits, NumberStyles.Float, CultureInfo.InvariantCulture);
             if (double.IsInfinity(d)) throw Error($"number '{digits}' is out of range", start, i);
-            value = PlanCodec.ExactNumber(digits, d) ?? d; // digits no double holds stay exact (spec §12)
+            value = PlanCodec.NumberLiteral(digits, d); // keeps the digits a double may not hold (spec §12)
             return i;
         }
 

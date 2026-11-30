@@ -61,19 +61,32 @@ namespace Rql.Execution
         private Dictionary<Type, LiteralKind>? _kinds;
 
         /// <summary>
-        /// Set by overload resolution while it looks for a candidate without constructors that bind arguments, so a call that
-        /// resolved before such constructors existed resolves the same way (spec §8); <see cref="ConstructorSkipped"/> then says
-        /// that a literal needed one.
+        /// The conversions a value may take, by when they were added: overload resolution (spec §8) tries them in this order, so a call
+        /// that resolved without the later ones always resolves the same way.
         /// </summary>
-        internal bool ConstructorsOff;
-        internal bool ConstructorSkipped;
+        internal enum Tier
+        {
+            Base,
+            /// <summary>Text as dates, time spans, ids and URIs, numbers as wide ones, constructors that bind arguments.</summary>
+            Scalars,
+            /// <summary>Converters, JSON, text buffers and memory, numbers of enums without an entry, keys of other types by their text.</summary>
+            All,
+        }
 
-        /// <summary>
-        /// Set likewise for the conversions added later (text to dates, time spans, ids and URIs; wide numbers):
-        /// <see cref="ConversionSkipped"/> then says that a value needed one.
-        /// </summary>
-        internal bool ConversionsOff;
-        internal bool ConversionSkipped;
+        /// <summary>The tier in force; all of them except while overloads (and equal constructors) are tried.</summary>
+        internal Tier Allowed = Tier.All;
+
+        /// <summary>The tiers above the one in force that some value needed.</summary>
+        internal bool NeedsScalars, NeedsAll;
+
+        /// <summary>Whether conversions of <paramref name="tier"/> are in force; notes that a value needed it when they are not.</summary>
+        internal bool Allows(Tier tier)
+        {
+            if (tier <= Allowed) return true;
+            if (tier == Tier.All) NeedsAll = true;
+            else NeedsScalars = true;
+            return false;
+        }
 
         /// <summary>Whether a factory (the host's or an adapter's) may build <paramref name="type"/>: a probe then needs no constructor.</summary>
         internal bool HasFactory(Type type) => _mutations?.CreateForLiteral != null || Types.Info(type).FactoryAdapters.Length > 0;

@@ -142,6 +142,7 @@ export class EnumType {
       ? (values as readonly string[]).map((n, i) => [n, i])
       : Object.entries(values as Readonly<Record<string, number | string>>).filter(([k]) => !/^-?\d+(\.\d+)?$/.test(k));
     this.values = entries.map(([n, v], i) => new EnumValue(this, v, n, typeof v === 'number' ? v : i));
+    this.numeric = this.values.every((v) => typeof v.value === 'number');
     for (const ev of this.values) if (!this.byRaw.has(ev.value)) this.byRaw.set(ev.value, ev);
     this.aliases = Object.entries(options.aliases ?? {}).flatMap(([alias, entry]): [string, EnumValue][] => {
       const ev = this.values.find((v) => v.name === entry);
@@ -158,9 +159,7 @@ export class EnumType {
   }
 
   /** Whether its values are numbers. */
-  get numeric(): boolean {
-    return this.values.every((v) => typeof v.value === 'number');
-  }
+  readonly numeric: boolean;
 
   isDefined(ev: EnumValue): boolean {
     return ev.type === this && this.byRaw.get(ev.value) === ev;
@@ -535,7 +534,7 @@ export class MemberAccessor {
   }
   /** Whether an object literal may set it (spec §4.5). */
   get inLiterals(): boolean {
-    return (this.canWrite || (this.init.literalOnly ?? false)) && this.set !== undefined;
+    return this.canWrite || (this.init.literalOnly ?? false);
   }
   get explicitOnly(): boolean {
     return this.init.explicitOnly ?? false;

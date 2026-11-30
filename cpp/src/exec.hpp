@@ -101,6 +101,8 @@ public:
     const MemberDescriptor* id() const { return a_ && a_->owns_members ? a_->id : t_->id_member(); }
     const MemberDescriptor* display() const { return a_ && a_->owns_members ? a_->display : t_->display_member(); }
     bool member_writable(const MemberDescriptor& m) const { return rql::member_writable(m, id()); }
+    /// Writable by an object literal too: a new object has no reference yet, unless the host gives it (spec §7).
+    bool member_in_literals(const MemberDescriptor& m) const { return m.has_setter() && (&m != id() || !host_identity()); }
     /// The host says what identifies the type's objects or when they are alive.
     bool host_identity() const { return a_ && (a_->identity_chosen || !with(Capability::StableId).empty() || !with(Capability::IsAlive).empty()); }
     /// Callable methods: host-registered plus adapter methods (spec §13), unsorted.

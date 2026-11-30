@@ -23,7 +23,7 @@ export class PathNode {
   key(key: unknown): PathNode {
     const text =
       typeof key === 'string'
-        ? '"' + key.replace(/"/g, '\\"') + '"'
+        ? '"' + key.replace(/[\\"]/g, '\\$&') + '"'
         : typeof key === 'number'
           ? formatNumber(key)
           : key instanceof EnumValue

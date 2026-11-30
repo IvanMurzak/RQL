@@ -28,14 +28,6 @@ namespace Rql.Tests
         public class Named { [RqlId] public Guid Key { get; set; } public (int, string?) Both; public BigInteger Big { get; set; } }
         [System.Runtime.CompilerServices.InlineArray(3)] public struct Three { private short _first; }
 
-        private sealed class VectorAdapter : NumericTupleAdapter<Vector3>
-        {
-            protected override string Expected => "(x, y, z)";
-            protected override int Width => 3;
-            protected override float Part(Vector3 v, int i) => i == 0 ? v.X : i == 1 ? v.Y : v.Z;
-            protected override Vector3? Make(float[] f) => f.Length == 3 ? new Vector3(f[0], f[1], f[2]) : null;
-        }
-
         // ------------------------------------------------------------ values
 
         private sealed class Gen
@@ -166,7 +158,7 @@ namespace Rql.Tests
         private static bool Same(object? a, object? b)
         {
             if (a == null || b == null) return a == null && b == null;
-            if (a is double or float or Half or string || TypeModel.IsScalarType(a.GetType())) return a is DateTime d ? b is DateTime e && d == e && d.Kind == e.Kind : a is DateTimeOffset o ? b is DateTimeOffset p && o.EqualsExact(p) : a is Uri u ? u.OriginalString == ((Uri)b).OriginalString : a.Equals(b);
+            if (TypeModel.IsScalarType(a.GetType())) return a is DateTime d ? b is DateTime e && d == e && d.Kind == e.Kind : a is DateTimeOffset o ? b is DateTimeOffset p && o.EqualsExact(p) : a is Uri u ? u.OriginalString == ((Uri)b).OriginalString : a.Equals(b);
             if (a is IDictionary m)
                 return b is IDictionary n && m.Count == n.Count && m.Keys.Cast<object>().All(k => n.Contains(k) && Same(m[k], n[k]));
             if (a is Array x && b is Array y && x.Rank == y.Rank && Enumerable.Range(0, x.Rank).Any(r => x.GetLength(r) != y.GetLength(r))) return false;
@@ -222,17 +214,17 @@ namespace Rql.Tests
                 var gen = new Gen(seed);
                 var type = gen.Type(seed % 4);
                 var value = gen.Value(type);
-                var text = Rql(Shown(e, value));
+                var shown = Shown(e, value);
+                var text = Rql(shown);
                 string? why = null;
                 if (!e.TryEvaluateValue(text, type, out var again, out var error)) why = Known(error!) ? null : "refused: " + System.Text.RegularExpressions.Regex.Replace(error!, @"'[^']*'|\d+", "#");
                 else if (!Same(value, again)) why = "another value";
                 // The agent text leaves quotes out and shows 15 digits of a fraction (§6): it may be refused, never be another value.
-                var cell = AgentFormat.Cell(Shown(e, value));
+                var cell = AgentFormat.Cell(shown);
                 if (why == null && !(value is string or char) && !LongFraction.IsMatch(text) && e.TryEvaluateValue(cell, type, out again, out error) && !Same(value, again))
                     (why, text) = ("another value as agent text", cell);
                 if (why == null) continue;
-                var key = why;
-                failures[key] = (failures.TryGetValue(key, out var f) ? f.count + 1 : 1, f.example ?? $"seed {seed}: {TypeModel.FriendlyName(type)}: {text} ({error})");
+                failures[why] = (failures.TryGetValue(why, out var f) ? f.count + 1 : 1, f.example ?? $"seed {seed}: {TypeModel.FriendlyName(type)}: {text} ({error})");
             }
             Assert.True(failures.Count == 0, string.Join("\n", failures.OrderByDescending(f => f.Value.count).Select(f => $"{f.Value.count}× {f.Key}: {f.Value.example}")));
         }

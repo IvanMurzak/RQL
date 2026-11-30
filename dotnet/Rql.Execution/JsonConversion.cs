@@ -99,7 +99,8 @@ namespace Rql.Execution
         internal static JsonSerializerOptions Options(TypeModel model) => model.JsonOptions?.Invoke() ?? Default;
 
         /// <summary>The value a literal stands for; never called while a conversion is only checked (a probe).</summary>
-        public bool TryRead(TypeModel model, object? value, Type target, out object? result, out string why)
+        /// <param name="nullable">Whether null is a value of what is read.</param>
+        public bool TryRead(TypeModel model, object? value, Type target, bool nullable, out object? result, out string why)
         {
             result = null;
             if (!JsonForm.TryOf(model, value, false, out var json, out why)) return false;
@@ -113,14 +114,20 @@ namespace Rql.Execution
                 why = $"{Text} does not read it: {Reason(ex)}";
                 return false;
             }
-            if (result == null ? !target.IsValueType : target.IsInstanceOfType(result)) return true;
+            if (result == null ? nullable || !target.IsValueType : target.IsInstanceOfType(result)) return true;
             why = $"{Text} made {(result == null ? "null" : "a " + TypeModel.FriendlyName(result.GetType()))}, not a {TypeModel.FriendlyName(target)}";
             result = null;
             return false;
         }
 
         /// <summary>The JSON its converter writes; a <see cref="RqlException"/> (<c>getter-threw</c>) when it fails.</summary>
-        public JsonElement Write(TypeModel model, object value) => Write(Options(model), value);
+        public JsonElement Write(TypeModel model, object value)
+        {
+            JsonSerializerOptions options;
+            try { options = Options(model); }
+            catch (Exception ex) when (V.Host(ex)) { throw new RqlException("getter-threw", $"{Text} does not write it: {Reason(ex)}"); }
+            return Write(options, value);
+        }
 
         public JsonElement Write(JsonSerializerOptions options, object value)
         {
@@ -268,6 +275,7 @@ namespace Rql.Execution
         private static JsonNode? Of(TypeModel model, object? v, bool probe, int depth)
         {
             if (depth > Compiler.MaxCompareDepth) throw Refused($"values nested deeper than {Compiler.MaxCompareDepth} levels");
+            v = model.Live(v);
             switch (v)
             {
                 case null: return null;
@@ -293,13 +301,16 @@ namespace Rql.Execution
             if (v is decimal m) return JsonValue.Create(m);
             if (V.Exact(v) is BigInteger exact) return JsonNode.Parse(exact.ToString(System.Globalization.CultureInfo.InvariantCulture));
             if (v is float f) return Encoder.Number(double.Parse(V.FormatNumber(f), System.Globalization.CultureInfo.InvariantCulture));
+            if (PlanCodec.DigitsOf(v) is string digits) return JsonNode.Parse(digits);
             if (V.TryNumber(v, out var d)) return Encoder.Number(d);
             if (V.ScalarText(v) is string text) return JsonValue.Create(text);
             if (Content.TextOf(v, int.MaxValue) is string buffer) return JsonValue.Create(buffer);
             if (info.IsMap)
             {
                 var obj = new JsonObject();
-                foreach (var e in V.EnumerateMap(v, info)) obj[Encoder.KeyOf(model, ((MapEntry)e!).Key)] = Of(model, ((MapEntry)e).Value, probe, depth + 1);
+                // A key's converter or adapter is not run for a check.
+                foreach (MapEntry e in V.EnumerateMap(v, info)!)
+                    obj[probe ? obj.Count.ToString(System.Globalization.CultureInfo.InvariantCulture) : Encoder.KeyOf(model, e.Key)] = Of(model, e.Value, probe, depth + 1);
                 return obj;
             }
             if (info.IsList)
@@ -324,7 +335,7 @@ namespace Rql.Execution
                 }
                 case JsonValueKind.Array: return e.EnumerateArray().Select(Literal).ToList();
                 case JsonValueKind.String: return e.GetString();
-                case JsonValueKind.Number: return e.TryGetDouble(out var d) && !double.IsInfinity(d) ? PlanCodec.ExactNumber(e.GetRawText(), d) ?? d : (object?)e.GetRawText();
+                case JsonValueKind.Number: return e.TryGetDouble(out var d) && !double.IsInfinity(d) ? PlanCodec.NumberLiteral(e.GetRawText(), d) : e.GetRawText();
                 case JsonValueKind.True: return true;
                 case JsonValueKind.False: return false;
                 default: return null;

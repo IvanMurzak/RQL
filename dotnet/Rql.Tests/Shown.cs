@@ -11,6 +11,15 @@ namespace Rql.Tests
     [CollectionDefinition("process-wide kinds", DisableParallelization = true)]
     public sealed class ProcessWideKinds { }
 
+    /// <summary>An engine's vector: "(x, y, z)".</summary>
+    internal sealed class VectorAdapter : Rql.Execution.NumericTupleAdapter<System.Numerics.Vector3>
+    {
+        protected override string Expected => "(x, y, z)";
+        protected override int Width => 3;
+        protected override float Part(System.Numerics.Vector3 v, int i) => i == 0 ? v.X : i == 1 ? v.Y : v.Z;
+        protected override System.Numerics.Vector3? Make(float[] f) => f.Length == 3 ? new System.Numerics.Vector3(f[0], f[1], f[2]) : null;
+    }
+
     /// <summary>Test helpers: values as exact JSON text, and a time limit for what must never hang.</summary>
     internal static class Shown
     {

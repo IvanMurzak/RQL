@@ -33,8 +33,8 @@ namespace Rql.Execution
             Member = m.Member; Name = m.Name; Type = m.Type; _getter = getter != null ? new LazyGetter(getter) : m._getter; CanWrite = m.CanWrite; Owning = m.Owning; Order = m.Order;
             DeclaringType = m.DeclaringType; Description = m.Description; ExplicitOnly = m.ExplicitOnly; Setter = m.Setter; Validate = m.Validate;
             CopyOnRead = m.CopyOnRead; WriteDenied = m.WriteDenied; CanRead = m.CanRead;
-            Stored = m.Stored; InitOnly = m.InitOnly; IsIdentity = m.IsIdentity;
-            IgnoredBy = m.IgnoredBy; JsonName = m.JsonName; JsonIncluded = m.JsonIncluded; Conversion = m.Conversion;
+            Stored = m.Stored; InitOnly = m.InitOnly;
+            IgnoredBy = m.IgnoredBy; JsonName = m.JsonName; LiteralOnly = m.LiteralOnly; Conversion = m.Conversion;
         }
 
         /// <param name="get">Null: a write-only member (spec §3).</param>
@@ -80,7 +80,8 @@ namespace Rql.Execution
         /// <summary>Reads the member; throws <see cref="InvalidOperationException"/> when <see cref="CanRead"/> is false.</summary>
         public Func<object, object?> Getter => _getter.Read;
         private readonly LazyGetter _getter;
-        internal bool IsCompiled => !_getter.IsPending;
+        /// <summary>No value of it was read yet, so nothing was compiled.</summary>
+        internal bool IsGetterPending => _getter.IsPending;
         /// <summary>Reads what is stored, destroyed objects included, so a failed change can put it back; null: the same as <see cref="Getter"/>.</summary>
         internal Func<object, object?>? Stored { get; private set; }
         /// <summary>
@@ -113,13 +114,11 @@ namespace Rql.Execution
         /// <summary>The other name a literal may use for the member ([JsonPropertyName]); null: none.</summary>
         public string? JsonName { get; private set; }
         /// <summary>Whether a key of an object literal may set the member (§4.5); <see cref="CanWrite"/> is about paths.</summary>
-        public bool InLiterals => IgnoredBy == null && (CanWrite || ((JsonIncluded || InitOnly) && !WriteDenied));
+        public bool InLiterals => IgnoredBy == null && (CanWrite || ((LiteralOnly || InitOnly) && !WriteDenied));
         /// <summary>The setter is init-only: the member is set while a value is built (a literal), never afterwards (spec §4.5).</summary>
         public bool InitOnly { get; internal set; }
-        /// <summary>The identity member: read-only for paths, whatever its setter.</summary>
-        internal bool IsIdentity { get; set; }
-        /// <summary>The setter is not public but [JsonInclude] opens it to literals.</summary>
-        internal bool JsonIncluded { get; set; }
+        /// <summary>A literal sets it, a path does not: the identity of a plain object, a setter that is not public but [JsonInclude] opens.</summary>
+        internal bool LiteralOnly { get; set; }
         /// <summary>The class of the member's own System.Text.Json converter (<see cref="TypeInfo.JsonConverterName"/>); null: none.</summary>
         public string? JsonConverterName => Conversion?.Name;
         /// <summary>For hosts that write members themselves: the JSON the member's own converter writes of <paramref name="value"/>; null without one.</summary>
@@ -132,7 +131,7 @@ namespace Rql.Execution
             IgnoredBy = marks.Ignored;
             JsonName = marks.Name;
             Conversion = marks.Conversion;
-            JsonIncluded = marks.Included && !CanWrite && Member is PropertyInfo { SetMethod: { IsPublic: false } };
+            LiteralOnly = marks.Included && !CanWrite && Member is PropertyInfo { SetMethod: { IsPublic: false } };
             if (IgnoredBy != null) ExplicitOnly = true;
         }
         internal Action<object, object?>? Setter { get; set; }
@@ -175,9 +174,13 @@ namespace Rql.Execution
             IsPending = true;
             Read = o =>
             {
-                Read = make();
-                IsPending = false;
-                return Read(o);
+                // Also for a caller that kept this delegate.
+                if (IsPending)
+                {
+                    Read = make();
+                    IsPending = false;
+                }
+                return Read!(o);
             };
         }
 
@@ -226,7 +229,16 @@ namespace Rql.Execution
         /// <summary>An enum's entries by the text or number its converter writes them as; null without one, or when it fails.</summary>
         internal Dictionary<string, object?>? EntriesByText => Written.entries;
 
-        private (string[]? texts, Dictionary<string, object?>? entries) Written => (_written ??= Tuple.Create(Type.IsEnum && ReadConversion != null ? WriteEntries() : default)).Item1;
+        private (string[]? texts, Dictionary<string, object?>? entries) Written
+        {
+            get
+            {
+                if (_written != null) return _written.Item1;
+                var written = Type.IsEnum && ReadConversion != null ? WriteEntries() : default;
+                if (written.Item2 != null || ReadConversion == null) _written = Tuple.Create(written); // a converter that failed may succeed later
+                return written;
+            }
+        }
         private Tuple<(string[]?, Dictionary<string, object?>?)>? _written;
         internal Discriminators? Discriminators { get; set; }
         /// <summary>Shown as the content it holds (<see cref="Content"/>), not by its members.</summary>
@@ -369,6 +381,7 @@ namespace Rql.Execution
 
         private void Forget()
         {
+            _generation++;
             _cache.Clear();
             _enumTexts.Clear();
         }
@@ -413,7 +426,7 @@ namespace Rql.Execution
         internal Func<Type, IReadOnlyDictionary<string, string>?>? EnumAliases
         {
             get => _enumAliases;
-            set { _enumAliases = value; _aliasCache.Clear(); _enumTexts.Clear(); }
+            set { _enumAliases = value; _aliasCache.Clear(); _generation++; _enumTexts.Clear(); }
         }
 
         /// <summary>The host's alias names of <paramref name="enumType"/>'s entries (cached), or null.</summary>
@@ -426,12 +439,27 @@ namespace Rql.Execution
         // What texts mean for an enum, null: nothing; bounded.
         private readonly ConcurrentDictionary<(Type, string), object?> _enumTexts = new ConcurrentDictionary<(Type, string), object?>();
 
-        internal bool TryEnumText(Type type, string text, out object? value) => _enumTexts.TryGetValue((type, text), out value);
+        private int _generation;
 
-        internal void NoteEnumText(Type type, string text, object? value)
+        /// <summary>
+        /// The value of an enum that a text stands for in a comparison: the text it is shown as, an entry's name or alias, for a flags enum what
+        /// its converter reads; null: none. Compared once per item, so resolved once per text.
+        /// </summary>
+        internal object? EnumText(Type type, string text)
         {
+            if (_enumTexts.TryGetValue((type, text), out var value)) return value;
+            int generation = _generation;
+            var info = Info(type);
+            if (info.EntriesByText?.TryGetValue(text, out value) != true
+                && EnumNames.Resolve(type, text, AliasesOf(type), out value, out _) != EnumNames.Outcome.Found)
+            {
+                value = null;
+                if (info.ReadConversion != null && text.IndexOf(',') >= 0 && type.IsDefined(typeof(FlagsAttribute), false)
+                    && info.ReadConversion.TryRead(this, text, type, nullable: false, out var read, out _)) value = read;
+            }
             if (_enumTexts.Count >= 4096) _enumTexts.Clear();
-            _enumTexts[(type, text)] = value;
+            if (generation == _generation) _enumTexts[(type, text)] = value; // not what was resolved with other aliases meanwhile
+            return value;
         }
 
         private Func<Type, string?>? _displayName;
@@ -460,7 +488,13 @@ namespace Rql.Execution
         public string FriendlyNameOf(Type t) => _displayName == null ? FriendlyName(t) : Friendly(t, NameOf);
 
         /// <summary>The engine's JsonOptions hook: the options its types' converters get; null: the serializer's default.</summary>
-        internal Func<System.Text.Json.JsonSerializerOptions?>? JsonOptions { get; set; }
+        internal Func<System.Text.Json.JsonSerializerOptions?>? JsonOptions
+        {
+            get => _jsonOptions;
+            set { _jsonOptions = value; Forget(); } // the texts of enums
+        }
+
+        private Func<System.Text.Json.JsonSerializerOptions?>? _jsonOptions;
 
         private bool _serializerAttributes = true;
 
@@ -690,7 +724,7 @@ namespace Rql.Execution
             if (IsScalarType(t)) { info.Kind = TypeKind.Scalar; return info; }
             info.IsContent = Content.Is(t);
 
-            if (InlineArrays.Length(t) is int length && length > 0 && !Construction.IsByRefLike(t))
+            if (InlineArrays.Length(t) is int length && length > 0)
             {
                 info.InlineLength = length;
                 if (InlineArrays.IsReadable(t))
@@ -941,7 +975,7 @@ namespace Rql.Execution
                 if (table.DisplayName != null) displayName = table.DisplayName;
             }
 
-            members.RemoveAll(m => !m.CanRead && !m.CanWrite); // a set-only property made read-only is nothing
+            members.RemoveAll(m => !m.CanRead && !m.CanWrite && !m.InLiterals); // a set-only property made read-only is nothing
 
             // Liveness is applied once, at member reads: a destroyed value reads as null for every consumer (spec §13).
             if (LivenessOn)
@@ -979,14 +1013,13 @@ namespace Rql.Execution
                 : members.FirstOrDefault(m => Marked(m) && m.IsDefined(typeof(RqlIdAttribute)))
                   ?? members.FirstOrDefault(m => Implicit(m) && m.Name == "Id" && IsIdType(m.Type));
             // Stable identities never change through RQL (refs would silently break).
-            if (info.IdMember != null && (info.IdMember.CanWrite || info.IdMember.JsonIncluded || info.IdMember.InitOnly))
+            if (info.IdMember != null && (info.IdMember.CanWrite || info.IdMember.LiteralOnly || info.IdMember.InitOnly))
             {
                 var id = info.IdMember;
                 var ro = id.With(canWrite: false);
                 // A literal builds a new object, which has no reference yet; the host's own objects have theirs from the host.
-                ro.InitOnly = !info.HasHostIdentity && (id.CanWrite || id.InitOnly || id.JsonIncluded);
-                ro.JsonIncluded = false;
-                ro.IsIdentity = true;
+                ro.InitOnly = false;
+                ro.LiteralOnly = !info.HasHostIdentity;
                 members[members.IndexOf(id)] = ro;
                 if (!ReferenceEquals(info.ImplicitMembers, members))
                     info.ImplicitMembers = info.ImplicitMembers.Select(m => m == id ? ro : m).ToArray();
@@ -1122,7 +1155,7 @@ namespace Rql.Execution
             // Virtual maps read like any other string-keyed map in schemas (spec §13).
             if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(VirtualMap<>))
                 return "Dictionary<string, " + Friendly(t.GetGenericArguments()[0], leaf) + ">";
-            if (InlineArrays.Length(t) is int n && n > 0 && !Construction.IsByRefLike(t)) return Friendly(InlineArrays.Element(t), leaf) + "[" + n + "]";
+            if (InlineArrays.Length(t) is int n && n > 0) return Friendly(InlineArrays.Element(t), leaf) + "[" + n + "]";
             if (t.IsGenericType)
                 return ShortName(t) + "<" + string.Join(", ", t.GetGenericArguments().Select(g => Friendly(g, leaf))) + ">";
             return leaf(t);
