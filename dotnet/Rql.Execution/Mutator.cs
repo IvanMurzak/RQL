@@ -1045,8 +1045,8 @@ namespace Rql.Execution
                 try { t = assembly.GetType(name, throwOnError: false); }
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { continue; } // no name of a type
                 if (t == null || !Nameable(kernel, t)) continue;
-                if (found != null) return null;
-                found = t;
+                // A plugin loaded again: the last copy, and none of a context that can be unloaded where there is another.
+                if (found == null || !Collectible.IsForeign(t) || Collectible.IsForeign(found)) found = t;
             }
             return found != null && kernel.Types.Info(found) is { } info && (info.IsObject || info.IsStruct) ? found : null;
         }
@@ -1123,7 +1123,7 @@ namespace Rql.Execution
         {
             bool Has(Type t) => !t.ContainsGenericParameters && SubtypesOf(t) is var known
                 && (known.Named(name).Length > 0 || (kernel.Types.TypeDisplayName != null && known.All.Any(s => kernel.Types.NameOf(s) == name)));
-            return kernel.Types.Adapters.Any(a => (a.Caps & AdapterCaps.Identity) != 0 && a.Target != typeof(object) && Has(a.Target)) || Has(target);
+            return Has(target) || kernel.Types.Adapters.Any(a => a.Target != typeof(object) && !a.Target.ContainsGenericParameters && kernel.Types.Info(a.Target).HasHostIdentity && Has(a.Target));
         }
 
         private static bool TryInstantiate(Type t, out object instance, out string why)
