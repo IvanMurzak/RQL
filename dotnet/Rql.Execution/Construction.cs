@@ -42,7 +42,9 @@ namespace Rql.Execution
             try
             {
                 HasDefault = info.HasDefaultValue;
-                Default = HasDefault ? ToType(info.DefaultValue, Type) : null;
+                // Not read where the runtime reads a wrong value: the parameter is then null, as without a default.
+                bool unread = HasDefault && Nullable.GetUnderlyingType(Type)?.IsEnum == true && !ReadsNullableEnumDefaults.Value;
+                Default = HasDefault && !unread ? ToType(info.DefaultValue, Type) : null;
             }
             catch (FormatException) { HasDefault = true; }
         }
@@ -81,6 +83,20 @@ namespace Rql.Execution
                 }
             return false;
         }
+
+        private enum KnownEnum { Value = 0x5A17 }
+
+        private static void KnownDefault(KnownEnum? value = KnownEnum.Value) { }
+
+        /// <summary>
+        /// Unity 2022.3 IL2CPP reads the default of a nullable enum parameter as part of an address, a different number in every
+        /// run. A known default tells whether this runtime does.
+        /// </summary>
+        private static readonly Lazy<bool> ReadsNullableEnumDefaults = new Lazy<bool>(() =>
+        {
+            try { return Convert.ToInt64(((Action<KnownEnum?>)KnownDefault).Method.GetParameters()[0].DefaultValue) == (long)KnownEnum.Value; }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; }
+        });
 
         /// <summary>A declared default as the runtime's reflection gives it (an enum's or native integer's raw number), as the parameter's type.</summary>
         private static object? ToType(object? value, Type type)
@@ -226,8 +242,11 @@ namespace Rql.Execution
                 if (!p.IsIn || p.IsOut) return true; // ref / out; `in` is passed like a value
                 type = type.GetElementType()!;
             }
-            return type.IsPointer || type.IsByRefLike;
+            return type.IsPointer || IsByRefLike(type);
         }
+
+        /// <summary>IL2CPP answers false for a constructed type such as Span&lt;int&gt;; its definition is right everywhere.</summary>
+        private static bool IsByRefLike(Type t) => t.IsByRefLike || (t.IsGenericType && t.GetGenericTypeDefinition().IsByRefLike);
 
         /// <summary>
         /// Constructors with arguments may acquire resources while a mutation is only planned (<c>new FileStream(path, mode)</c>),
@@ -236,7 +255,7 @@ namespace Rql.Execution
         /// </summary>
         private static bool Allowed(Type t)
         {
-            if (t.IsAbstract || t.IsInterface || t.IsByRefLike || t.ContainsGenericParameters || typeof(Delegate).IsAssignableFrom(t)
+            if (t.IsAbstract || t.IsInterface || IsByRefLike(t) || t.ContainsGenericParameters || typeof(Delegate).IsAssignableFrom(t)
                 || t.Assembly == typeof(Construction).Assembly || typeof(IDisposable).IsAssignableFrom(t)
                 || t.GetInterfaces().Any(i => i.FullName == "System.IAsyncDisposable")) return false;
             if (t.IsValueType || (t.IsGenericType && t.FullName!.StartsWith("System.Tuple`", StringComparison.Ordinal))) return true;

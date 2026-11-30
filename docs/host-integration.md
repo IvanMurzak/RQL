@@ -147,6 +147,8 @@ still come first. Text that tells agents how to write a type should list `RqlEng
 keys a literal may name together) rather than the writable members alone; `describe` and `AgentFormat.TypeSchema` show `constructors`.
 `Mutations.CanWrite` is also asked about constructor parameters: with the corresponding member, or, when there is none, with a
 stand-in whose `Member` is null.
+Constructors are found by reflection: a player or app whose linker strips unused code (Unity managed stripping Medium / High)
+must keep the types given as literals with their members, e.g. a `link.xml` with `preserve="all"` for their assembly.
 
 Overload resolution checks every candidate without constructing anything (ADR-0010), so factories and constructors run
 only for an overload that passes the check (normally the chosen one; a value that only a member validator rejects is

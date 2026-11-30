@@ -88,6 +88,10 @@ namespace Rql.Tests
         public class PrivateOnly { private PrivateOnly(int a) { } }
         public class ByRef { public ByRef(ref int a) { } }
         public class ByIn { public ByIn(in Vec at) { At = at; } public Vec At { get; } }
+        public ref struct Window<T> { }
+        public class StackOnly { public StackOnly(System.ReadOnlySpan<int> data, int n = 0) { } public StackOnly(Window<int> data) { } public StackOnly(int count) { Count = count; } public int Count { get; } }
+        public class SpanOnly { public SpanOnly(System.Span<int> data) { } }
+        public class UndefinedDefault { public UndefinedDefault(int id, Mode? mode = (Mode)77, DayOfWeek? day = DayOfWeek.Friday) { Seen = (mode, day); } public (Mode?, DayOfWeek?) Seen { get; } }
         public class CopyOnly { public CopyOnly(CopyOnly other) { } }
         public class Link { public Link(Link? next) { Next = next; } public Link? Next { get; } }
         public class CaseClash { public CaseClash(int ab, int AB) { First = ab; Second = AB; } public int First { get; } public int Second { get; } }
@@ -283,6 +287,8 @@ namespace Rql.Tests
             Assert.Null(v.Done);
             Assert.StartsWith("no parameter or member 'Done'", Fails<Defaults>("{Done: null}"));
             Assert.Equal(2f, Build<ByIn>("{At: {y: 2}}").At.y);
+            Assert.Equal(((Mode?)77, (DayOfWeek?)DayOfWeek.Friday), Build<UndefinedDefault>("{id: 1}").Seen);
+            Assert.Equal((null, (DayOfWeek?)DayOfWeek.Monday), Build<UndefinedDefault>("{mode: null, day: Monday}").Seen);
         }
 
         [Fact]
@@ -290,6 +296,9 @@ namespace Rql.Tests
         {
             Assert.StartsWith("cannot construct PrivateOnly", Fails<PrivateOnly>("{a: 1}"));
             Assert.StartsWith("cannot construct ByRef", Fails<ByRef>("{a: 1}"));
+            Assert.StartsWith("cannot construct SpanOnly", Fails<SpanOnly>("{data: [1]}"));
+            Assert.Equal(0, Build<StackOnly>("{}").Count);
+            Assert.Equal("no parameter or member 'data' on StackOnly; constructors: StackOnly(int count)", Fails<StackOnly>("{data: [1]}"));
             Assert.StartsWith("cannot construct CopyOnly", Fails<CopyOnly>("{other: null}"));
             Assert.Equal("the constructor Throws(int value) failed: must be positive (Parameter 'value')", Fails<Throws>("{value: 1}"));
         }
