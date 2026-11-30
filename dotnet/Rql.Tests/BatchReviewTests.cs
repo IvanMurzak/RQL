@@ -499,8 +499,11 @@ namespace Rql.Tests
             e.AddAdapter(new Wrapped());
             Assert.False(e.TryConvertValue("x", typeof(Bad), out _, out var error));
             Assert.Equal("InvalidOperationException: why", error);
-            Assert.False(e.TryEvaluateValue("\"x\"", typeof(Bad), out _, out error));
+            Assert.False(e.TryEvaluateValue("\"x\"", typeof(Bad), out _, out error, out var thrown));
             Assert.Equal("InvalidOperationException: why", error);
+            Assert.Equal("why", thrown!.GetBaseException().Message);
+            Assert.False(e.TryConvertValue(5, typeof(DateTime), out _, out error, out thrown));
+            Assert.Null(thrown);
         }
 
         private sealed class Wrapped : RqlTypeAdapter<Bad>

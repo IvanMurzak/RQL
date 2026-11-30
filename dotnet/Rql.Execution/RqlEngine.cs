@@ -652,8 +652,12 @@ namespace Rql.Execution
         /// coerce it to <paramref name="target"/> with the same rules as <c>set</c> (adapters, <c>$type</c>, enums).
         /// A bare word (<c>Directional</c>, <c>$name</c>) reads as text, so enum values need no quotes. Used for tool arguments.
         /// </summary>
-        public bool TryEvaluateValue(string text, Type target, out object? value, out string? error)
+        public bool TryEvaluateValue(string text, Type target, out object? value, out string? error) => TryEvaluateValue(text, target, out value, out error, out _);
+
+        /// <param name="thrown">What the host's code threw while the value was coerced (<paramref name="error"/> tells it); null: it was refused.</param>
+        public bool TryEvaluateValue(string text, Type target, out object? value, out string? error, out Exception? thrown)
         {
+            thrown = null;
             value = null;
             error = null;
             Expr e;
@@ -675,7 +679,7 @@ namespace Rql.Execution
                 return false;
             }
             catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
-            catch (Exception ex) when (V.Host(ex)) { value = null; error = ThrewText(ex); return false; }
+            catch (Exception ex) when (V.Host(ex)) { value = null; error = ThrewText(thrown = ex); return false; }
         }
 
         /// <summary>The end of the reason when <see cref="TryEvaluateValue"/> refuses a value that names a destroyed object: such a text is no other value.</summary>
@@ -691,14 +695,18 @@ namespace Rql.Execution
         /// Host API: as <see cref="TryEvaluateValue"/> for a value that needs no evaluation, coerced as it is; a
         /// <see cref="System.Text.Json.JsonElement"/> reaches a type's converter, or a JSON value, with every digit it has.
         /// </summary>
-        public bool TryConvertValue(object? raw, Type target, out object? value, out string? error)
+        public bool TryConvertValue(object? raw, Type target, out object? value, out string? error) => TryConvertValue(raw, target, out value, out error, out _);
+
+        /// <param name="thrown">What the host's code threw (<paramref name="error"/> tells it); null: the value was refused.</param>
+        public bool TryConvertValue(object? raw, Type target, out object? value, out string? error, out Exception? thrown)
         {
+            thrown = null;
             value = null;
             var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(new LitExpr(null), Array.Empty<Stage>()));
             using var running = x.Run();
             try { return Coerce.TryTo(x.Kernel, raw, target, out value, out error); }
             catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
-            catch (Exception ex) when (V.Host(ex)) { value = null; error = ThrewText(ex); return false; }
+            catch (Exception ex) when (V.Host(ex)) { value = null; error = ThrewText(thrown = ex); return false; }
         }
 
         // What the host's code threw, not how reflection reports it.
