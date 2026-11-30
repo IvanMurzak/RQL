@@ -418,6 +418,7 @@ namespace Rql.Tests
             Assert.Equal("{$type:D,A:0}", AgentFormat.Cell(e.Present(new[] { new D() }, typeof(IEnumerable<B>)).Items!.Single()));
             Assert.Equal("{A:0}", AgentFormat.Cell(e.Present(new[] { new D() }, typeof(D[])).Items!.Single()));
             Assert.Equal("{A:0}", AgentFormat.Cell(e.Present(new[] { new D() }).Items!.Single()));
+            Assert.Equal("{A:0}", AgentFormat.Cell(e.Present(new[] { new D() }, typeof(int)).Items!.Single())); // no place of it
         }
 
         [JsonDerivedType(typeof(Two2), "One1")] [JsonDerivedType(typeof(One1), "one")] public abstract class Named { public int N { get; set; } }

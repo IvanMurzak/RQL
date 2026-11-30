@@ -641,7 +641,7 @@ namespace Rql.Execution
         private Type? ElementOf(TypeInfo list, Type? declared)
         {
             if (!IsResult) return null;
-            if (declared == null || declared == list.Type) return list.ElementType ?? typeof(object);
+            if (declared == null || declared == list.Type || !declared.IsAssignableFrom(list.Type)) return list.ElementType ?? typeof(object);
             return _x.Types.Info(Nullable.GetUnderlyingType(declared) ?? declared) is { } place && (place.IsList || place.IsMap) ? place.ElementType ?? typeof(object) : typeof(object);
         }
 
