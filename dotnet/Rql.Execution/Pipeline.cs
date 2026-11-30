@@ -1216,7 +1216,7 @@ namespace Rql.Execution
             if (a.GetType().IsValueType && a.GetType() == b.GetType())
             {
                 var info = _model.Info(a.GetType());
-                return info.IsStruct ? StructEquals(info, a, b, depth) : a.Equals(b);
+                return info.IsStruct ? StructEquals(info, a, b, depth) : V.OwnEquals(a, b);
             }
             if (ReferenceEquals(a, b)) return true;
             if (a.GetType() != b.GetType()) return false;
@@ -1241,7 +1241,7 @@ namespace Rql.Execution
         /// </summary>
         private bool StructEquals(TypeInfo info, object a, object b, int depth)
         {
-            if (info.ImplicitMembers.Count == 0) return a.Equals(b);
+            if (info.ImplicitMembers.Count == 0) return V.OwnEquals(a, b);
             if (_structDepth >= MaxStructKeyDepth) return true;
             _structDepth++;
             try
@@ -1310,7 +1310,7 @@ namespace Rql.Execution
             if (o.GetType().IsValueType)
             {
                 var info = _model.Info(o.GetType());
-                if (!info.IsStruct || info.ImplicitMembers.Count == 0) return o.GetHashCode();
+                if (!info.IsStruct || info.ImplicitMembers.Count == 0) return V.OwnHash(o);
                 int h = o.GetType().GetHashCode();
                 if (_structDepth >= MaxStructKeyDepth) return h;
                 _structDepth++;

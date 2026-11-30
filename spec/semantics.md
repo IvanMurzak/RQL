@@ -759,7 +759,8 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   the one a literal and a path name the key by. A path finds it among the map's keys and builds nothing.
   Scalars have their own text (`"true"`, `"1.5"`, enum names, the text scalars' forms; an integer key takes no fraction). A value whose type adapter encodes it
   as text or a number has that (`"(1, 2, 3)"`), read back by the adapters' coercion; a key of another struct its members as
-  JSON (`"{\"X\":1,\"Y\":2}"`), read back as an object literal; an object its `$ref`, which resolves to that object. In .NET a class
+  JSON (`"{\"X\":1,\"Y\":2}"`), read back as an object literal (objects in it are their `$ref`,
+  and one longer than a whole result, §6, is shortened like a query's value, which names no new key); an object its `$ref`, which resolves to that object. In .NET a class
   with its own `ToString` and neither identity nor adapter is shown by that text, which names no key. A host's text coercion (below)
   reads keys too. A text that is none of these is `coercion-failed` (`invalid key '…'`).
 * **Host text coercion**: a host MAY register a text coercion that converts a string written to a struct or object
@@ -982,7 +983,7 @@ Recorded from the TypeScript and C++ ports (`typescript/SPEC-QUESTIONS.md`, `cpp
 | `$type` of scalars/collections | Portable only for objects, structs and enums (the short declared type name). For scalars and collections it is runtime-specific. |
 | Session handles without a liveness hook | Hosts SHOULD provide liveness. Without it a runtime MAY re-validate `Type@n` by reachability over owning members (an object only reachable through references then reports `stale-ref`). |
 | Integers in JSON | Any JSON number with an integral value (`2`, `2.0`) — in plans and budgets. |
-| Digits beyond a double | Numbers are doubles. A runtime with wider integers (.NET) keeps an integer literal that no double holds exactly (in text and in plans), compares and converts two integers by their own values and encodes integers exactly. A literal of more than 15 digits keeps them besides the number (.NET; nested in other literals and in plans too), so a decimal (28 digits), an integer of any width, a map key or JSON it is written to gets every digit; everything else, host functions and adapters included, sees the double. Arithmetic and aggregates are in doubles. TypeScript and C++ read such literals as the nearest double (feature matrix): portable plans pass such ids as text through a host function. |
+| Digits beyond a double | Numbers are doubles. A runtime with wider integers (.NET) keeps an integer literal that no double holds exactly (in text and in plans), compares and converts two integers by their own values and encodes integers exactly. A literal of more than 15 digits keeps them besides the number (.NET; nested in other literals and in plans too), so a decimal (28 digits), an integer of any width, a map key or JSON it is written to gets every digit, and an exact number it is compared with is compared by them (however it is written: `1e20`, `5.0`); everything else, host functions and adapters included, sees the double. Arithmetic and aggregates are in doubles. TypeScript and C++ read such literals as the nearest double (feature matrix): portable plans pass such ids as text through a host function. |
 | List assignment | Uses the runtime's natural semantics (alias in .NET/JS, copy in C++). Portable callers must not rely on aliasing. |
 | Extension stages | SHOULD be lazy (pull-based) so `first` bounds work; a runtime whose extension contract materializes input must say so. |
 | `maxOutputBytes` | Advisory size budget in UTF-8 bytes of the compact JSON encoding; runtimes may approximate within ±10%. |

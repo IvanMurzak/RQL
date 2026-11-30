@@ -179,5 +179,40 @@ namespace Rql.Tests
                 Assert.Equal((true, got), (r.Ok, c.Got));
             }
         }
+
+        public class Town { public string Name { get; set; } = ""; public int Reads; public Dictionary<Road, int> Roads { get; } = new Dictionary<Road, int>(); public int Secret { get { Reads++; return 1; } } }
+        public struct Road { public Town To { get; set; } public int Km { get; set; } }
+        public struct Loop { public Dictionary<Loop, int>? In { get; set; } public int N { get; set; } public override bool Equals(object? o) => o is Loop l && l.N == N; public override int GetHashCode() => N; }
+        public struct Wide { public int[] Many { get; set; } }
+        private sealed class Failing : IEqualityComparer<Vector3> { public bool On; public bool Equals(Vector3 a, Vector3 b) => a == b; public int GetHashCode(Vector3 v) => On ? throw new InvalidOperationException("cmp") : 0; }
+
+        // A key never reads into the graph: objects in it are references, what holds itself ends, what is too long is shortened.
+        [Fact]
+        public void KeysEnd()
+        {
+            var o = new Owner();
+            var e = Engine(o);
+            Town a = new Town { Name = "a" }, b = new Town { Name = "b" };
+            a.Roads[new Road { To = b, Km = 1 }] = 5;
+            b.Roads[new Road { To = a, Km = 2 }] = 6;
+            o.M = a.Roads;
+            var shown = InTime(() => Json(e.Execute("o | select M").Rows![0][0]));
+            Assert.StartsWith("{\"{\\\"To\\\":{\\\"$ref\\\":\\\"Town@", shown);
+            Assert.EndsWith(",\\\"name\\\":\\\"b\\\"},\\\"Km\\\":1}\":5}", shown);
+            Assert.Equal((0, 0), (a.Reads, b.Reads));
+            Assert.Equal(shown, Json(InTime(() => e.Present(a.Roads)).Items![0]));
+            var key = JsonValue.Create(JsonNode.Parse(shown)!.AsObject().Single().Key)!.ToJsonString();
+            Assert.Equal("5", Json(e.Execute($"o | select M[{key}]").Rows![0][0]));
+            var loop = new Dictionary<Loop, int>();
+            loop[new Loop { In = loop, N = 3 }] = 7;
+            Assert.Equal("{\"{\\\"In\\\":{\\\"{\\\\\\\"In\\\\\\\":\\\\\\\"…\\\\\\\",\\\\\\\"N\\\\\\\":3}\\\":7},\\\"N\\\":3}\":7}", Json(InTime(() => e.Present(loop)).Items![0]));
+            var wide = Json(InTime(() => e.Present(Enumerable.Range(0, 3).ToDictionary(i => new Wide { Many = Enumerable.Range(i, 10_000).ToArray() }, i => i))).Items![0]);
+            Assert.Equal("{" + string.Join(",", Enumerable.Range(0, 3).Select(i => "\"{\\\"Many\\\":[" + string.Join(",", Enumerable.Range(i, 20)) + ",\\\"…+9980\\\"]}\":" + i)) + "}", wide);
+            var comparer = new Failing();
+            o.M = new Dictionary<Vector3, int>(comparer) { [new Vector3(1, 0, 0)] = 1 };
+            comparer.On = true;
+            foreach (var q in new[] { "o | select M[\"(1, 0, 0)\"]", "o | set M[\"(1, 0, 0)\"] = 2" })
+                Assert.Equal("getter-threw", e.Execute(q, options: new QueryOptions { AllowMutation = q.Contains("set") }).Diagnostics[0].Code);
+        }
     }
 }

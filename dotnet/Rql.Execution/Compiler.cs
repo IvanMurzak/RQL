@@ -723,7 +723,7 @@ namespace Rql.Execution
                 }
             }
             finally { _structDepth--; }
-            if (compared == 0) return a.Equals(b); // nothing visible to compare: the struct's own equality
+            if (compared == 0) return V.OwnEquals(a, b); // nothing visible to compare: the struct's own equality
             return unknown ? (bool?)null : true;
         }
 
@@ -833,7 +833,7 @@ namespace Rql.Execution
                 if (b is Enum eb && eb.GetType() == ea.GetType()) return va.CompareTo(Convert.ToDouble(eb, CultureInfo.InvariantCulture));
                 if (V.TryNumber(b, out var db2)) return va.CompareTo(db2);
                 if (b is string bs && TryParseEnum(model, ea.GetType(), bs, out var ev)) return va.CompareTo(Convert.ToDouble(ev, CultureInfo.InvariantCulture));
-                return null;
+                return JsonCompare(model, kernel, a, b);
             }
             if (V.IsString(a) && V.IsString(b)) return Math.Sign(string.CompareOrdinal(V.AsString(a), V.AsString(b)));
             if (Content.IsJsonValue(a) || Content.IsJsonValue(b)) return JsonCompare(model, kernel, a, b);

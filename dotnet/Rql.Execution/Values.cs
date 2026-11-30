@@ -132,8 +132,25 @@ namespace Rql.Execution
             return double.Parse(m.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
         }
 
-        private static double ToDouble(BigInteger v) =>
-            v >= long.MinValue && v <= long.MaxValue ? (double)(long)v : double.Parse(v.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
+        /// <summary>The nearest double (the runtime's own conversion truncates), infinity beyond the range.</summary>
+        private static double ToDouble(BigInteger v)
+        {
+            if (v >= long.MinValue && v <= long.MaxValue) return (double)(long)v;
+            // The top 62 bits, the last of them set when a bit below them is: rounding sees that more follows.
+            var abs = BigInteger.Abs(v);
+            var bytes = abs.ToByteArray();
+            int last = bytes.Length - 1;
+            if (bytes[last] == 0) last--; // the sign byte
+            if (last >= 128) return v.Sign < 0 ? double.NegativeInfinity : double.PositiveInfinity; // past 2^1024
+            int bits = last * 8;
+            for (int b = bytes[last]; b != 0; b >>= 1) bits++;
+            int shift = bits - 62;
+            var head = abs >> shift;
+            long top = (long)head;
+            if (head << shift != abs) top |= 1;
+            double d = (double)top * BitConverter.Int64BitsToDouble((1023L + shift) << 52);
+            return v.Sign < 0 ? -d : d;
+        }
 
         /// <summary>The numeric types without a type code of their own.</summary>
         private static bool TryWide(object? v, out double d)
@@ -180,11 +197,16 @@ namespace Rql.Execution
         public static int ExactOrder(object? a, object? b, double d)
         {
             if (Math.Abs(d) < MaxExactInteger) return 0;
-            var ea = Exact(a);
-            var eb = Exact(b);
-            if (ea == null && eb == null) return 0;
+            // The digits of a literal (§12) say more than its double to an exact number, and nothing to another double.
+            var ea = a is double ? Digits(a) : Exact(a);
+            var eb = b is double ? Digits(b) : Exact(b);
+            if (ea == null && eb == null || (a is double && b is double && (ea == null || eb == null))) return 0;
             return (ea ?? Integer(a)) is BigInteger ia && (eb ?? Integer(b)) is BigInteger ib ? ia.CompareTo(ib) : 0;
         }
+
+        /// <summary>The integer a literal's digits are ("9007199254740993.0", "1.5e20" of more digits than a double is sure to hold); null: none.</summary>
+        private static BigInteger? Digits(object? literal) =>
+            PlanCodec.DigitsOf(literal) is string digits && BigInteger.TryParse(digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? n : (BigInteger?)null;
 
         /// <summary>The value of any integral number (a double within 2^53 included, which is exactly an integer); null otherwise.</summary>
         public static BigInteger? Integer(object? v)

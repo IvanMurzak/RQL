@@ -42,8 +42,8 @@ namespace Rql.Execution
             plain = null;
             try
             {
-                if (v == null || !TryJson(v, out var json) || json.ValueKind == JsonValueKind.Object || json.ValueKind == JsonValueKind.Array || json.ValueKind == JsonValueKind.Undefined) return false;
-                plain = JsonForm.Literal(json);
+                if (v == null || !TryJson(v, out var json) || json.ValueKind == JsonValueKind.Object || json.ValueKind == JsonValueKind.Array) return false;
+                plain = json.ValueKind == JsonValueKind.Undefined ? null : JsonForm.Literal(json); // shown as null
                 return true;
             }
             catch (Exception ex) when (V.Host(ex)) { return false; } // a disposed document

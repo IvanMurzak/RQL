@@ -1213,6 +1213,10 @@ namespace Rql.Execution
         public int MaxDepth { get; }
         public int TimeoutMs { get; }
         public int MaxOutputBytes { get; }
+
+        private Encoder? _keys;
+        /// <summary>The encoder of map keys that are structs.</summary>
+        public Encoder Keys => _keys ??= Encoder.ForKeys(this);
         public int MaxMutationTargets { get; }
         public bool TrackPaths { get; set; }
 

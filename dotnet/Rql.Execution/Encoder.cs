@@ -42,9 +42,10 @@ namespace Rql.Execution
 
         private int Levels => _full ? _expand : Math.Min(_expand, TightExpand);
 
-        public Encoder(Exec x, int expand = 0)
+        public Encoder(Exec x, int expand = 0, bool forKeys = false)
         {
             _x = x;
+            _forKeys = forKeys;
             _expand = expand;
             _full = expand > 0;
             _encode = Encode;
@@ -417,7 +418,7 @@ namespace Rql.Execution
         }
 
         /// <summary>A result's item that is far past every budget: what it has left is "…" (strings are never cut).</summary>
-        private bool PastItem => IsResult && _size - _itemStart > 4L * _x.MaxOutputBytes;
+        private bool PastItem => IsResult && _size - _itemStart > 4L * (_forKeys ? _x.Engine.Defaults.MaxFullResultBytes : _x.MaxOutputBytes);
 
         /// <summary>A list or map written out, noted when it has more elements than it may have past the budget.</summary>
         private JsonNode Long(JsonNode list, int elements, string? rest = null, bool failed = false)
@@ -454,6 +455,7 @@ namespace Rql.Execution
         /// </summary>
         private JsonObject Whole(object o, TypeInfo info, int depth)
         {
+            if (_forKeys) return Reference(o, info);
             if (!IsResult)
                 return info.IdMember != null || info.DisplayMember != null || depth > 1 ? Summary(o, info) : Members(o, info, depth);
             // A result shows data: only the host's own objects, and nested ones that ref() gives back, are references (spec §6 "Results").
@@ -698,22 +700,40 @@ namespace Rql.Execution
             if (info.IsContent && Content.TextOf(key, _x.MaxOutputBytes) is string text) return text;
             if (info.IsObject && !info.IsReflection)
                 return info.HasHostIdentity || info.IdMember != null || key.GetType().GetMethod("ToString", Type.EmptyTypes)?.DeclaringType == typeof(object) ? _x.Engine.RefOf(key) : Compiler.ToText(key);
-            if (info.IsStruct && info.ImplicitMembers.Count > 0 && (_keys ??= new Encoder(_x, RqlEngine.MaxPresentLevels)).WholeKey(key) is string json) return json;
+            if (info.IsStruct && info.ImplicitMembers.Count > 0) return _x.Keys.WholeKey(key);
             return Compiler.ToText(key);
         }
 
-        /// <summary>Encodes keys: each whole, whatever the result around it has room for, so a key always has the same text.</summary>
-        private Encoder? _keys;
+        /// <summary>
+        /// Encodes keys (<see cref="Exec.Keys"/>): structs and lists whole, whatever the result around them has room for, so a key always
+        /// has the same text; objects as references, so a key never reads into the graph.
+        /// </summary>
+        private readonly bool _forKeys;
 
-        // Null: longer than a whole result.
-        private string? WholeKey(object key)
+        internal static Encoder ForKeys(Exec x) => new Encoder(x, RqlEngine.MaxPresentLevels, forKeys: true);
+
+        private bool _inKey;
+
+        /// <summary>The JSON of a struct's members. One longer than a whole result is shortened to the limits of a query.</summary>
+        private string WholeKey(object key)
         {
-            _size = _itemStart = _json = 0;
-            _values = _whole = 0;
-            _full = true;
-            _cuts.Clear();
-            var json = Encode(key, 1);
-            return _full ? json!.ToJsonString(KeyJson) : null;
+            // A key inside a key is a part of it: lists and maps that hold themselves are seen by one encoder.
+            if (_inKey) return Encode(key, 1)!.ToJsonString(KeyJson);
+            _inKey = true;
+            try
+            {
+                _size = _itemStart = _json = 0;
+                _values = _whole = 0;
+                _full = true;
+                _cuts.Clear();
+                var json = Encode(key, 1);
+                return (_full ? json : Tighten(json))!.ToJsonString(KeyJson);
+            }
+            finally
+            {
+                _inKey = false;
+                _open.Clear();
+            }
         }
 
         // Keys are read, not embedded in HTML.

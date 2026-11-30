@@ -1441,8 +1441,12 @@ namespace Rql.Execution
             return meant;
         }
 
-        private static bool Holds(object map, TypeInfo info, object key) =>
-            map is IDictionary d ? d.Contains(key) : V.EnumerateMap(map, info).Any(e => key.Equals(((MapEntry)e!).Key));
+        // The map's comparer and the key's equality are host code.
+        private static bool Holds(object map, TypeInfo info, object key)
+        {
+            try { return map is IDictionary d ? d.Contains(key) : V.EnumerateMap(map, info).Any(e => key.Equals(((MapEntry)e!).Key)); }
+            catch (Exception ex) when (V.Host(ex)) { throw V.ReadFailed(map, ex); }
+        }
 
         private static bool TryReference(Exec x, string text, TypeInfo type, out object? result)
         {

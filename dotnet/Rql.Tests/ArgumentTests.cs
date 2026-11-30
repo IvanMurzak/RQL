@@ -193,7 +193,7 @@ namespace Rql.Tests
             // As a number it is the double it always was.
             Assert.True(Run(e, $"o | set F = {text}").Ok);
             Assert.Equal(double.Parse(text, System.Globalization.CultureInfo.InvariantCulture), o.F);
-            if (!text.Contains('e')) Assert.Equal("1", Json(e.Execute($"o | where D == {text} | count").Value)); // an exponent: the double's own text
+            Assert.Equal("1", Json(e.Execute($"o | where D == {text} and D <= {text} and D in [{text}] | count").Value));
             if (Math.Abs(exact) < 9007199254740992m) Assert.Equal("1", Json(e.Execute($"o | where F == {text} and F >= {text} and D == {text} | count").Value)); // else integers by their own value (§1.1)
         }
 
@@ -321,6 +321,64 @@ namespace Rql.Tests
             Assert.Equal("member 'Id' of Own is read-only", ownError);
             e.AddAdapter(new NoX());
             Assert.Contains("member 'X' of Rec is read-only", Run(e, "h | set Rec = {X: 5}").Diagnostics[0].Message);
+        }
+
+        public enum Pace { Slow = 1, Fast = 2 }
+        public struct Throws { public override bool Equals(object? o) => throw new InvalidOperationException("no"); public override int GetHashCode() => throw new InvalidOperationException("no"); }
+        public class Mix
+        {
+            public decimal D { get; set; } = 12345678901234567890m; public long L { get; set; } = 9007199254740993; public BigInteger B { get; set; } = BigInteger.Parse("1234567890123456789012"); public double F { get; set; } = 1234567890123456789012d;
+            public Pace Fast => Pace.Fast; public Throws T1; public Throws T2;
+            public System.Text.Json.JsonElement J3 { get; } = System.Text.Json.JsonDocument.Parse("3").RootElement; public System.Text.Json.JsonElement JFast { get; } = System.Text.Json.JsonDocument.Parse("\"Fast\"").RootElement; public System.Text.Json.JsonElement None { get; }
+        }
+
+        // A literal's digits against an exact number, its double against a double, whichever way an integer is written.
+        [Theory]
+        [InlineData("D == 12345678901234567890.0 and D <= 12345678901234567890.0 and D in [12345678901234567890.0]")]
+        [InlineData("D == 1.2345678901234567890e19 and 1.2345678901234567890e19 == D")]
+        [InlineData("not (D == 12345678901234567891.0) and D < 12345678901234567891.0")]
+        [InlineData("L == 9007199254740993.0 and not (L == 9007199254740992.0)")]
+        [InlineData("B == 1234567890123456789012.0 and B == 1.234567890123456789012e21 and B != 1234567890123456789013")]
+        [InlineData("F == 1234567890123456789012 and F == 1234567890123456789012.0 and F == 1.234567890123456789012e21")]
+        [InlineData("Fast < J3 and J3 > Fast and Fast <= JFast and not (Fast < JFast)")]
+        [InlineData("None == null and null == None")]
+        public void ExactAgainstExact(string condition)
+        {
+            var e = new RqlEngine();
+            e.AddSource("m", () => new Mix());
+            var r = e.Execute($"m | where {condition} | count");
+            Assert.Equal("1", Json(r.Value));
+        }
+
+        [Fact]
+        public void TheEqualityOfValuesWithoutMembersIsGuarded()
+        {
+            var e = new RqlEngine();
+            e.AddSource("m", () => new Mix());
+            e.AddSource("all", () => new[] { new Throws(), new Throws() });
+            foreach (var (q, shown) in new[] { ("m | where T1 == T2 | count", "0"), ("all | distinct | count", "2"), ("all | group-by $ | count", "2") })
+                Assert.Equal((q, shown), (q, Json(e.Execute(q).Value)));
+        }
+
+        // The nearest double of a wide integer, in time for long ones too.
+        [Fact]
+        public void WideIntegersAsDoubles()
+        {
+            var r = new Random(5);
+            for (int i = 0; i < 20_000; i++)
+            {
+                var bytes = new byte[r.Next(1, 130)];
+                r.NextBytes(bytes);
+                var v = new BigInteger(bytes);
+                if (i % 3 == 0) v = (BigInteger.One << r.Next(1030)) + r.Next(-1, 2);
+                if (i % 5 == 0) v = -v;
+                Assert.True(V.TryNumber(v, out double d, out _));
+                Assert.Equal(double.Parse(v.ToString(), System.Globalization.CultureInfo.InvariantCulture), d);
+            }
+            var e = new RqlEngine();
+            var many = Enumerable.Range(0, 50).Select(i => BigInteger.Pow(10, 100_000) + i).ToList();
+            e.AddSource("many", () => many);
+            Assert.Equal("50", Json(e.Execute("many | distinct | count").Value));
         }
     }
 }
