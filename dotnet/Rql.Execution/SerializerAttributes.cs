@@ -58,8 +58,8 @@ namespace Rql.Execution
         /// <summary>The attributes of a type or member that load.</summary>
         internal static IEnumerable<Attribute> Attributes(MemberInfo member)
         {
-            try { return member.GetCustomAttributes(false).OfType<Attribute>(); }
-            catch (Exception ex) when (!(ex is OutOfMemoryException)) { }
+            var all = LoadedAttributes.TryOf(member);
+            if (all != null) return all;
             // Another attribute that does not load, or throws, must not cost these.
             try { return member.GetCustomAttributes(typeof(JsonAttribute), false).OfType<Attribute>(); }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { return Array.Empty<Attribute>(); }

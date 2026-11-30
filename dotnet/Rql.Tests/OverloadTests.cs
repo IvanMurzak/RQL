@@ -283,5 +283,27 @@ namespace Rql.Tests
             var one = AgentFormat.Render(e.Execute("[1] | call editor.Spawn({name: \"A\"})", null, Mutate), OutputFormat.Table).Split('\n');
             Assert.Equal("$ref|method|result", one[1]);
         }
+    
+        public sealed class Once : IEnumerable<int>
+        {
+            private bool _read;
+            public IEnumerator<int> GetEnumerator() { if (_read) throw new System.InvalidOperationException("read twice"); _read = true; return new List<int> { 1, 2, 3 }.GetEnumerator(); }
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+        public class Taker { public string Got = ""; [RqlCallable] public void Take(List<string> v) => Got = "text"; [RqlCallable] public void Take(List<int> v) => Got = string.Join(",", v); [RqlCallable] public void Nested(List<List<int>> v) => Got = string.Join(",", v.SelectMany(x => x)); }
+
+        // Choosing an overload reads a sequence that can be read only once; the call takes what was read.
+        [Theory, InlineData("Take(f.once())", "1,2,3"), InlineData("Nested([f.once(), [4]])", "1,2,3,4")]
+        public void ASequenceIsReadOnce(string call, string got)
+        {
+            var t = new Taker();
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            e.AddSource("t", () => t);
+            e.AddFunction("f.once", _ => new Once());
+            var r = e.Mutate("t | call " + call);
+            Assert.True(r.Ok, string.Join("; ", r.Diagnostics.Select(d => d.Message)));
+            Assert.Equal(got, t.Got);
+        }
     }
 }

@@ -159,6 +159,14 @@ struct Frame {
     conformance::Vec2 Origin;
 };
 
+struct Denied {
+    std::vector<int> List{1, 2}, Open{1, 2};
+    std::unordered_map<std::string, int> Map{{"k", 1}};
+    std::map<std::string, std::vector<int>> Deep{{"k", {1}}};
+    std::vector<conformance::Vec2> Points{{1, 2}};
+    std::vector<std::shared_ptr<Counter>> Counters;
+};
+
 struct Holder {
     std::unordered_map<std::string, int> Scores;
     std::vector<std::shared_ptr<Counter>> Counters;
@@ -253,6 +261,32 @@ void engine_tests() {
         fe.mutations().enabled = true;
         auto fr = run(fe, R"({"rql":"0.1","source":{"path":["f"]},"stages":[{"op":"set","assign":[{"target":{"path":["Origin","x"]},"value":{"lit":1}}]}]})", true);
         check(!fr.ok && first_code(fr) == "readonly-member" && frame.Origin.x == 0, "set through read-only struct parent → readonly-member");
+    }
+
+    // A denied member is not changed in part either; an object it names is.
+    {
+        auto c = reg.object<Denied>("Denied");
+        c.member("List", &Denied::List).readonly().member("Map", &Denied::Map).readonly().member("Deep", &Denied::Deep).readonly();
+        c.member("Points", &Denied::Points).readonly().member("Counters", &Denied::Counters).readonly();
+        c.member("Open", &Denied::Open);
+        Denied d;
+        d.Counters.push_back(std::make_shared<Counter>());
+        rql::Engine de(reg);
+        de.add_object_source("d", &d);
+        de.mutations().enabled = true;
+        auto set = [&](const std::string& path) {
+            return run(de, R"({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"set","assign":[{"target":{"path":[)" + path + R"(]},"value":{"lit":5}}]}]})", true);
+        };
+        for (const char* path : {R"("List",{"index":0})", R"("Map",{"key":"k"})", R"("Map",{"key":"new"})", R"("Map","k")", R"("Deep",{"key":"k"},{"index":0})", R"("Points",{"index":0},"x")"})
+            check(first_code(set(path)) == "readonly-member", std::string("a part of a denied member: ") + path);
+        auto entry = run(de, R"({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"get","expr":{"path":["Map"]}},{"op":"set","assign":[{"target":{"path":["Value"]},"value":{"lit":5}}]}]})", true);
+        check(first_code(entry) == "readonly-member", "an entry of a denied map");
+        check(d.List[0] == 1 && d.Map.size() == 1 && d.Map["k"] == 1 && d.Deep["k"][0] == 1 && d.Points[0].x == 1, "a denied member is unchanged");
+        check(set(R"("Counters",{"index":0},"Count")").ok && d.Counters[0]->Count == 5, "an object a denied member names");
+        de.mutations().can_write = [](const rql::TypeDescriptor&, const rql::MemberDescriptor& m) { return m.name != "Open"; };
+        check(first_code(set(R"("Open",{"index":0})")) == "permission-denied" && d.Open[0] == 1, "a part of a member the host denies");
+        de.mutations().can_write = nullptr;
+        check(set(R"("Open",{"index":0})").ok && d.Open[0] == 5, "a part of a member nobody denies");
     }
 
     rql::Engine e(reg);
@@ -3375,7 +3409,7 @@ void depth_run() {
         return v;
     });
     for (auto& [open, close] : shapes)
-        for (int n : {1, 60, 120, 127, 128, 200, 1000, 20000}) {
+        for (int n : {1, 60, 99, 100, 101, 200, 1000, 20000}) {
             const std::string expr = repeat(open, n) + R"({"lit":1})" + repeat(close, n);
             for (const std::string& stage : {R"({"op":"where","pred":)" + expr + "}", R"({"op":"select","fields":[{"name":"v","expr":)" + expr + "}]}", R"({"op":"set","assign":[{"target":{"path":["Name"]},"value":)" + expr + "}]}"}) {
                 auto r = arun(e, R"({"rql":"0.1","source":{"path":["g"]},"stages":[)" + stage + "]}", true);

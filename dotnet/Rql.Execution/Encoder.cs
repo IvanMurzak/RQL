@@ -933,7 +933,7 @@ namespace Rql.Execution
         // A record's is the compiler's: every member, those that are ignored too.
         private static bool HasOwnText(Type t) =>
             t.GetMethod("ToString", Type.EmptyTypes) is { } text && text.DeclaringType != typeof(object) && text.DeclaringType != typeof(ValueType)
-            && !text.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute), false);
+            && !LoadedAttributes.Has<System.Runtime.CompilerServices.CompilerGeneratedAttribute>(text, inherit: false);
 
         /// <summary>
         /// Encodes keys (<see cref="Exec.Keys"/>): structs and lists whole, whatever the result around them has room for, so a key always

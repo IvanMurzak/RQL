@@ -74,7 +74,7 @@ namespace Rql.Execution
                 foreach (var m in t.GetMember(name, MemberTypes.Field | MemberTypes.Property, flags))
                 {
                     bool shown = m is FieldInfo f ? f.IsPublic : ((PropertyInfo)m).GetAccessors().Length > 0;
-                    if (shown ? !owner.ByName.ContainsKey(m.Name) : m.IsDefined(typeof(RqlIgnoreAttribute)) || m.IsDefined(typeof(RqlReadOnlyAttribute))) return true;
+                    if (shown ? !owner.ByName.ContainsKey(m.Name) : LoadedAttributes.Has<RqlIgnoreAttribute>(m, unknown: true) || LoadedAttributes.Has<RqlReadOnlyAttribute>(m, unknown: true)) return true;
                 }
             return false;
         }
@@ -253,11 +253,7 @@ namespace Rql.Execution
         /// <summary>Whether a literal builds (some values of) the type through a constructor with parameters.</summary>
         public bool ByConstructor => Candidates.Length > 0 && (!Parameterless || TakesReadOnly);
 
-        private static bool IsMarked(ConstructorCandidate c)
-        {
-            try { return c.Info.GetCustomAttributes(false).Any(a => a.GetType().Name == "JsonConstructorAttribute"); }
-            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; } // an attribute that does not load
-        }
+        private static bool IsMarked(ConstructorCandidate c) => LoadedAttributes.Of(c.Info).Any(a => a.GetType().Name == "JsonConstructorAttribute");
 
         private static bool Unbindable(ParameterInfo p)
         {

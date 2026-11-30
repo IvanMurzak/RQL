@@ -16,7 +16,7 @@ export interface TextSpan {
 export type LiteralValue = null | boolean | number | string;
 
 /** The levels of an expression that parsers, codecs and executors take: deeper ones are refused, not followed (spec §11). */
-export const MAX_EXPR_DEPTH = 128;
+export const MAX_EXPR_DEPTH = 100;
 
 export interface LitExpr {
   readonly kind: 'lit';

@@ -351,7 +351,7 @@ namespace Rql.Execution
 
         private static object? Literal(JsonElement e, int depth)
         {
-            if (depth > RqlParser.MaxNesting) throw Refused($"JSON nested deeper than {RqlParser.MaxNesting} levels");
+            if (depth > RqlParser.MaxValueNesting) throw Refused($"JSON nested deeper than {RqlParser.MaxValueNesting} levels");
             switch (e.ValueKind)
             {
                 case JsonValueKind.Object:

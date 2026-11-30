@@ -21,7 +21,7 @@ function engine(): RqlEngine {
 
 for (const [name, make] of Object.entries(texts)) {
   test(`depth of ${name}`, () => {
-    for (const n of [1, 30, 63, 64, 127, 130, 1000, 3000, 100_000]) {
+    for (const n of [1, 29, 30, 99, 102, 1000, 3000, 100_000]) {
       const e = engine();
       for (const q of [make(n), 's | where ' + make(n), 's | set Any = ' + make(n)]) {
         const r = e.execute(q, {}, { allowMutation: true, dryRun: true });
@@ -35,16 +35,16 @@ for (const [name, make] of Object.entries(texts)) {
 test('depth of plans', () => {
   const shapes: [string, string][] = [['{"op":"not","args":[', ']}'], ['{"call":"b","args":[],"on":', '}'], ['{"path":["a"],"on":', '}'], ['{"list":[', ']}'], ['{"object":[{"key":"a","value":', '}]}']];
   for (const [open, close] of shapes) {
-    for (const n of [10, 127, 128, 1000]) {
+    for (const n of [10, 99, 100, 1000]) {
       const json = '{"rql":"0.1","source":{"path":["s"]},"stages":[{"op":"where","pred":' + open.repeat(n) + '{"lit":1}' + close.repeat(n) + '}]}';
-      if (n >= 128) assert.throws(() => deserializePlan(json), /deeper than 128/);
+      if (n >= 100) assert.throws(() => deserializePlan(json), /deeper than 100/);
       else assert.ok(!engine().execute(deserializePlan(json)).diagnostics.some((d) => d.code === 'internal-error'));
     }
   }
   let expr: Expr = { kind: 'lit', value: 1 };
   for (let i = 0; i < 50_000; i++) expr = { kind: 'call', name: 'len', args: [expr] };
   const plan: QueryPlan = { version: '0.1', source: expr, stages: [] };
-  assert.ok(/deeper than 128/.test(engine().execute(plan).diagnostics[0]!.message));
+  assert.ok(/deeper than 100/.test(engine().execute(plan).diagnostics[0]!.message));
 });
 
 test('depth of values', () => {

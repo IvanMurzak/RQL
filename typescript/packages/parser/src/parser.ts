@@ -30,7 +30,7 @@ const COMPARE_OPS: ReadonlyMap<string, ExprOp> = new Map<string, ExprOp>([
 const WORD_OPS: ReadonlySet<string> = new Set(['contains', 'starts-with', 'ends-with', 'matches']);
 
 /** Maximum expression nesting (spec §11 reference value). */
-export const MAX_NESTING = 64;
+export const MAX_NESTING = 30;
 /** Maximum binary operators per query (spec §11 reference value). */
 export const MAX_OPERATORS = 1000;
 

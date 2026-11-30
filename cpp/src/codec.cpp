@@ -562,9 +562,9 @@ namespace {
 thread_local int g_expr_depth = 0;
 struct DepthGuard {
     DepthGuard() {
-        if (++g_expr_depth > 128) {
+        if (++g_expr_depth > 100) {
             --g_expr_depth;
-            invalid("expression nesting exceeds 128 levels");
+            invalid("expression nesting exceeds 100 levels");
         }
     }
     ~DepthGuard() { --g_expr_depth; }

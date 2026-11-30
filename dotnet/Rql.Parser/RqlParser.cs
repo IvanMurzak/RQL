@@ -465,8 +465,10 @@ namespace Rql
             finally { _nesting--; }
         }
 
-        /// <summary>Maximum expression nesting; deeper input is rejected instead of overflowing the stack.</summary>
-        public const int MaxNesting = 64;
+        /// <summary>Maximum expression nesting; deeper input is rejected instead of overflowing the stack: the deepest takes half of a 256 KB one (measured, see <see cref="Expr.MaxDepth"/>).</summary>
+        public const int MaxNesting = 30;
+        /// <summary>Levels of JSON and lists in a value, which take less.</summary>
+        internal const int MaxValueNesting = 64;
         private int _nesting;
         /// <summary>Operator count cap: left-deep chains (a+a+a…) would otherwise build arbitrarily deep trees.</summary>
         public const int MaxOperators = 1000;

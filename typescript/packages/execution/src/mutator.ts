@@ -74,6 +74,10 @@ abstract class Slot {
   get denyReason(): string {
     return '';
   }
+  /** The host says that what is read here is not changed, in part neither: not only a place that cannot be assigned. */
+  denied(_x: Exec): boolean {
+    return false;
+  }
 }
 
 class MemberSlot extends Slot {
@@ -111,6 +115,11 @@ class MemberSlot extends Slot {
       return false;
     }
     return true;
+  }
+  override denied(x: Exec): boolean {
+    if (this.m.writeDenied) return true;
+    const policy = x.engine.mutations.canWrite;
+    return policy !== undefined && (this.policyDenied = !policy(this.declaring, this.m));
   }
   override get denyCode(): 'readonly-member' | 'permission-denied' {
     return this.policyDenied ? 'permission-denied' : 'readonly-member';
@@ -642,18 +651,16 @@ export class Mutator {
     for (let i = 0; i < segs.length; i++) {
       const slot = this.slotOf(cur, declared, segs[i]!, lbl, i === 0);
       if (i === segs.length - 1) {
-        // Every copy on the way (struct or copy-on-read member) is written back into its parent: those
-        // parent slots must be writable and allowed too.
-        for (let j = chain.length - 1; j >= 0 && this.needsWriteBack(chain[j]!.slot, chain[j]!.value); j--) {
-          const c = chain[j]!;
-          if (!c.slot.writable(this.x)) {
-            throw new RqlError(
-              c.slot.denyCode,
-              `'${lbl}' on ${this.refOf(root)} is not writable: '${segmentToString(segs[j]!)}' is a copy (value type or copy-on-read member) that must be written back through a non-writable member${c.slot.denyReason}`,
-            );
-          }
-        }
         const containers = [root, ...chain.map((c) => c.value)];
+        const no = this.refusing(chain.map((c) => c.slot), containers);
+        if (no !== undefined) {
+          const by = chain[no.at]!.slot;
+          const seg = segmentToString(segs[no.at]!);
+          throw new RqlError(
+            by.denyCode,
+            `'${lbl}' on ${this.refOf(root)} is not writable: ${no.copy ? `'${seg}' is a copy (value type or copy-on-read member) that must be written back through a non-writable member` : `it is a part of '${seg}'`}${by.denyReason}`,
+          );
+        }
         const steps = [...chain.map((c) => c.slot), slot].map((sl, n) => sl.step(containers[n]!));
         return { slot, containers, steps, owner: this.ownerOf(root, chain) };
       }
@@ -708,15 +715,38 @@ export class Mutator {
     if (containers.every((c, i) => c === w.containers[i] || this.x.types.infoOf(c).kind === 'struct')) return;
     const last = containers.length - 1;
     w.refused = true;
-    for (let i = last; i >= 0; i--) {
-      if (i < last && !this.needsWriteBack(slots[i]!, containers[i + 1]!)) continue; // the copies on the way are written back
-      const slot = slots[i]!;
-      if (!slot.writable(this.x)) throw new RqlError(slot.denyCode, `'${w.label}' is not writable${slot.denyReason} on the object that an earlier write put there`);
-    }
+    const way = slots.slice(0, last);
+    const by = slots[last]!.writable(this.x) ? way[this.refusing(way, containers)?.at ?? last] : slots[last];
+    if (by !== undefined) throw new RqlError(by.denyCode, `'${w.label}' is not writable${by.denyReason} on the object that an earlier write put there`);
     const rejected = slots[last]!.validate(containers[last]!, w.new);
     if (rejected !== undefined) throw new RqlError('invalid-value', rejected);
     if (slots[last]!.canRead) w.old = safeGet(slots[last]!, containers[last]!, w.label);
     w.refused = false;
+  }
+
+  /**
+   * The step of the way to what is written that refuses the write. Every copy (struct or copy-on-read member) is written back into
+   * its parent: that must be writable and allowed too. What a list, a map or a struct holds is a part of the member that holds it, up
+   * to the first object: a member that is denied (not only unassignable, like a getter-only collection) is not changed in part either.
+   * `containers`: what each step is read from, then what is written.
+   */
+  private refusing(way: readonly Slot[], containers: readonly object[]): { at: number; copy: boolean } | undefined {
+    let copied = true;
+    let part = true;
+    for (let j = way.length - 1; j >= 0 && (copied || part); j--) {
+      const value = containers[j + 1]!;
+      copied &&= this.needsWriteBack(way[j]!, value);
+      if (copied && !way[j]!.writable(this.x)) return { at: j, copy: true };
+      part &&= this.isPart(value);
+      if (part && !copied && way[j]!.denied(this.x)) return { at: j, copy: false };
+    }
+    return undefined;
+  }
+
+  /** A value without an identity of its own: it changes with the member that holds it. */
+  private isPart(value: object): boolean {
+    const info = this.x.types.infoOf(value);
+    return info.kind === 'list' || info.kind === 'map' || (info.kind === 'struct' && !info.writesThrough);
   }
 
   // ---------------------------------------------------------------- call

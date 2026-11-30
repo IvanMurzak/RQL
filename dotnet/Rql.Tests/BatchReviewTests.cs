@@ -117,7 +117,7 @@ namespace Rql.Tests
             Assert.Equal(5, ((Preset)preset!)["speed"]);
             Assert.True(e.TryEvaluateValue("{Deep: [[[[[[[1]]]]]]]}", typeof(Generic), out var deep, out error), error);
             Assert.Equal("{\"Deep\":[[[[[[[1]]]]]]]}", Json(e.Present(deep).Items![0]));
-            var plan = RqlParser.Parse("s | where " + string.Concat(Enumerable.Repeat("not ", 60)) + "true");
+            var plan = RqlParser.Parse("s | where " + string.Concat(Enumerable.Repeat("not ", 29)) + "true");
             Assert.Equal(PlanCodec.Serialize(plan), PlanCodec.Serialize(PlanCodec.Deserialize(PlanCodec.Serialize(plan))));
         }
 

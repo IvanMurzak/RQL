@@ -79,7 +79,8 @@ handed to the expression compiler, and what happens to them now:
 | static, static abstract, indexers, generic methods | never members | never members |
 | value-type receiver | `Expression.Unbox` | the same, when visible and closed, on first read |
 | interface default members | not members of the implementing class | the same |
-| a member whose signature or attributes do not load | exception out of `Info` | no member |
+| a member whose signature does not load | exception out of `Info` | no member |
+| an attribute whose assembly is missing, beside others (CoreCLR then answers no question about any of them) | exception out of `Info`, or no member | only that attribute is lost: the others are read from the metadata (`LoadedAttributes`); before .NET 8 the member is hidden, read-only, not callable |
 
 [`mono-accessor-probe.md`](../mono-accessor-probe.md) is the probe that names the member that crashes a given Unity.
 

@@ -76,6 +76,47 @@ namespace Rql.Execution
         /// <summary>The tier in force; all of them except while overloads (and equal constructors) are tried.</summary>
         internal Tier Allowed = Tier.All;
 
+        // What choosing an overload read of sequences that may not be readable twice; null: nothing is kept.
+        private Dictionary<object, Kept>? _kept;
+
+        /// <summary>From here to <see cref="Forget"/> every sequence is read once, however many overloads are tried.</summary>
+        internal object? Keep()
+        {
+            var before = _kept;
+            _kept = new Dictionary<object, Kept>(RefEq.Instance);
+            return before;
+        }
+
+        internal void Forget(object? before)
+        {
+            foreach (var k in _kept!.Values) k.Rest.Dispose();
+            _kept = (Dictionary<object, Kept>?)before;
+        }
+
+        /// <summary>The elements of a list value.</summary>
+        internal IEnumerable<object?> Elements(object list)
+        {
+            if (_kept == null || list is System.Collections.ICollection || TypeModel.Get(list.GetType()) is { } info && (info.IsStored || info.InlineLength > 0)) return V.Iterate(list);
+            if (!_kept.TryGetValue(list, out var kept)) _kept[list] = kept = new Kept(V.Iterate(list).GetEnumerator());
+            return kept.All();
+        }
+
+        private sealed class Kept
+        {
+            private readonly List<object?> _read = new List<object?>();
+            public Kept(IEnumerator<object?> rest) { Rest = rest; }
+            public IEnumerator<object?> Rest { get; }
+
+            public IEnumerable<object?> All()
+            {
+                for (int i = 0; i < _read.Count || Rest.MoveNext(); i++)
+                {
+                    if (i == _read.Count) _read.Add(Rest.Current);
+                    yield return _read[i];
+                }
+            }
+        }
+
         /// <summary>The tiers above the one in force that some value needed.</summary>
         internal bool NeedsScalars, NeedsAll;
 

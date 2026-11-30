@@ -428,6 +428,8 @@ namespace Rql.Execution
             public virtual JsonConversion? Conversion => null;
             public virtual string DenyCode => "readonly-member";
             public virtual string DenyReason => "";
+            /// <summary>The host says that what is read here is not changed, in part neither: not only a place that cannot be assigned.</summary>
+            public virtual bool Denied(Exec x) => false;
         }
 
         private sealed class MemberSlot : Slot
@@ -449,6 +451,12 @@ namespace Rql.Execution
                 var policy = x.Engine.Mutations.CanWrite;
                 if (policy != null && !policy(_declaring, M)) { _policyDenied = true; return false; }
                 return true;
+            }
+            public override bool Denied(Exec x)
+            {
+                if (M.WriteDenied) return true;
+                var policy = x.Engine.Mutations.CanWrite;
+                return policy != null && (_policyDenied = !policy(_declaring, M));
             }
             public override string DenyCode => _policyDenied ? "permission-denied" : "readonly-member";
             public override string DenyReason => _policyDenied ? " (denied by host policy)" : M.InitOnly ? " (init-only member: set the whole value)" : " (read-only member)";
@@ -555,23 +563,12 @@ namespace Rql.Execution
                 var slot = SlotOf(cur, segs[i], label, top: i == 0);
                 if (i == segs.Count - 1)
                 {
-                    // Every copy on the way (value type or copy-on-read member) is written back into its parent: those parent
-                    // slots must be writable and allowed too (readonly struct fields, get-only properties, policy).
-                    // Below a copy-on-read member everything is part of the copy, objects included, so the write-back goes
-                    // all the way up to that member.
-                    int copyRoot = CopyRoot(chain.Select(c => c.slot).ToList());
-                    for (int j = chain.Count - 1; j >= 0; j--)
-                    {
-                        bool writeBack = NeedsWriteBack(chain[j].slot, chain[j].value);
-                        if (!writeBack)
-                        {
-                            if (copyRoot >= 0 && j > copyRoot) continue;
-                            break;
-                        }
-                        if (!chain[j].slot.Writable(_x))
-                            throw new RqlException(chain[j].slot.DenyCode, $"'{label}' on {_x.Engine.RefOf(root)} is not writable: '{segs[j]}' is a copy (value type or copy-on-read member) that must be written back through a non-writable member{chain[j].slot.DenyReason}");
-                    }
+                    var way = chain.Select(c => c.slot).ToList();
+                    int copyRoot = CopyRoot(way);
                     containers = chain.Select(c => c.value).Prepend(root).ToArray();
+                    if (Refusing(way, containers, copyRoot, out bool isCopy) is int at)
+                        throw new RqlException(way[at].DenyCode, $"'{label}' on {_x.Engine.RefOf(root)} is not writable: "
+                            + (isCopy ? $"'{segs[at]}' is a copy (value type or copy-on-read member) that must be written back through a non-writable member" : $"it is a part of '{segs[at]}'") + way[at].DenyReason);
                     // The owner whose state changes: the nearest enclosing object (never a collection, map view or struct),
                     // e.g. the Material for Uniforms["_Color"], the ParticleSystem for main.duration (spec §13). Inside a
                     // copy-on-read member it is the object holding that member (the copies are not the real state).
@@ -657,12 +654,9 @@ namespace Rql.Execution
             for (int i = 0; i <= last; i++) same &= ReferenceEquals(containers[i], w.Containers[i]) || containers[i].GetType().IsValueType;
             if (same) return;
             w.Refused = true;
-            for (int i = last; i >= 0; i--)
-            {
-                // The copies on the way are written back.
-                if (i < last && !NeedsWriteBack(slots[i], containers[i + 1])) continue;
-                if (!slots[i].Writable(_x)) throw new RqlException(slots[i].DenyCode, $"'{w.Label}' is not writable{slots[i].DenyReason} on the object that an earlier write put there");
-            }
+            var way = slots.Take(last).ToList();
+            var by = !slots[last].Writable(_x) ? slots[last] : Refusing(way, containers, CopyRoot(way), out _) is int at ? way[at] : null;
+            if (by != null) throw new RqlException(by.DenyCode, $"'{w.Label}' is not writable{by.DenyReason} on the object that an earlier write put there");
             if (slots[last].Validate(containers[last], w.New) is string rejected) throw new RqlException("invalid-value", rejected);
             if (slots[last].CanRead)
             {
@@ -670,6 +664,38 @@ namespace Rql.Execution
                 w.Old = _x.Types.Live(w.Stored);
             }
             w.Refused = false;
+        }
+
+        /// <summary>
+        /// The step of the way to what is written that refuses the write, or null. Every copy (value type or copy-on-read member) is
+        /// written back into its parent: that must be writable and allowed too (readonly struct fields, get-only properties, policy).
+        /// Below a copy-on-read member everything is part of the copy, objects included, so the write-back goes all the way up to that
+        /// member. What a list, a map or a struct holds is a part of the member that holds it, up to the first object: a member that is
+        /// denied (not only unassignable, like a get-only collection) is not changed in part either.
+        /// </summary>
+        /// <param name="containers">What each step is read from, then what is written.</param>
+        private int? Refusing(IReadOnlyList<Slot> way, IReadOnlyList<object> containers, int copyRoot, out bool isCopy)
+        {
+            bool copied = true, part = true;
+            isCopy = false;
+            for (int j = way.Count - 1; j >= 0 && (copied || part); j--)
+            {
+                var value = containers[j + 1];
+                bool writeBack = NeedsWriteBack(way[j], value);
+                copied &= writeBack || j > copyRoot && copyRoot >= 0;
+                isCopy = copied && writeBack;
+                if (isCopy && !way[j].Writable(_x)) return j;
+                part &= IsPart(value);
+                if (part && !isCopy && way[j].Denied(_x)) return j;
+            }
+            return null;
+        }
+
+        /// <summary>A value without an identity of its own: it changes with the member that holds it.</summary>
+        private bool IsPart(object value)
+        {
+            var info = _x.Types.Info(value.GetType());
+            return info.IsList || info.IsMap || (value.GetType().IsValueType && !info.WritesThrough);
         }
 
         /// <summary>Index of the outermost copy-on-read member slot on a path, or -1.</summary>
@@ -850,6 +876,7 @@ namespace Rql.Execution
         {
             // Tier by tier: a later one only when a value needs it and nothing fits without it.
             var before = kernel.Allowed;
+            var kept = kernel.Keep();
             (kernel.Allowed, kernel.NeedsScalars, kernel.NeedsAll) = (RqlKernel.Tier.Base, false, false);
             try
             {
@@ -862,7 +889,11 @@ namespace Rql.Execution
                     else return r;
                 }
             }
-            finally { kernel.Allowed = before; }
+            finally
+            {
+                kernel.Allowed = before;
+                kernel.Forget(kept);
+            }
         }
 
         private static (CallableMethod? method, object?[]? args, string why, bool denied) ResolveOnce(RqlKernel kernel, IReadOnlyList<CallableMethod> candidates, object?[] given, object? outer)
@@ -1181,7 +1212,7 @@ namespace Rql.Execution
             // Each part once: lists of the host's may hold themselves and each other.
             if (done.TryGetValue(v, out result)) return true;
             result = v;
-            if (nested > RqlParser.MaxNesting) return true;
+            if (nested > RqlParser.MaxValueNesting) return true;
             done[v] = v;
             if (!Whole(ref result, ref why, ref depth)) return false;
             done[v] = result;
@@ -1855,7 +1886,7 @@ namespace Rql.Execution
         /// </summary>
         internal static bool FindKey(Exec x, object map, TypeInfo info, object? key, out object? result)
         {
-            if (Compiler.TryCoerceKey(key, info.KeyType, out result, x.Types))
+            if (Compiler.TryCoerceKey(key, info.KeyType, out result, x.Types, build: false))
             {
                 // A time given with its offset is the same instant as a key in UTC.
                 if (result is DateTime { Kind: DateTimeKind.Local } local && !Holds(map, info, local)) result = local.ToUniversalTime();
@@ -1865,10 +1896,10 @@ namespace Rql.Execution
             if (!(key is string text) || TypeModel.IsScalarType(info.KeyType!)) return false;
             var type = Nullable.GetUnderlyingType(info.KeyType!) ?? info.KeyType!;
             var ki = x.Types.Info(type);
-            if (ki.ReadConversion != null) return false; // its converter decided
             // What the text means, if the map has it; else the key that is shown as it (a shortened display); else a new key.
-            bool meant = TryReference(x, text, ki, out result)
-                || (ki.CoerceAdapters.Length > 0 && Convert(x.Types.ReadKernel, text, type, probe: false, null, out result, out _, out _) && result != null);
+            // (A key with a converter is shown as that writes it; making one is the converter's own code, which no read runs.)
+            bool meant = ki.ReadConversion == null && TryReference(x, text, ki, out result)
+                || (ki.ReadConversion == null && ki.CoerceAdapters.Length > 0 && Convert(x.Types.ReadKernel, text, type, probe: false, null, out result, out _, out _) && result != null);
             if (meant && Holds(map, info, result!)) return true;
             var encoder = new Encoder(x);
             foreach (MapEntry e in V.EnumerateMap(map, info)!)
@@ -2215,11 +2246,11 @@ namespace Rql.Execution
                 var elem = info.ElementType ?? typeof(object);
                 var items = new List<object?>();
                 // Lists of the host's may hold themselves, and each other many times.
-                if (_lists > RqlParser.MaxNesting) { why = $"lists nested deeper than {RqlParser.MaxNesting} levels"; return false; }
+                if (_lists > RqlParser.MaxValueNesting) { why = $"lists nested deeper than {RqlParser.MaxValueNesting} levels"; return false; }
                 _lists++;
                 try
                 {
-                    foreach (var el in V.Iterate(v))
+                    foreach (var el in kernel.Elements(v))
                     {
                         Exec.Running?.ReadTick();
                         if (!Convert(kernel, model.Live(el), elem, probe, outer, out var ce, out var w, out var d)) { why = $"[{items.Count}]: " + w; depth = d + 1; return false; }

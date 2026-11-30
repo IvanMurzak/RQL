@@ -25,8 +25,8 @@ namespace Rql.Execution
         {
             Member = member; Name = member.Name; Type = type; _getter = getter; CanWrite = canWrite; Owning = owning; Order = order;
             DeclaringType = member.DeclaringType!;
-            Description = member.GetCustomAttribute<RqlDescriptionAttribute>()?.Text;
-            WriteDenied = member.IsDefined(typeof(RqlReadOnlyAttribute));
+            Description = LoadedAttributes.Get<RqlDescriptionAttribute>(member)?.Text;
+            WriteDenied = LoadedAttributes.Has<RqlReadOnlyAttribute>(member, unknown: true);
         }
 
         private MemberAccessor(MemberAccessor m, Func<object, object?>? getter = null)
@@ -164,7 +164,7 @@ namespace Rql.Execution
         /// <summary>A field or property of a value type that has no null: one read as null has no value to restore.</summary>
         internal bool IsNeverNull => (Member != null || _wrapped) && CanRead && Type.IsValueType && Nullable.GetUnderlyingType(Type) == null;
 
-        internal bool IsDefined(Type attribute) => Member != null && Member.IsDefined(attribute);
+        internal bool IsDefined<T>() where T : Attribute => Member != null && LoadedAttributes.Has<T>(Member);
 
         public void SetValue(object target, object? value)
         {
@@ -680,7 +680,7 @@ namespace Rql.Execution
             for (var b = t; b != null && b != typeof(object); b = b.BaseType)
             {
                 if (DeclaredKinds.TryGetValue(b, out var declared)) return (bool)declared;
-                var kind = b.GetCustomAttribute<RqlKindAttribute>(inherit: false);
+                var kind = LoadedAttributes.Get<RqlKindAttribute>(b, inherit: false);
                 if (kind != null) return kind.IsObject;
             }
             try { return HasOwnState(t); }
@@ -696,7 +696,7 @@ namespace Rql.Execution
             const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance;
             if (t.GetMember("Add", MemberTypes.Method, flags).Length > 0) return false;
             if (t.GetProperties(flags).Any(p => p.GetIndexParameters() is ParameterInfo[] ps && ps.Length == 1 && ps[0].ParameterType == typeof(int))) return false;
-            return DeclaredMembers(t).Any(m => Writable(m.member) || (m.overridden != null && !m.member.IsDefined(typeof(RqlReadOnlyAttribute)) && HasPublicSetter(m.overridden)));
+            return DeclaredMembers(t).Any(m => Writable(m.member) || (m.overridden != null && !LoadedAttributes.Has<RqlReadOnlyAttribute>(m.member, unknown: true) && HasPublicSetter(m.overridden)));
         }
 
         // Cached delegate: a method-group argument would allocate a new delegate on every lookup.
@@ -749,7 +749,7 @@ namespace Rql.Execution
             {
                 ShortName = NameOf(t),
                 FriendlyName = FriendlyNameOf(t),
-                Description = adapters.Select(a => a.Description).FirstOrDefault(d => d != null) ?? t.GetCustomAttribute<RqlDescriptionAttribute>()?.Text,
+                Description = adapters.Select(a => a.Description).FirstOrDefault(d => d != null) ?? LoadedAttributes.Get<RqlDescriptionAttribute>(t)?.Text,
                 AdapterArray = adapters,
                 ValueAdapters = With(adapters, (AdapterCaps)~0),
                 LiteralSchema = adapters.Select(a => a.LiteralSchema).FirstOrDefault(s => s != null),
@@ -866,11 +866,11 @@ namespace Rql.Execution
 
         private MemberAccessor Accessor(MemberInfo m, int order, bool reflection = false, PropertyInfo? overridden = null)
         {
-            bool owning = !m.IsDefined(typeof(RqlReferenceAttribute));
+            bool owning = !LoadedAttributes.Has<RqlReferenceAttribute>(m, unknown: true);
             // An override of one accessor reads or writes through the other one of the property it overrides.
             var getter = m is PropertyInfo p && !HasPublicGetter(p) ? overridden != null && HasPublicGetter(overridden) ? overridden : null : m;
             var setter = m is PropertyInfo q && !HasPublicSetter(q) && overridden != null && HasPublicSetter(overridden) ? overridden : null;
-            bool writable = Writable(m) || (setter != null && !m.IsDefined(typeof(RqlReadOnlyAttribute)));
+            bool writable = Writable(m) || (setter != null && !LoadedAttributes.Has<RqlReadOnlyAttribute>(m, unknown: true));
             bool initOnly = writable && (setter ?? m) is PropertyInfo { SetMethod: { } set } && IsInit(set);
             var accessor = new MemberAccessor(m, TypeOf(m), getter != null ? MakeGetter(getter) : new LazyGetter(MemberAccessor.Unreadable(m.Name)), writable && !initOnly, owning, order)
             {
@@ -901,7 +901,7 @@ namespace Rql.Execution
 
         private static bool HasPublicSetter(PropertyInfo p) => p.SetMethod != null && p.SetMethod.IsPublic;
 
-        private static bool Writable(MemberInfo m) => !m.IsDefined(typeof(RqlReadOnlyAttribute))
+        private static bool Writable(MemberInfo m) => !LoadedAttributes.Has<RqlReadOnlyAttribute>(m, unknown: true)
             && (m is PropertyInfo p ? HasPublicSetter(p) : !((FieldInfo)m).IsInitOnly && !((FieldInfo)m).IsLiteral);
 
         /// <summary>
@@ -933,8 +933,8 @@ namespace Rql.Execution
             {
                 if (!byName.TryGetValue(m.Name, out var known)) names.Add(m.Name);
                 // An override of another type: reflection does not see that it inherits the attribute.
-                else if (m is PropertyInfo { GetMethod: { IsVirtual: true } getter } && known.member.IsDefined(typeof(RqlIgnoreAttribute))
-                         && getter.GetCustomAttributesData().Any(a => a.AttributeType.Name == "PreserveBaseOverridesAttribute")) return;
+                else if (m is PropertyInfo { GetMethod: { IsVirtual: true } getter } && LoadedAttributes.Has<RqlIgnoreAttribute>(known.member, unknown: true)
+                         && LoadedAttributes.Of(getter).Any(a => a.GetType().Name == "PreserveBaseOverridesAttribute")) return;
                 byName[m.Name] = (m, overridden);
             }
         }
@@ -974,8 +974,8 @@ namespace Rql.Execution
             try
             {
                 var type = TypeOf(m);
-                return !m.IsDefined(typeof(RqlIgnoreAttribute)) && !type.IsByRef && !type.IsPointer && !IsFunctionPointer(type) && !Construction.IsByRefLike(type) && !IsDelegate(type)
-                    && !UnboxableNames.Contains(type.FullName ?? "") && !m.IsDefined(typeof(System.Runtime.CompilerServices.FixedBufferAttribute));
+                return !LoadedAttributes.Has<RqlIgnoreAttribute>(m, unknown: true) && !type.IsByRef && !type.IsPointer && !IsFunctionPointer(type) && !Construction.IsByRefLike(type) && !IsDelegate(type)
+                    && !UnboxableNames.Contains(type.FullName ?? "") && !LoadedAttributes.Has<System.Runtime.CompilerServices.FixedBufferAttribute>(m);
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; }
         }
@@ -1006,17 +1006,15 @@ namespace Rql.Execution
             // The members of a value shown as its content, or written by its converter, are read only when named.
             bool opaque = info.WriteConversion != null || info.ReadConversion != null;
             foreach (var (m, overridden) in DeclaredMembers(t))
-                if (!_serializerAttributes || !m.IsDefined(typeof(NonSerializedAttribute)))
+                if (!_serializerAttributes || !LoadedAttributes.IsNotSerialized(m))
                     members.Add(Accessor(m, members.Count, info.IsReflection || info.IsContent || opaque, overridden));
 
             string? identityName = null, displayName = null;
             var methods = t.GetMethods(BindingFlags.Public | BindingFlags.Instance)
-                .Where(m => m.IsDefined(typeof(RqlCallableAttribute)) && !m.IsGenericMethodDefinition)
-                .Select(m =>
-                {
-                    var callable = m.GetCustomAttribute<RqlCallableAttribute>()!;
-                    return CallableMethod.FromReflection(m, callable.Description, callable.ReadOnly);
-                })
+                .Where(m => !m.IsGenericMethodDefinition)
+                .Select(m => (method: m, callable: LoadedAttributes.Get<RqlCallableAttribute>(m)))
+                .Where(c => c.callable != null)
+                .Select(c => CallableMethod.FromReflection(c.method, c.callable!.Description, c.callable.ReadOnly))
                 .ToList();
             if (_excluded != null) members.RemoveAll(m => IsExcluded(m.Type));
             if (adapters.Length > 0)
@@ -1057,7 +1055,7 @@ namespace Rql.Execution
             bool Marked(MemberAccessor m) => Implicit(m) || (m.CanRead && (opaque || m.IgnoredBy != null));
             info.IdMember = identityName != null
                 ? members.FirstOrDefault(m => Marked(m) && m.Name == identityName)
-                : members.FirstOrDefault(m => Marked(m) && m.IsDefined(typeof(RqlIdAttribute)))
+                : members.FirstOrDefault(m => Marked(m) && m.IsDefined<RqlIdAttribute>())
                   ?? members.FirstOrDefault(m => Implicit(m) && m.Name == "Id" && IsIdType(m.Type));
             // Stable identities never change through RQL (refs would silently break).
             if (info.IdMember != null && (info.IdMember.CanWrite || info.IdMember.LiteralOnly || info.IdMember.InitOnly))
@@ -1084,7 +1082,7 @@ namespace Rql.Execution
 
             info.DisplayMember = displayName != null
                 ? members.FirstOrDefault(m => Marked(m) && m.Name == displayName)
-                : members.FirstOrDefault(m => Marked(m) && m.IsDefined(typeof(RqlDisplayAttribute)))
+                : members.FirstOrDefault(m => Marked(m) && m.IsDefined<RqlDisplayAttribute>())
                   ?? members.FirstOrDefault(m => Implicit(m) && m.Name == "Name" && m.Type == typeof(string));
             info.Callable = methods.OrderBy(m => m.Name, StringComparer.Ordinal).ThenBy(m => m.Parameters.Count).ToArray();
         }
@@ -1097,7 +1095,7 @@ namespace Rql.Execution
             foreach (var decl in Chain(t))
                 foreach (var f in InDeclarationOrder(decl.GetFields(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly)))
                     // Compiler-generated backing fields ("<Name>k__BackingField") are no value members.
-                    if (IsValueMember(f) && !IsExcludedType(f.FieldType) && !(_serializerAttributes && f.IsDefined(typeof(NonSerializedAttribute), false)) && include(f) && seen.Add(f.Name)) members.Add(Accessor(f, order++));
+                    if (IsValueMember(f) && !IsExcludedType(f.FieldType) && !(_serializerAttributes && LoadedAttributes.IsNotSerialized(f)) && include(f) && seen.Add(f.Name)) members.Add(Accessor(f, order++));
         }
 
         /// <summary>The loadable types of an assembly (partial on load failures, which <paramref name="onError"/> reports).</summary>

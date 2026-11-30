@@ -309,6 +309,39 @@ bool needs_write_back(Exec& x, const Slot& slot, const Value& container) {
     return !tv.writes_through();
 }
 
+/// A value without an identity of its own (a list, a map, a struct): it changes with the member that holds it.
+bool is_part(Exec& x, const Value& value) {
+    if (value.is_list() || value.is_map()) return true;
+    if (!value.is_struct()) return false;
+    const TypeView tv = x.view(value.type());
+    return !tv.writes_through();
+}
+
+/// The host says that the member is not changed, in part neither: not only one that cannot be assigned.
+void check_not_denied(Exec& x, const Slot& slot, const std::string& label, const Value& root, const std::string& what) {
+    if (slot.kind != Slot::Member) return;
+    if (slot.member->readonly) throw RqlException("readonly-member", "'" + label + "' on " + x.ref_of(root) + " is not writable" + what + " (read-only member)");
+    auto& policy = x.engine.mutations().can_write;
+    if (policy && !policy(*slot.owner, *slot.member))
+        throw RqlException("permission-denied", "'" + label + "' on " + x.ref_of(root) + " is not writable" + what + " (denied by host policy)");
+}
+
+/// Checks the way to what is written. Every copy (value type or copy-on-read member) is written back into its parent: that must be
+/// writable and allowed too. What a list, a map or a struct holds is a part of the member that holds it, up to the first object: a
+/// member that is denied (not only unassignable, like a getter-only collection) is not changed in part either.
+/// `slot(j)` read `value(j)`, the steps before the last.
+template <class SlotAt, class ValueAt>
+void check_way(Exec& x, size_t count, SlotAt slot, ValueAt value, const std::vector<Segment>& segs, const std::string& label, const Value& root) {
+    bool copied = true, part = true;
+    for (size_t j = count; j-- > 0 && (copied || part);) {
+        copied = copied && needs_write_back(x, slot(j), value(j));
+        if (copied)
+            check_writable(x, slot(j), label, root, ": '" + segs[j].to_string() + "' is a copy (value type or copy-on-read member) written back through a non-writable member");
+        part = part && is_part(x, value(j));
+        if (part && !copied) check_not_denied(x, slot(j), label, root, ": it is a part of '" + segs[j].to_string() + "'");
+    }
+}
+
 /// The value read through a copy-on-read member, as a private writable copy (lists / maps; structs are
 /// copies already), so writes into it can be assigned back through the member's setter.
 Value read_through(const Slot& slot, const Value& next) {
@@ -334,11 +367,7 @@ Slot resolve(Exec& x, const Value& root, const std::vector<Segment>& segs, std::
     for (size_t i = 0; i < segs.size(); ++i) {
         Slot slot = slot_of(x, cur, segs[i], label, i == 0);
         if (i + 1 == segs.size()) {
-            // Every copy on the way (value type or copy-on-read member) is written back into its parent:
-            // those parent slots must be writable and allowed too.
-            for (size_t j = chain.size(); j > 0 && needs_write_back(x, chain[j - 1].first, chain[j - 1].second); --j)
-                check_writable(x, chain[j - 1].first, label, root,
-                               ": '" + segs[j - 1].to_string() + "' is a copy (value type or copy-on-read member) written back through a non-writable member");
+            check_way(x, chain.size(), [&](size_t j) -> const Slot& { return chain[j].first; }, [&](size_t j) -> const Value& { return chain[j].second; }, segs, label, root);
             containers = {root};
             for (auto& c : chain) containers.push_back(c.second);
             for (size_t j = 0; j < chain.size(); ++j) steps.push_back(step_of(chain[j].first, containers[j]));
@@ -396,10 +425,8 @@ void check_moved(Exec& x, PlannedWrite& w, const std::vector<Slot>& slots, const
     if (!moved && !views) return;
     const size_t last = containers.size() - 1;
     w.refused = true;
-    for (size_t i = last + 1; i-- > 0;) {
-        if (i < last && !needs_write_back(x, slots[i], containers[i + 1])) continue;  // the copies on the way are written back
-        check_writable(x, slots[i], label, w.item, "");
-    }
+    check_writable(x, slots[last], label, w.item, "");
+    check_way(x, last, [&](size_t j) -> const Slot& { return slots[j]; }, [&](size_t j) -> const Value& { return containers[j + 1]; }, *w.segments, label, w.item);
     const std::string rejected = slots[last].validate(containers[last], w.new_value);
     if (!rejected.empty()) throw RqlException("invalid-value", rejected);
     if (slots[last].can_read()) {

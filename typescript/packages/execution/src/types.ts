@@ -471,6 +471,8 @@ export interface MemberInit {
   /** Writes the member (enum values unwrapped); undefined when not writable. */
   readonly set?: ((target: object, value: unknown) => void) | undefined;
   readonly canWrite: boolean;
+  /** Read-only by decision (`readonly`, an adapter), not only without a setter: what it holds is not changed in part either (spec §8). */
+  readonly writeDenied?: boolean;
   /** False for a write-only member (spec §3): it can be set and is never read. Default true. */
   readonly canRead?: boolean;
   /** False for non-owning references: not followed by generic recurse. */
@@ -513,6 +515,10 @@ export class MemberAccessor {
   }
   get canWrite(): boolean {
     return this.init.canWrite;
+  }
+  /** Read-only by decision, not only without a setter (spec §8). */
+  get writeDenied(): boolean {
+    return this.init.writeDenied ?? false;
   }
   /** False for a write-only member (spec §3): `get` is never called. */
   get canRead(): boolean {
@@ -585,7 +591,7 @@ export class MemberAccessor {
   }
 
   /** A copy with some properties changed (identity members, inheritance, adapters). */
-  with(changes: Partial<Pick<MemberInit, 'canWrite' | 'order' | 'owning' | 'explicitOnly' | 'description' | 'copyOnRead' | 'literalOnly'>>): MemberAccessor {
+  with(changes: Partial<Pick<MemberInit, 'canWrite' | 'writeDenied' | 'order' | 'owning' | 'explicitOnly' | 'description' | 'copyOnRead' | 'literalOnly'>>): MemberAccessor {
     return new MemberAccessor({ ...this.init, ...changes }, this.model);
   }
 
@@ -1270,7 +1276,7 @@ export class TypeModel {
     }
     const canWrite = !spec.readonly && set !== undefined;
     const validate = spec.validate !== undefined ? spec.validate.bind(spec) : undefined;
-    return new MemberAccessor({ name: key, type, get: writeOnly ? unreadable(key) : get, set, canWrite, canRead: !writeOnly, plain: spec.get === undefined && spec.set === undefined, owning: !spec.reference, order, description: spec.description, validate }, this);
+    return new MemberAccessor({ name: key, type, get: writeOnly ? unreadable(key) : get, set, canWrite, writeDenied: spec.readonly === true, canRead: !writeOnly, plain: spec.get === undefined && spec.set === undefined, owning: !spec.reference, order, description: spec.description, validate }, this);
   }
 
   private makeMethod(spec: MethodSpec): MethodAccessor {
@@ -1604,7 +1610,7 @@ class MemberTableImpl implements MemberTable<object> {
   }
 
   readOnly(...names: string[]): this {
-    return this.change(names, (m) => m.with({ canWrite: false }));
+    return this.change(names, (m) => m.with({ canWrite: false, writeDenied: true }));
   }
 
   reference(...names: string[]): this {

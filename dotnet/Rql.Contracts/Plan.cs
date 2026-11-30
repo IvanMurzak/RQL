@@ -30,8 +30,9 @@ namespace Rql
         /// <summary>Source span in the query text, when produced by a parser. Not serialized.</summary>
         public TextSpan? Span { get; set; }
 
-        /// <summary>The levels of an expression that parsers, codecs and executors take: deeper ones are refused, not followed (spec §11).</summary>
-        public const int MaxDepth = 128;
+        /// <summary>The levels of an expression that parsers, codecs and executors take: deeper ones are refused, not followed (spec §11).
+        /// Measured on .NET 8 and 10 (Release): the deepest take half of a 256 KB stack.</summary>
+        public const int MaxDepth = 100;
 
         /// <summary>Levels of expressions in this one, itself included.</summary>
         internal int Depth { get; private protected set; } = 1;

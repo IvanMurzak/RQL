@@ -39,7 +39,7 @@ namespace Rql.Tests
             ["list"] = n => Rep("{\"list\":[", n) + "{\"lit\":1}" + Rep("]}", n), ["object"] = n => Rep("{\"object\":[{\"key\":\"a\",\"value\":", n) + "{\"lit\":1}" + Rep("}]}", n), ["arrays"] = n => Rep("[", n) + Rep("]", n), ["open"] = n => Rep("{\"on\":", n),
         };
 
-        private static readonly int[] Depths = { 1, 20, 90, 99, 127, 130, 400, 3_000, 100_000 };
+        private static readonly int[] Depths = { 1, 20, 29, 30, 99, 102, 400, 3_000, 100_000 };
 
         public class Node { public Node? Next { get; set; } public object? Any { get; set; } public JsonNode? Json { get; set; } public Own? Own { get; set; } public List<object>? List { get; set; } }
 
@@ -112,7 +112,7 @@ namespace Rql.Tests
                     Shown(e.Execute(plan));
                 }
             // Built in memory.
-            foreach (int n in new[] { 100, 1_000, 20_000 })
+            foreach (int n in new[] { 99, 1_000, 20_000 })
             {
                 Expr expr = new LitExpr(1.0);
                 for (int i = 0; i < n; i++) expr = new CallExpr("len", new[] { expr });
@@ -155,6 +155,30 @@ namespace Rql.Tests
             }
         });
 
+        // The limits are what decides, not the stack: the runtime refuses when 128 KB are left, so at the limits a debug build (its frames are
+        // twice those of a release) fits in 256 KB without that. A release build takes half (measured on .NET 8 and 10).
+        [Fact]
+        public void TheLimitsFit() => OnStack(256 + 128, () =>
+        {
+            var e = Engine();
+            foreach (var name in Texts.Keys)
+                foreach (int n in new[] { 28, 29, 30, 98, 99 })
+                {
+                    var text = Texts[name](n);
+                    foreach (var type in new[] { typeof(object), typeof(Node), typeof(Own) })
+                    {
+                        e.TryEvaluateValue(text, type, out _, out var error);
+                        Assert.DoesNotContain("the stack of this thread", error ?? "");
+                    }
+                    foreach (var q in new[] { "s | where " + text, "s | set Next = " + text })
+                        foreach (var d in e.Execute(q, options: new QueryOptions { AllowMutation = true, DryRun = true }).Diagnostics)
+                        {
+                            Assert.DoesNotContain("the stack of this thread", d.Message);
+                            if (d.Message.Contains("expression nesting")) Assert.Contains("deeper than 30 levels", d.Message);
+                        }
+                }
+        });
+
         // What is not too deep works, also on a small stack.
         [Fact]
         public void WhatIsNotTooDeep() => OnStack(256, () =>
@@ -163,7 +187,7 @@ namespace Rql.Tests
             foreach (var (text, type) in new[] { (Texts["list"](20), typeof(object)), (Texts["map"](20), typeof(object)), (Texts["typed"](12).Replace("\"$type\": \"Node\", ", ""), typeof(Node)), (Texts["parenthesis"](20), typeof(int)) })
                 Assert.True(e.TryEvaluateValue(text, type, out _, out var error), error);
             foreach (var name in new[] { "or", "and" }) Assert.Empty(e.Execute("s | where " + "Any == 1" + string.Concat(Enumerable.Repeat(" " + name + " Any == 1", 60))).Diagnostics);
-            Assert.Empty(e.Execute("s | select x = (" + Texts["plus"](100) + ")").Diagnostics);
+            Assert.Empty(e.Execute("s | select x = (" + Texts["plus"](99) + ")").Diagnostics);
         });
 
         [Theory, InlineData("method"), InlineData("or"), InlineData("plus"), InlineData("list"), InlineData("not"), InlineData("conditional"), InlineData("member of call"), InlineData("computed index")]

@@ -440,7 +440,7 @@ namespace Rql.Tests
         [Fact]
         public void DeepTiesStayCheap()
         {
-            var text = string.Concat(Enumerable.Repeat("{Next: ", 60)) + "null" + string.Concat(Enumerable.Repeat("}", 60));
+            var text = string.Concat(Enumerable.Repeat("{Next: ", 29)) + "null" + string.Concat(Enumerable.Repeat("}", 29));
             var sw = System.Diagnostics.Stopwatch.StartNew();
             Assert.Contains("equally well", Fails<TiedLink>(text));
             Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5));
