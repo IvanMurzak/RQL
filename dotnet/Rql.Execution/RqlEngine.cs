@@ -690,7 +690,7 @@ namespace Rql.Execution
             if (info.IdMember == null) return null;
             object? id;
             try { id = info.IdMember.Getter(o); } catch { id = null; }
-            return id == null ? null : Convert.ToString(id, CultureInfo.InvariantCulture);
+            return id == null ? null : V.ScalarText(id) ?? Convert.ToString(id, CultureInfo.InvariantCulture);
         }
 
         /// <summary>Liveness: the first adapter verdict, else the host <see cref="IsAlive"/> hook, else alive.</summary>
@@ -1148,7 +1148,7 @@ namespace Rql.Execution
 
         public PathNode Member(string name) => new PathNode(this, "." + name);
         public PathNode At(long i) => new PathNode(this, "[" + i.ToString(CultureInfo.InvariantCulture) + "]");
-        public PathNode Key(object? key) => new PathNode(this, "[" + (key is string s ? "\"" + s.Replace("\"", "\\\"") + "\"" : Convert.ToString(key, CultureInfo.InvariantCulture)) + "]");
+        public PathNode Key(object? key) => new PathNode(this, "[" + ((key as string ?? V.ScalarText(key)) is string s ? "\"" + s.Replace("\"", "\\\"") + "\"" : Convert.ToString(key, CultureInfo.InvariantCulture)) + "]");
 
         public override string ToString()
         {

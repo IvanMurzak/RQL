@@ -252,6 +252,11 @@ namespace Rql.Execution
 
         private static double Finite(double d) => double.IsInfinity(d) ? throw new OverflowException() : d;
 
+        /// <summary>Equality of two values of one scalar type: URIs by their text, since theirs ignores the fragment.</summary>
+        public static bool ScalarEquals(object a, object b) => a is Uri u ? b is Uri w && u.OriginalString == w.OriginalString : a.Equals(b);
+
+        public static int ScalarHash(object v) => v is Uri u ? u.OriginalString.GetHashCode() : v.GetHashCode();
+
         /// <summary>An example of the text form of a scalar that is written as it is shown (spec §8); null for other types.</summary>
         public static string? TextExample(Type t) =>
             t == typeof(DateTime) ? "2026-01-31T12:30:00Z"

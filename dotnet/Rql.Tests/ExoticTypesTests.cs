@@ -359,9 +359,26 @@ namespace Rql.Tests
             Assert.Equal(4, of.V[id]);
             Assert.Equal("\"at 2020-01-02T00:00:00.0000000Z\"", Json(e.Execute("d | select r = (\"at \" + V)").Rows![0][0]));
             Assert.Equal(2, e.Execute("u | distinct V").Total);
+            e.AddSource("f", () => new[] { new Box { V = new Uri("http://a/b#1") }, new Box { V = new Uri("http://a/b#2") } });
+            Assert.Equal((2, 2), ((int)e.Execute("f | distinct V").Total!, (int)e.Execute("f | group-by V").Total!));
+            Assert.False(e.Types.ReadKernel.Equal(new Uri("http://a/b#1"), new Uri("http://a/b#2")));
+            var days = new Days { M = { [day] = 7 }, D = day };
+            e.AddSource("y", () => new[] { days });
+            Assert.Equal("[7,7]", "[" + string.Join(",", e.Execute("y | select M[D] M[\"2020-01-02T00:00:00Z\"]").Rows![0].Select(Json)) + "]");
+            Assert.Equal("\"y[0].M[\\\"2020-01-02T00:00:00.0000000Z\\\"]\"", Json(e.Execute("y | get M | select $path").Rows![0][0]));
+            Assert.Equal("Dated#2020-01-02", e.RefOf(new Dated()));
+            Assert.Contains("scalar TimeSpan: number, e.g. 1.5", AgentFormat.TypeSchema(new RqlEngine().AddAdapter(new Seconds()), typeof(TimeSpan)));
             Assert.True(e.Types.ReadKernel.Equal(new Version(1, 2), new Version(1, 2)));
             Assert.Equal(-1, e.Types.ReadKernel.Compare(new Version(1, 2), new Version(1, 10)));
         }
+
+        public class Days { public Dictionary<DateTime, int> M = new Dictionary<DateTime, int>(); public DateTime D; }
+        public class Dated { [RqlId] public DateOnly Day { get; } = new DateOnly(2020, 1, 2); }
+        private sealed class Seconds : RqlTypeAdapter<TimeSpan>
+        {
+            public override System.Text.Json.Nodes.JsonNode? LiteralSchema => System.Text.Json.Nodes.JsonNode.Parse("{\"type\":\"number\",\"examples\":[1.5]}");
+        }
+        public class Chain { public List<Chain>? Next; public Chain? Back; }
 
         public class Left { public Right A = null!, B = null!, C = null!, D = null!, E = null!, F = null!, G = null!, H = null!; public int N = 1; }
         public class Right { public Left A = null!, B = null!, C = null!, D = null!, E = null!, F = null!, G = null!, H = null!; public Right Fresh => new Right { A = A }; }
@@ -391,6 +408,17 @@ namespace Rql.Tests
             var self = new Self();
             self.Me = self;
             Assert.StartsWith("{\"Me\":{\"$ref\":\"Self@", Json(e.Present(self).Items![0]));
+            // Only what is inside itself and what is past the limit is cut: not depth, not a tree whose nodes refer back.
+            Chain? chain = null;
+            for (int i = 0; i < 25; i++) chain = new Chain { Next = chain == null ? null : new List<Chain> { chain } };
+            Assert.Equal(25, Json(e.Present(chain, 60).Items![0]).Split("Next").Length - 1);
+            Chain Tree(int levels, Chain? back)
+            {
+                var c = new Chain { Back = back, Next = new List<Chain>() };
+                if (levels > 0) for (int i = 0; i < 11; i++) c.Next.Add(Tree(levels - 1, c));
+                return c;
+            }
+            Assert.Equal(1464, Json(e.Present(Tree(3, null), 20).Items![0]).Split("\"Next\"").Length - 1);
             e.AddSource("l", () => new Left());
             e.AddSource("g", () => new Growing<int>());
             var schema = InTime(() => AgentFormat.Schema(e));

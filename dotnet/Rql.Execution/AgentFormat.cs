@@ -297,8 +297,12 @@ namespace Rql.Execution
             if (kind == "scalar")
             {
                 sb.Append("scalar ").Append(name);
-                if (t["literal"] is JsonObject literal && literal["type"] is JsonValue lt && lt.TryGetValue<string>(out var type))
-                    sb.Append(": ").Append(type == "string" ? "text" : type).Append(literal["examples"] is JsonArray ex && ex.Count > 0 ? ", e.g. " + Quote(ex[0]!.GetValue<string>()) : "");
+                if (t["literal"] is JsonObject literal && Text(literal["type"]) is string type)
+                {
+                    sb.Append(": ").Append(type == "string" ? "text" : type);
+                    if (literal["examples"] is JsonArray ex && ex.Count > 0 && ex[0] is JsonNode example)
+                        sb.Append(", e.g. ").Append(Text(example) is string sample ? Quote(sample) : example.ToJsonString());
+                }
                 if (t.TryGetPropertyValue("description", out var sd) && sd != null) sb.Append(" — ").Append(sd.GetValue<string>());
                 sb.Append('\n');
                 return;

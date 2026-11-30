@@ -606,7 +606,9 @@ namespace Rql.Execution
                         if (v == null) return Missing.Value;
                         if (V.IsAbsent(v)) return v;
                         var info = x.Types.Info(v.GetType());
-                        if (info.IsMap) return MapLookup(x, v, info, k is double || k is string ? k : Convert.ToString(k, CultureInfo.InvariantCulture), null);
+                        if (info.IsMap) return MapLookup(x, v, info, k is double || k is string ? k
+                            : !(V.ScalarText(k) is string text) ? Convert.ToString(k, CultureInfo.InvariantCulture)
+                            : info.KeyType != null && info.KeyType.IsInstanceOfType(k) ? k : text, null);
                         if (V.TryNumber(k, out var d) && Math.Floor(d) == d) return IndexAt(x, v, (long)d);
                         if (k is string s) return Member(x, v, new MemberSite(s, null));
                         return Missing.Value;
@@ -655,16 +657,17 @@ namespace Rql.Execution
             var ta = a.GetType();
             bool la = V.IsList(a), lb = V.IsList(b);
             if (la && lb) return ListEqual(model, kernel, a, b, depth);
-            if (ta == b.GetType() && TypeModel.IsScalarType(ta)) return a.Equals(b); // also classes: Uri, Version
-            if (ta.IsValueType || b.GetType().IsValueType)
+            var tb = b.GetType();
+            if (ta == tb && TypeModel.IsScalarType(ta)) return V.ScalarEquals(a, b); // also classes: Uri, Version
+            if (ta.IsValueType || tb.IsValueType)
             {
                 // Structs of one type compare member by member (spec §4.1).
-                if (ta != b.GetType()) return null;
+                if (ta != tb) return null;
                 var info = model?.Info(ta);
                 return info != null && info.IsStruct ? StructEqual(model!, kernel, info, a, b, depth) : null;
             }
             if (b is string) return null;
-            if (la || lb || TypeModel.Get(ta).IsMap || TypeModel.Get(b.GetType()).IsMap) return null;
+            if (la || lb || TypeModel.Get(ta).IsMap || TypeModel.Get(tb).IsMap) return null;
             return ReferenceEquals(a, b);
         }
 

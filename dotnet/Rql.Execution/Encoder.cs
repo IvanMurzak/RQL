@@ -188,7 +188,7 @@ namespace Rql.Execution
             if (depth == 0)
             {
                 _x.BeginOutput();
-                _values = _inlined = 0;
+                _values = _whole = 0;
             }
             if (v != null && _x.Types.IsDead(v)) return null; // final guard: destroyed objects encode as null
             if (v != null && (_x.Types.Caps & AdapterCaps.Encode) != 0)
@@ -303,8 +303,7 @@ namespace Rql.Execution
                     return obj;
                 }
                 case TypeKind.Object:
-                    // A display member only shapes summaries; whole values (expand > 0) write plain objects out in full.
-                    return info.IdMember == null && (info.DisplayMember == null || _expand > 0) && depth <= Math.Max(1, _expand) ? Inline(v, info, depth) : Summary(v, info);
+                    return Whole(v, info, depth);
                 default:
                     return JsonValue.Create(V.ScalarText(v) ?? Convert.ToString(v, CultureInfo.InvariantCulture));
             }
@@ -314,19 +313,25 @@ namespace Rql.Execution
         /// Identity-less, nameless objects (settings blocks, inventory slots) are value-like: encode their
         /// members inline; nested objects become summaries and collections only report their size.
         /// </summary>
-        private JsonObject Inline(object o, TypeInfo info, int depth)
+        private JsonObject Whole(object o, TypeInfo info, int depth)
         {
+            // A display member only shapes summaries; whole values (expand > 0) write plain objects out in full.
+            if (info.IdMember != null || (info.DisplayMember != null && _expand == 0) || depth > Math.Max(1, _expand)) return Summary(o, info);
             if (_expand == 0) return Members(o, info, depth); // one level below the item: nothing multiplies
             // Objects that refer to each other multiply per level: one inside itself, and any past the limit, is a summary.
-            if (++_inlined > MaxInlined || !Open(o)) return Summary(o, info);
+            if (_whole >= MaxWhole || !_inside.Add(o)) return Summary(o, info);
+            _whole++;
             try { return Members(o, info, depth); }
-            finally { _open.Remove(o); }
+            finally { _inside.Remove(o); }
         }
 
         /// <summary>Objects written out in full for one presented item (spec §6).</summary>
-        private const int MaxInlined = 2_000;
+        private const int MaxWhole = 2_000;
 
-        private int _inlined;
+        private int _whole;
+
+        /// <summary>The objects being written out, by identity.</summary>
+        private readonly HashSet<object> _inside = new HashSet<object>(RefEq.Instance);
 
         private JsonObject Members(object o, TypeInfo info, int depth)
         {
@@ -348,7 +353,7 @@ namespace Rql.Execution
                         obj[m.Name] = JsonValue.Create(TypeModel.FriendlyName(mv.GetType()) + "[" + SizeText(mv) + "]");
                         continue;
                     }
-                    if (mi.IsObject && !mi.IsReflection) { obj[m.Name] = mi.IdMember == null && (mi.DisplayMember == null || _expand > 0) && depth < Math.Max(1, _expand) ? Inline(mv, mi, depth + 1) : Summary(mv, mi); continue; }
+                    if (mi.IsObject && !mi.IsReflection) { obj[m.Name] = Whole(mv, mi, depth + 1); continue; }
                 }
                 obj[m.Name] = Encode(mv, depth + 1);
             }
