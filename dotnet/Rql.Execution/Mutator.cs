@@ -910,7 +910,6 @@ namespace Rql.Execution
         private static bool TryConstruct(RqlKernel kernel, ObjectValue literal, Type target, bool probe, object? outer, out object? result, out string why, out int depth)
         {
             var model = kernel.Types;
-            var policy = kernel.WritePolicy;
             result = null;
             why = "";
             depth = 0;
@@ -1027,8 +1026,7 @@ namespace Rql.Execution
                 if (m == null) { why = $"no member '{kv.Key}' on {ci.ShortName}"; return false; }
                 if (!m.CanWrite) { why = $"member '{m.Name}' of {ci.ShortName} is read-only"; return false; }
                 // Building a value assigns members, so the host's per-member write policy applies as for `set`.
-                if (policy != null && !policy(concrete, m))
-                    throw new RqlException("permission-denied", $"member '{m.Name}' of {ci.ShortName} may not be written (denied by host policy)");
+                if (kernel.WritePolicy != null) CheckWritePolicy(kernel, ci, m);
                 if (!Convert(kernel, kv.Value, m.Type, probe, inner, out var mv, out var w, out var d)) { why = $"'{m.Name}': {w}"; depth = d + 1; return false; }
                 if (probe) continue;
                 if (m.Validate?.Invoke(instance!, mv) is string rejected) { why = $"'{m.Name}': {rejected}"; return false; }
@@ -1038,6 +1036,12 @@ namespace Rql.Execution
             depth = 0;
             result = instance;
             return true;
+        }
+
+        private static void CheckWritePolicy(RqlKernel kernel, TypeInfo info, MemberAccessor member)
+        {
+            if (!kernel.WritePolicy!(info.Type, member))
+                throw new RqlException("permission-denied", $"member '{member.Name}' of {info.ShortName} may not be written (denied by host policy)");
         }
 
         // ------------------------------------------------------------ constructors (spec §4.5 "Constructors")
@@ -1069,12 +1073,14 @@ namespace Rql.Execution
             var best = new List<(ConstructorCandidate c, int[] slots)>();
             (int bound, int missing, int count) bestRank = default;
             int fewest = int.MaxValue;
+            ConstructorCandidate? nearest = null;
+            string nearestKey = "";
             foreach (var c in info.Construction.Candidates)
             {
                 var bound = new int[literal.Count];
                 var named = new bool[c.Parameters.Length];
                 int k = -1, known = 0, unknown = 0;
-                string? problem = null;
+                string? failing = null;
                 foreach (var key in literal.Keys)
                 {
                     k++;
@@ -1084,21 +1090,22 @@ namespace Rql.Execution
                     int p = c.Find(key, m);
                     if (p >= 0)
                     {
-                        if (named[p]) { problem ??= $"parameter '{c.Parameters[p].Name}' is named twice"; unknown++; continue; }
-                        named[p] = true;
-                        bound[k] = p;
-                        known++;
+                        if (!named[p])
+                        {
+                            named[p] = true;
+                            bound[k] = p;
+                            known++;
+                            continue;
+                        }
                     }
-                    else if (m == null || !m.CanWrite)
-                    {
-                        unknown++;
-                        problem ??= m != null ? $"member '{m.Name}' of {info.ShortName} is read-only" : UnknownKey(info, key);
-                    }
+                    else if (m != null && m.CanWrite) continue;
+                    unknown++;
+                    failing ??= key;
                 }
                 if (unknown > 0)
                 {
                     // Reported when no constructor fits: the one that takes the most keys, the first of equals.
-                    if (best.Count == 0 && unknown < fewest) { fewest = unknown; why = problem!; }
+                    if (unknown < fewest) { fewest = unknown; nearest = c; nearestKey = failing!; }
                     continue;
                 }
                 var rank = (-known, Enumerable.Range(0, named.Length).Count(i => !named[i] && !c.Parameters[i].HasDefault), named.Length);
@@ -1111,7 +1118,7 @@ namespace Rql.Execution
             if (best.Count == 0)
             {
                 var assigned = info.LiteralKeys.Where(x => x.Parameter == null).Select(x => x.Name).ToList();
-                why += "; constructors: " + Signatures(kernel.Types, info.Construction.Candidates) + (assigned.Count > 0 ? "; " + Suggest.MemberList(assigned) : "");
+                why = FailingKey(info, nearest!, nearestKey) + "; constructors: "+ Signatures(kernel.Types, info.Construction.Candidates) + (assigned.Count > 0 ? "; " + Suggest.MemberList(assigned) : "");
                 return false;
             }
             if (best.Count > 1)
@@ -1126,15 +1133,18 @@ namespace Rql.Execution
                 best = fit;
             }
             (chosen, slots) = best[0];
-            why = "";
             return true;
         }
 
         private static string Signatures(TypeModel model, IEnumerable<ConstructorCandidate> candidates) =>
             string.Join(" | ", candidates.Select(c => c.Signature(model)));
 
-        private static string UnknownKey(TypeInfo info, string key)
+        private static string FailingKey(TypeInfo info, ConstructorCandidate c, string key)
         {
+            var m = info.Find(key);
+            int p = c.Find(key, m);
+            if (p >= 0) return $"parameter '{c.Parameters[p].Name}' is named twice";
+            if (m != null) return $"member '{m.Name}' of {info.ShortName} is read-only";
             var close = Suggest.Closest(key, info.LiteralKeys.Select(x => x.Name).ToList(), 1);
             return $"no parameter or member '{key}' on {info.ShortName}" + (close.Count > 0 ? $" (did you mean '{close[0]}'?)" : "");
         }
@@ -1151,8 +1161,8 @@ namespace Rql.Execution
         }
 
         /// <summary>
-        /// Coerces the bound keys (policy first, as for an assigned member), runs the constructor. Bound
-        /// values are made before the object exists, so it is not their outer; members with a validator are never bound.
+        /// Coerces the bound keys (policy first, as for an assigned member) and runs the constructor. Bound values are made
+        /// before the object exists, so it is not their outer.
         /// </summary>
         private static bool ConstructBound(RqlKernel kernel, TypeInfo info, ObjectValue literal, ConstructorCandidate constructor, int[] slots, bool probe, object? outer,
             out object? instance, out string why, out int depth)
@@ -1168,8 +1178,7 @@ namespace Rql.Execution
                 int slot = slots[++k];
                 if (slot < 0) continue;
                 var p = ps[slot];
-                if (kernel.WritePolicy != null && !kernel.WritePolicy(info.Type, p.PolicyMember))
-                    throw new RqlException("permission-denied", $"member '{p.Label}' of {info.ShortName} may not be written (denied by host policy)");
+                if (kernel.WritePolicy != null) CheckWritePolicy(kernel, info, p.PolicyMember);
                 if (!Convert(kernel, kv.Value, p.Type, probe, info.IsObject ? null : outer, out var v, out var w, out var d)) { why = $"'{p.Label}': {w}"; depth = d + 1; return false; }
                 args[slot] = v;
             }
