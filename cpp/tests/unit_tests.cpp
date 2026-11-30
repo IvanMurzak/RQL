@@ -3209,6 +3209,86 @@ void argument_tests() {
     check(call("Take", R"J({"call":"t.gone","args":[]})J").ok && o.got == "null", "destroyed argument: arrives as null");
 }
 
+// ------------------------------------------------------------------ wrapped members, the size of a value
+
+struct WrapPoint {
+    double X = 0, Y = 1;
+};
+struct WrapBase {
+    virtual ~WrapBase() = default;
+    bool Gone = false;
+    double Mass = 1;
+    double Kind = 3;
+};
+struct WrapPad {
+    virtual ~WrapPad() = default;
+    double Pad = 0;
+};
+struct WrapBody : WrapPad, WrapBase {  // the base is not at the start: callbacks and own accessors see different pointers
+    double Loud = 5;
+    WrapPoint At;
+    std::string Text = std::string(50000, 'x');
+};
+
+void wrap_tests() {
+    rql::TypeRegistry reg;
+    reg.structure<WrapPoint>("WrapPoint").member("X", &WrapPoint::X).member("Y", &WrapPoint::Y);
+    reg.object<WrapBase>("WrapBase").member("Gone", &WrapBase::Gone).member("Mass", &WrapBase::Mass).member("Kind", &WrapBase::Kind);
+    reg.object<WrapBody>("WrapBody").base<WrapBase>().member("Loud", &WrapBody::Loud).member("At", &WrapBody::At).member("Text", &WrapBody::Text);
+    WrapBody body;
+    rql::Engine e(reg);
+    e.add_object_source("b", &body);
+    e.mutations().enabled = true;
+    int reads = 0, writes = 0;
+    rql::TypeAdapter guard;
+    guard.target = reg.descriptor<WrapBase>();
+    guard.configure_members = [&](rql::MemberTable& t) {
+        t.read_only({"Kind"});
+        t.wrap("Mass", {}, {}, [](void*, const rql::Value& v) { return std::string(v.as_number() < 0 ? "own" : ""); });
+        for (const char* name : {"Mass", "Kind"})
+            t.wrap(
+                name,
+                [&](void* self, const std::function<rql::Value()>& own) {
+                    ++reads;
+                    return static_cast<WrapBase*>(self)->Gone ? rql::Value() : own();
+                },
+                [&](void*, const rql::Value& v, const std::function<void(const rql::Value&)>& own) {
+                    ++writes;
+                    own(v);
+                },
+                [](void* self, const rql::Value&) { return std::string(static_cast<WrapBase*>(self)->Gone ? "gone" : ""); });
+    };
+    e.add_adapter(std::move(guard));
+    rql::TypeAdapter point;
+    point.target = reg.descriptor<WrapPoint>();
+    point.configure_members = [](rql::MemberTable& t) {
+        t.wrap("X", {}, [](void*, const rql::Value& v, const std::function<void(const rql::Value&)>& own) { own(rql::Value::number(v.as_number() * 2)); },
+               [](void*, const rql::Value& v) { return std::string(v.as_number() > 9 ? "too far" : ""); });
+    };
+    e.add_adapter(std::move(point));
+    auto set = [&](const std::string& path, const std::string& value) {
+        auto r = arun(e, (R"J({"rql":"0.1","source":{"path":["b"]},"stages":[{"op":"set","assign":[{"target":{"path":)J" + path + R"J(},"value":{"lit":)J" + value + "}}]}]}").c_str(), true);
+        return r.ok ? std::string() : first_code(r) + " " + r.diagnostics[0].message;
+    };
+    check(set("[\"Mass\"]", "7").empty() && body.Mass == 7 && writes == 1 && reads > 0, "wrap: read and written through the wrapper");
+    check(set("[\"Kind\"]", "1").rfind("readonly-member", 0) == 0 && body.Kind == 3, "wrap: a read-only member stays read-only");
+    check(set("[\"Mass\"]", "-1").find("own") != std::string::npos, "wrap: the member's own validation holds");
+    check(set("[\"At\",\"X\"]", "3").empty() && body.At.X == 6 && body.At.Y == 1, "wrap: a plain struct's setter, written back");
+    check(set("[\"At\",\"X\"]", "10").find("too far") != std::string::npos, "wrap: a struct's validation");
+    body.Gone = true;
+    check(set("[\"Mass\"]", "-1").find("gone") != std::string::npos, "wrap: the wrapper's validation comes first");
+    auto r = arun(e, R"J({"rql":"0.1","source":{"path":["b"]},"stages":[{"op":"select","fields":[{"name":"m","expr":{"path":["Mass"]}}]}]})J");
+    check(r.ok && (*r.rows)[0][0].is_null(), "wrap: the wrapper's null");
+
+    r = arun(e, R"J({"rql":"0.1","source":{"path":["b"]},"stages":[{"op":"select","fields":[{"name":"t","expr":{"path":["Text"]}}]}]})J");
+    check(r.ok && (*r.rows)[0][0].dump().size() <= 32768 && (*r.rows)[0][0].as_string().find("\xE2\x80\xA6+17254") != std::string::npos && r.diagnostics.size() == 1 &&
+              r.diagnostics[0].code == "output-truncated" && r.diagnostics[0].message.find("32768 bytes") != std::string::npos,
+          "size: a cell is limited, what is left out is counted: " + (*r.rows)[0][0].dump().substr(32700) + (r.diagnostics.empty() ? "" : r.diagnostics[0].message));
+    e.defaults().max_value_bytes = 5000;
+    r = arun(e, R"J({"rql":"0.1","source":{"path":["b"]},"stages":[{"op":"max","expr":{"path":["Text"]}}]})J");
+    check(r.ok && r.value.dump().size() <= 5000 && r.diagnostics.size() == 1, "size: the host's limit");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) repo_root = argv[1];
     try {
@@ -3231,6 +3311,7 @@ int main(int argc, char** argv) {
         call_read_tests();
         write_only_tests();
         argument_tests();
+        wrap_tests();
     } catch (const std::exception& ex) {
         std::cout << "FATAL " << ex.what() << "\n";
         return 2;

@@ -2,6 +2,7 @@
 import type { ErrorValue } from './values.js';
 import { RqlError, diagnostic, formatNumber, type Budgets, type Diagnostic, type QueryOptions, type QueryPlan, type TextSpan } from '@rql/contracts';
 import type { RqlEngine } from './engine.js';
+import { LEAST_VALUE_BYTES } from './fit.js';
 import { EnumValue, type MemberAccessor, type TypeInfo, type TypeModel } from './types.js';
 
 const perf = (globalThis as { performance?: { now(): number } }).performance;
@@ -83,6 +84,7 @@ export class Exec {
   readonly maxDepth: number;
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
+  readonly maxValueBytes: number;
   readonly maxMutationTargets: number;
   trackPaths = false;
 
@@ -125,6 +127,7 @@ export class Exec {
     this.maxDepth = budgets.maxDepth ?? d.maxDepth;
     this.timeoutMs = Math.min(budgets.timeoutMs ?? d.timeoutMs, d.hardTimeoutMs);
     this.maxOutputBytes = budgets.maxOutputBytes ?? d.maxOutputBytes;
+    this.maxValueBytes = Math.max(LEAST_VALUE_BYTES, budgets.maxOutputBytes ?? Math.min(d.maxValueBytes, d.maxOutputBytes));
     // Requests may change the per-request limit, but never beyond the host's hard ceiling (an out-of-range request is
     // refused by the pipeline before anything runs, spec §8).
     this.requestedMaxTargets = budgets.maxMutationTargets;

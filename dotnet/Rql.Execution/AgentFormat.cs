@@ -192,10 +192,7 @@ namespace Rql.Execution
                                || (nested && (s.IndexOfAny(NestedSeparators) >= 0 || s == "true" || s == "false" || LooksNumeric(s)))
                             ? Quote(s) : s;
                     var json = v.ToJsonString();
-                    // Display numbers (spec §6): fractional values with at most 15 significant digits (0.1 + 0.2 → 0.3).
-                    return json.Length > 0 && (json[0] == '-' || char.IsDigit(json[0])) && json.IndexOfAny(FractionMarks) >= 0
-                           && double.TryParse(json, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
-                        ? FormatNumber(d) : json;
+                    return json.Length > 0 && (json[0] == '-' || char.IsDigit(json[0])) && json.IndexOfAny(FractionMarks) >= 0 ? Shortest(json) : json;
                 // A summary; an object shown with its members has its $ref among them (spec §6 "Results").
                 case JsonObject o when o.Count <= 2 && o["$ref"] is JsonValue rv && rv.TryGetValue<string>(out var r)
                                        && (o.Count == 1 || o.ContainsKey("name")):
@@ -347,7 +344,39 @@ namespace Rql.Execution
 
         private static readonly char[] FractionMarks = { '.', 'e', 'E' };
 
-        /// <summary>A display number (spec §6): at most 15 significant digits; NaN / Infinity / -Infinity as such.</summary>
-        public static string FormatNumber(double d) => d.ToString("G15", CultureInfo.InvariantCulture);
+        /// <summary>A display number (spec §6): the shortest text that reads back as it; NaN / Infinity / -Infinity as such.</summary>
+        public static string FormatNumber(double d) => V.FormatNumber(d);
+
+        // A JSON number with a fraction or an exponent: 15 significant digits where those are the number, else all it has (§6 "Display
+        // numbers"): a decimal has more than a double.
+        private static string Shortest(string json)
+        {
+            if (double.TryParse(json, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+            {
+                var text = d.ToString("G15", CultureInfo.InvariantCulture);
+                if (Digits(text) == Digits(json)) return text;
+            }
+            return json.IndexOfAny(ExponentMarks) >= 0 ? json : json.TrimEnd('0').TrimEnd('.');
+        }
+
+        private static readonly char[] ExponentMarks = { 'e', 'E' };
+
+        // A number's digits without its leading and trailing zeros, and the exponent of the last one: the same for the same number.
+        private static (string digits, long exponent) Digits(string number)
+        {
+            int e = number.IndexOfAny(ExponentMarks);
+            var head = e < 0 ? number : number.Substring(0, e);
+            if (!long.TryParse(e < 0 ? "0" : number.Substring(e + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var exponent)) return (number, 0);
+            int dot = head.IndexOf('.');
+            if (dot >= 0)
+            {
+                exponent -= head.Length - dot - 1;
+                head = head.Remove(dot, 1);
+            }
+            bool negative = head.Length > 0 && head[0] == '-';
+            var digits = (negative ? head.Substring(1) : head).TrimStart('0');
+            var significant = digits.TrimEnd('0');
+            return significant.Length == 0 ? ("0", 0) : ((negative ? "-" : "") + significant, exponent + digits.Length - significant.Length);
+        }
     }
 }

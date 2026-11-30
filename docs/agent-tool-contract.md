@@ -15,8 +15,9 @@ recommended for MCP integrations.
   a header line (`N results`, `N of M (truncated; …)` or, for a sequence too long or endless to count, `N of an unknown total (truncated)`, `DRY RUN — nothing changed;` for dry runs),
   then `col|col|…` and one row per line. Objects render as `Type#id(Name)`, structs/maps as
   `{k:v,…}`, lists as `[a,b]`, strings unquoted unless ambiguous (quoted strings escape only `"`, `\` and control
-  characters; other Unicode, emoji included, stays raw). Fractional numbers show at most 15 significant digits
-  (display numbers, spec §6: `0.1 + 0.2` shows `0.3`); the json rendering keeps the exact values.
+  characters; other Unicode, emoji included, stays raw). Fractional numbers show 15 significant digits where those are
+  the number, else all it has (display numbers, spec §6), so a copied number is that number.
+  A value longer than 32 768 bytes is shortened (`…+N`), with a warning that says where and how to read the rest.
   **Receipts** (`set` / `call` rows, spec §8) are compacted: when a `call` receipt has two or more rows that all share
   one method, a `method: <signature>` line follows the header and the `method` column is left out; when every row's
   `$ref` equals the reference of its result (a source-qualified call that created objects), the `$ref` column is left

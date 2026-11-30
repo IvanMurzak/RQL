@@ -72,6 +72,19 @@ namespace Rql.Execution
             };
         }
 
+        /// <summary>The same member with other accessors (<see cref="MemberTable.Wrap"/>); null: the member's own.</summary>
+        internal MemberAccessor Wrapped(Func<object, object?>? get, Action<object, object?>? set, Func<object, object?, string?>? validate)
+        {
+            var own = Validate;
+            return new MemberAccessor(this, CanRead ? get : null)
+            {
+                Setter = set ?? Setter,
+                Validate = validate == null || own == null ? validate ?? own : (o, v) => validate(o, v) ?? own(o, v),
+                // A failed change reads and restores through the wrapper too.
+                Stored = CanRead && get != null ? null : Stored,
+            };
+        }
+
         public string Name { get; }
         /// <summary>The reflected field/property; null for adapter-defined virtual members.</summary>
         public MemberInfo? Member { get; }

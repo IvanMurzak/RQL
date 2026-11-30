@@ -130,6 +130,8 @@ struct EngineDefaults {
     int max_depth = 16;
     int timeout_ms = 2000;
     int max_output_bytes = 65536;
+    /// The size of one value, an item or a cell (spec §6 "Size of a value"); a request's budgets.maxOutputBytes replaces it.
+    int max_value_bytes = 32768;
     int default_recurse_depth = 8;
     int hard_max_visited = 5000000;
     int hard_max_rows = 10000;

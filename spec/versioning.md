@@ -190,3 +190,7 @@
   Structs may have liveness (§13), destroyed values convert as null (§8) — **behaviour change**: they were passed on. `init` members are
   read-only to `set` (§8; .NET) — **behaviour change** — and the identity member may be set by a literal (§7) — **behaviour change**: it was
   `coercion-failed`. Inline arrays are lists (§1.1; .NET). A fraction is no key of an integer (§8) — **behaviour change**: it was rounded.
+* A value has a size, ADR-0019 (protocol stays `0.1`; no new error code, no plan change): an item, cell or scalar longer than
+  `maxValueBytes` (32 768, a host setting) is shortened with markers and an `output-truncated` warning (§6 "Size of a value") —
+  **behaviour change**: such values were returned whole. Display numbers are exact (§6) — **behaviour change**: text showed 15 digits.
+  Exact numbers compare with every digit of a literal however it is written (§12) and objects in map keys are references (§8; .NET). Adapters may wrap members (§13).

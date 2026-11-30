@@ -320,7 +320,7 @@ Spec: [§10](../spec/semantics.md#10-budgets-and-errors), [§8 target limit](../
 | `maxListItems` | 20 per encoded list | `…+N` marker |
 | `maxDepth` (cap on `recurse max-depth`) | 16 | clamp + warning |
 | `timeoutMs` | 2 000 | `timeout` |
-| `maxOutputBytes` | 65 536 | rows cut + `output-truncated` |
+| `maxOutputBytes` | 65 536 | rows cut + `output-truncated`; one value has 32 768 unless a request gives this budget: the rest is counted (`…+N`) |
 | `maxMutationTargets` | the host's default (20 unless the host sets it) | `mutation-limit`, nothing changed |
 
 The **target limit** guards the breadth of a change (a filter wider than intended), not its correctness:

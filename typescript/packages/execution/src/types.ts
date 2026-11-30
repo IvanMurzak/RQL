@@ -552,6 +552,28 @@ export class MemberAccessor {
     return new MemberAccessor({ ...this.init, get: unreadable(this.name), canRead: false }, this.model);
   }
 
+  /** The same member with other accessors (`MemberTable.wrap`); absent: the member's own. */
+  wrapped(spec: VirtualMemberSpec<object>): MemberAccessor {
+    const own = this.init;
+    const ownValidate = own.validate;
+    return new MemberAccessor(
+      {
+        ...own,
+        ...(spec.get !== undefined && this.canRead
+          ? {
+              get: (o: object) => {
+                const v = spec.get!(o);
+                return v === undefined ? null : v;
+              },
+            }
+          : {}),
+        ...(spec.set !== undefined && own.set !== undefined ? { set: (o: object, v: unknown) => spec.set!(o, v) } : {}),
+        ...(spec.validate !== undefined ? { validate: (o: object, v: unknown) => spec.validate!(o, v) ?? ownValidate?.(o, v) } : {}),
+      },
+      this.model,
+    );
+  }
+
   /** A copy with some properties changed (identity members, inheritance, adapters). */
   with(changes: Partial<Pick<MemberInit, 'canWrite' | 'order' | 'owning' | 'explicitOnly' | 'description' | 'copyOnRead' | 'literalOnly'>>): MemberAccessor {
     return new MemberAccessor({ ...this.init, ...changes }, this.model);
@@ -1521,7 +1543,7 @@ class MemberTableImpl implements MemberTable<object> {
     if (name.length === 0) throw new Error('virtual member name required');
     if (spec.get === undefined && spec.set === undefined) throw new Error(`virtual member '${name}' needs a getter or a setter`);
     if (spec.set !== undefined && this.kind === 'struct' && !this.isWritesThrough) {
-      throw new Error(`virtual setters on value type ${this.typeName} would write to a copy; expose a writable member instead (or mark the type writesThrough() if it is a handle)`);
+      throw new Error(`virtual setters on value type ${this.typeName} would write to a copy; expose a writable member instead, wrap an existing one (wrap()) (or mark the type writesThrough() if it is a handle)`);
     }
     const i = this.list.findIndex((m) => m.name === name);
     const order = i >= 0 ? this.list[i]!.order : this.list.reduce((mx, m) => Math.max(mx, m.order + 1), 0);
@@ -1547,6 +1569,11 @@ class MemberTableImpl implements MemberTable<object> {
     if (i >= 0) this.list[i] = accessor;
     else this.list.push(accessor);
     return this;
+  }
+
+  wrap<V>(name: string, spec: Pick<VirtualMemberSpec<object, V>, 'get' | 'set' | 'validate'>): this {
+    const s = spec as VirtualMemberSpec<object, unknown>;
+    return this.change([name], (m) => m.wrapped(s));
   }
 
   hide(...names: string[]): this {

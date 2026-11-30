@@ -28,7 +28,7 @@ MemberTable& MemberTable::add(std::string name, const TypeDescriptor* type, Gett
     if (!get && !set) throw std::logic_error("virtual member '" + name + "' needs a getter or a setter");
     if (set && type_.kind == TypeKind::Struct && !writes_through_)
         throw std::logic_error("virtual setters on value type " + type_.name +
-                               " would write to a copy; expose a writable field instead (or mark the type writes_through if it is a handle)");
+                               " would write to a copy; expose a writable field instead, wrap an existing one (wrap) (or mark the type writes_through if it is a handle)");
     MemberDescriptor m;
     m.name = std::move(name);
     m.type = type;
@@ -60,6 +60,24 @@ MemberTable& MemberTable::add(std::string name, const TypeDescriptor* type, Gett
         }
     }
     members_.push_back(std::move(m));
+    return *this;
+}
+
+MemberTable& MemberTable::wrap(const std::string& name, WrapGetter get, WrapSetter set, Validator validate) {
+    MemberDescriptor& m = member(name);
+    const auto up = upcaster();  // the callbacks see the adapter's target, the member's own accessors the configured type
+    const auto view = [up](void* self) { return up ? up(self) : self; };
+    if (get && m.getter)
+        m.getter = [view, get = std::move(get), own = std::move(m.getter)](void* self) { return get(view(self), [&] { return own(self); }); };
+    if (set && m.setter)
+        m.setter = [view, set = std::move(set), own = std::move(m.setter)](void* self, const Value& v) {
+            set(view(self), v, [&](const Value& w) { own(self, w); });
+        };
+    if (validate)
+        m.validate = [view, validate = std::move(validate), own = std::move(m.validate)](void* self, const Value& v) {
+            std::string rejected = validate(view(self), v);
+            return rejected.empty() && own ? own(self, v) : rejected;
+        };
     return *this;
 }
 

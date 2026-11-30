@@ -174,6 +174,14 @@ namespace Rql.Execution
         public int MaxOutputBytes { get; set; } = 65_536;
 
         /// <summary>
+        /// The size of one value: a presented item, a query's item or cell (spec §6 "Size of a value"); what is longer is shortened,
+        /// with a warning. The default, about 8 000 tokens, is twice what a result shows whole (<see cref="MaxFullResultBytes"/>,
+        /// which a presented item may always have) and half of <see cref="MaxOutputBytes"/>, which bounds it too.
+        /// A request's <see cref="Budgets.MaxOutputBytes"/> replaces it.
+        /// </summary>
+        public int MaxValueBytes { get; set; } = 32_768;
+
+        /// <summary>
         /// The text up to which <see cref="RqlEngine.Present"/> shows a result whole: every element and every level (spec §6
         /// "Results"). A larger one has the limits of a query: 20 elements per nested list, three levels.
         /// </summary>
@@ -724,6 +732,8 @@ namespace Rql.Execution
         /// <see cref="EngineDefaults.MaxFullResultBytes"/> is written out whole, at most <paramref name="expand"/> levels deep; a larger
         /// one within the limits of a query, three levels deep. The host's own objects (identity or liveness by an adapter) are
         /// references, and so are nested objects that <c>ref()</c> resolves; every other object shows its members.
+        /// No item is longer than <see cref="EngineDefaults.MaxValueBytes"/>: what does not fit is counted in it (<c>"…+N"</c>) and reported
+        /// by an <c>output-truncated</c> warning that says where, which texts made of the items alone should carry too.
         /// A sequence that is endless or too long to count within the default budgets is shown in part, without a <see cref="QueryResult.Total"/>.
         /// </summary>
         /// <param name="expand">0: the value as a query shows it (objects with an identity or a name are references).</param>
@@ -741,7 +751,7 @@ namespace Rql.Execution
                 catch (Exception ex) when (info.IsContent && V.Host(ex)) { return QueryResult.Fail(new[] { V.ReadFailed(value!, ex).ToDiagnostic() }); } // a disposed document
             }
             if (value == null || info!.Kind == TypeKind.Scalar || info.Kind == TypeKind.Enum)
-                return new QueryResult { Ok = true, Kind = ResultKind.Scalar, HasValue = true, Value = enc.Encode(value) };
+                return enc.Scalar(value);
             var r = info.Kind == TypeKind.List ? enc.Sequence(value) : enc.Items(new List<object?> { value });
             r.CellErrors.AddRange(x.CellErrors);
             return r;
@@ -1110,6 +1120,7 @@ namespace Rql.Execution
             MaxDepth = budgets.MaxDepth ?? d.MaxDepth;
             TimeoutMs = Math.Min(budgets.TimeoutMs ?? d.TimeoutMs, d.HardTimeoutMs);
             MaxOutputBytes = budgets.MaxOutputBytes ?? d.MaxOutputBytes;
+            MaxValueBytes = Math.Max(Fit.Least, budgets.MaxOutputBytes ?? Math.Min(d.MaxValueBytes, d.MaxOutputBytes));
             _readDeadline = Deadline();
             // Requests may change the per-request limit, but never beyond the host's hard ceiling (an out-of-range request is
             // refused by the pipeline before anything runs, spec §8).
@@ -1213,6 +1224,7 @@ namespace Rql.Execution
         public int MaxDepth { get; }
         public int TimeoutMs { get; }
         public int MaxOutputBytes { get; }
+        public int MaxValueBytes { get; }
 
         private Encoder? _keys;
         /// <summary>The encoder of map keys that are structs.</summary>

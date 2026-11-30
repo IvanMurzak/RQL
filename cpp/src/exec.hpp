@@ -181,7 +181,7 @@ public:
     TypeRegistry& types;
     QueryOptions options;
     const QueryPlan& plan;
-    int max_visited, max_rows, max_list_items, max_depth, timeout_ms, max_output_bytes, max_mutation_targets;
+    int max_visited, max_rows, max_list_items, max_depth, timeout_ms, max_output_bytes, max_value_bytes, max_mutation_targets;
     /// The request's own target limit, when it set one.
     std::optional<int> requested_max_targets;
     /// The name under which callers raise the target limit (spec §10), or empty when they cannot.
@@ -392,6 +392,31 @@ private:
 
 // ---------------------------------------------------------------- encoder (encoder.cpp)
 
+/// A value may always be this long, whatever a request asks for (spec §6 "Size of a value").
+constexpr int kLeastValueBytes = 1024;
+
+/// Shortens an encoded value to a size (spec §6 "Size of a value"). Lists keep their first elements, objects and maps share the
+/// room among their members so a large one hides no other, text keeps its beginning; what is left out is counted. The same as
+/// .NET (Fit.cs) and TypeScript (fit.ts): the fit-* cases of fixtures/execution.
+class Fit {
+public:
+    /// The places shortened, in order, each once.
+    std::vector<std::string> places;
+    /// The places shortened so far beyond the first `count` are not part of the result.
+    void forget(size_t count) {
+        if (places.size() > count) places.resize(count);
+    }
+    /// The value, shortened when it is longer than `room`.
+    Json to(Json v, int64_t room, const std::string& place);
+    /// The cells of a row, which share its room.
+    void row(std::vector<Json>& cells, int64_t room, const std::vector<std::string>& columns);
+
+private:
+    void note(const std::string& place);
+    Json list(const Json& a, int64_t room, const std::string& place);
+    Json members(const Json& o, int64_t room, const std::string& place);
+};
+
 class Encoder {
 public:
     explicit Encoder(Exec& x) : x_(x) {}
@@ -401,6 +426,7 @@ public:
     /// (or, on a dry run, checked) instead of suggesting paging, which would repeat the mutation.
     QueryResult rows(const std::vector<std::string>& columns, const std::vector<std::vector<Value>>& rows, const char* receipt = nullptr);
     QueryResult items(const std::vector<Value>& items);
+    QueryResult scalar(const Value& v);
     static Json number(double d, bool single);
 
 private:
@@ -411,6 +437,11 @@ private:
     std::vector<const void*> open_;
     int values_ = 0;  // collections, structs and objects written out for the current item or cell (spec §6)
     bool enter(const void* collection);
+    Fit fit_;
+    /// The value within its size (spec §6 "Size of a value"), which is added to `bytes`.
+    Json bounded(Json v, const std::string& place, int64_t& bytes);
+    /// Says where values of the result were shortened.
+    void shortened(QueryResult& r, bool receipt);
 };
 
 // ---------------------------------------------------------------- streams (pipeline.cpp)

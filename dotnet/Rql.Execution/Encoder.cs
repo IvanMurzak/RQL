@@ -61,10 +61,16 @@ namespace Rql.Execution
             long bytes = 0;
             foreach (var row in rows)
             {
-                var enc = row.Select(v => Encode(v)).ToArray();
-                bytes += enc.Sum(n => (long)(n?.ToJsonString().Length ?? 4)) + columns.Length;
+                int places = Places;
+                var enc = new JsonNode?[row.Length];
+                long size = columns.Length;
+                for (int i = 0; i < row.Length; i++) size += Bounded(Encode(row[i]), columns[i], out enc[i]);
+                // Its first row, which is always shown.
+                if (size > _x.MaxOutputBytes && r.Rows.Count == 0 && enc.Length > 1) (_fit ??= new Fit()).Row(enc, Math.Max(Fit.Least, _x.MaxOutputBytes), columns);
+                bytes += size;
                 if (bytes > _x.MaxOutputBytes && r.Rows.Count > 0)
                 {
+                    _fit?.Forget(places);
                     r.Truncated = true;
                     r.Diagnostics.Add(Diagnostic.Warning("output-truncated", $"output limited to {_x.MaxOutputBytes} bytes; {r.Rows.Count} of {rows.Count} rows returned",
                         receipt != null
@@ -75,7 +81,7 @@ namespace Rql.Execution
                 r.Rows.Add(enc);
             }
             r.Total = rows.Count;
-            return r;
+            return Shortened(r, receipt);
         }
 
         public QueryResult Items(List<object?> items)
@@ -88,28 +94,82 @@ namespace Rql.Execution
                 ItemsTruncated(r, items.Count.ToString(CultureInfo.InvariantCulture));
                 break;
             }
+            return Shortened(r);
+        }
+
+        /// <summary>What shortened the result's values; null: nothing did.</summary>
+        private Fit? _fit;
+
+        private int Places => _fit?.Places.Count ?? 0;
+
+        private long ValueBytes => IsResult ? Math.Max(_x.MaxValueBytes, _x.Engine.Defaults.MaxFullResultBytes) : _x.MaxValueBytes;
+
+        /// <summary>The value within its size (spec §6 "Size of a value"), which is returned.</summary>
+        private long Bounded(JsonNode? n, string place, out JsonNode? bounded)
+        {
+            bounded = n;
+            long size;
+            try
+            {
+                size = Fit.Size(n);
+                if (size <= ValueBytes) return size;
+                bounded = (_fit ??= new Fit()).To(n!.DeepClone(), ValueBytes, place); // an adapter may keep what it returned
+            }
+            catch (ArgumentException) // an adapter's JSON that repeats a key
+            {
+                size = n!.ToJsonString().Length;
+                if (size <= ValueBytes) return size;
+                bounded = JsonValue.Create("…");
+            }
+            return Fit.Size(bounded);
+        }
+
+        /// <summary>Says where values of the result were shortened.</summary>
+        private QueryResult Shortened(QueryResult r, string? receipt = null)
+        {
+            if (_fit == null || _fit.Places.Count == 0) return r;
+            var places = _fit.Places.Select(p => p.Length == 0 ? "the value itself" : p.Length > 80 ? p.Substring(0, 80) + "…" : p).ToList();
+            var at = string.Join(", ", places.Take(3)) + (places.Count > 3 ? $" and {places.Count - 3} more" : "");
+            var first = _fit.Places[0];
+            string hint;
+            if (receipt != null) hint = "the receipt is shortened, not the change: do not repeat it; query the value to read it whole";
+            else
+            {
+                var reference = IsResult && r.Items is { Count: 1 } one && one[0] is JsonObject o && o["$ref"] is JsonValue v && v.TryGetValue<string>(out var id) ? id : null;
+                var parts = (first.Length == 0 ? "" : $" | get {first}") + " | skip N | first M";
+                hint = (IsResult && reference == null ? "read the rest by path with a query where the value can be reached" : $"read the rest in parts: {(reference == null ? "…" : $"ref({AgentFormat.Quote(reference)})")}{parts}")
+                    + ", a text by substring(text, start, length)"
+                    + (!IsResult && _x.Engine.Defaults.BudgetsAdjustable ? "; or raise budgets.maxOutputBytes" : "");
+            }
+            r.Diagnostics.Add(Diagnostic.Warning("output-truncated", $"a value is limited to {ValueBytes} bytes; what is left out is counted (…+N) at {at}", hint));
             return r;
         }
+
+        /// <summary>A scalar result.</summary>
+        public QueryResult Scalar(object? value) => Scalar(Encode(value));
 
         /// <summary>Encodes an item into the result unless it passes the byte budget (the first one always fits).</summary>
         private bool Fits(QueryResult r, object? item, ref long bytes)
         {
+            int places = Places;
             var n = Encode(item);
             if (!_full && _cuts.Count > 0)
             {
                 // Past the budget: what was written beyond the limits is taken back, once, everywhere.
                 bytes = 0;
-                for (int i = 0; i < r.Items!.Count; i++) bytes += TextLength(r.Items[i] = Tighten(r.Items[i]));
+                for (int i = 0; i < r.Items!.Count; i++) bytes += Fit.Size(r.Items[i] = Tighten(r.Items[i]));
                 n = Tighten(n);
                 _cuts.Clear();
             }
-            bytes += TextLength(n);
-            if (bytes > _x.MaxOutputBytes && r.Items!.Count > 0) return false;
+            bytes += Bounded(n, "", out n);
+            if (bytes > _x.MaxOutputBytes && r.Items!.Count > 0)
+            {
+                _fit?.Forget(places);
+                return false;
+            }
             r.Items!.Add(n);
             return true;
         }
-
-        private static int TextLength(JsonNode? n) => n?.ToJsonString().Length ?? 4;
 
         /// <summary>The node within the limits of a result past its budget.</summary>
         private JsonNode? Tighten(JsonNode? n)
@@ -192,7 +252,7 @@ namespace Rql.Execution
                 r.Diagnostics.Add(Diagnostic.Warning(ex.Code == "getter-threw" ? ex.Code : "output-truncated",
                     ex.Code == "getter-threw" ? $"{ex.Message}; {r.Items.Count} item(s) returned" : $"the sequence was not read to its end ({ex.Message}); {r.Items.Count} item(s) returned"));
             }
-            return r;
+            return Shortened(r);
         }
 
         /// <summary>The size of a collection as text: its own count or counted within the budgets, "?" when neither gives one.</summary>
@@ -216,6 +276,9 @@ namespace Rql.Execution
         /// budget only drops whole items), so past this the rest of the item is "…".
         /// </summary>
         private const int MaxValues = 100_000;
+
+        /// <summary>Characters read of a text buffer; what is shown of them is the value's size (<see cref="Fit"/>), as for any text.</summary>
+        private const int MaxText = 16_777_216;
 
         private int _values;
 
@@ -570,7 +633,7 @@ namespace Rql.Execution
             content = null;
             try
             {
-                if (Content.TextOf(v, _x.MaxOutputBytes) is string text) content = Charged(JsonValue.Create(text));
+                if (Content.TextOf(v, MaxText) is string text) content = Charged(JsonValue.Create(text));
                 else if (Content.TryJson(v, out var json)) content = Json(json, depth, cutMaps: true);
                 else if (Content.Elements(v, _full ? Math.Max(_x.MaxListItems, _x.Engine.Defaults.MaxFullResultBytes) : _x.MaxListItems, out int length) is Array part)
                 {
@@ -661,7 +724,11 @@ namespace Rql.Execution
             return info.IsTextBuffer ? Scalar(Encode(v)) : null;
         }
 
-        private QueryResult Scalar(JsonNode? value) => new QueryResult { Ok = true, Kind = ResultKind.Scalar, HasValue = true, Value = _full || _cuts.Count == 0 ? value : Tighten(value) };
+        private QueryResult Scalar(JsonNode? value)
+        {
+            Bounded(_full || _cuts.Count == 0 ? value : Tighten(value), "", out value);
+            return Shortened(new QueryResult { Ok = true, Kind = ResultKind.Scalar, HasValue = true, Value = value });
+        }
 
         /// <summary>The size of a collection that is not written out: its own count, else counted as far as this result may.</summary>
         private string SizeText(object v)

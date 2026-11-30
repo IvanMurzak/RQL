@@ -511,7 +511,7 @@ marker says so: `"…+?"`, `"…": "+?"`, `"<Type>[?]"`. A collection whose enum
 and then `{"$error": "getter-threw"}` (in a map under the key `"…"`), or that error alone when there is none. One encoded
 item or cell writes out at most 100 000 collections, structs and objects (nested lists of fresh lists multiply per level); the rest
 of it is `"…"`. Values that hold text or JSON encode as that content, bounded like any collection (.NET: `JsonElement`,
-`JsonDocument`, `JsonNode` as their JSON; `StringBuilder` and memory of characters as text, cut with `"…"` at `maxOutputBytes`;
+`JsonDocument`, `JsonNode` as their JSON; `StringBuilder` and memory of characters as text;
 `Memory<T>` / `ReadOnlyMemory<T>` as the list of their elements), and their members are explicit-only (§13). A value of the runtime's reflection (a type, method, assembly) encodes as its name and its members are
 explicit-only (§13): through it everything loaded is reachable. Integers encode exactly (§12).
 Numbers: integral values without fraction; floats in shortest round-trip form of the *runtime's
@@ -533,14 +533,28 @@ It is encoded as above with these differences, because the agent may have no oth
   and maps show all their elements and structs, objects and collections nest up to 32 levels. A result that passes it has the
   limits of a query's values throughout (`maxListItems`, structs to depth 2) and objects and their collections to depth 3 (deeper:
   a summary, `"<Type>[<count>]"`, with `?` for a count the collection does not state); `maxOutputBytes` drops whole items as for
-  a query, and an item longer than four times that ends in `"…"`.
+  a query, no item is longer than a value may be (below; at least the budget above), and what would be written past four times
+  `maxOutputBytes` for one item is `"…"`.
 * *Repetition.* An object inside itself, and every object after the first 2 000 of one item, is a summary, so objects that refer to
   each other do not multiply.
 
+**Size of a value.** One value — an item, a cell, a scalar, a presented item — is at most `maxValueBytes` long (UTF-8 bytes of its
+compact JSON; a host setting, default 32 768 and never more than the host's `maxOutputBytes`; a request's `budgets.maxOutputBytes`
+replaces it; at least 1 024). The cells of a first row, which is always returned, share `maxOutputBytes`. A longer value is shortened:
+
+* an object, a struct or a map keeps its members: those that are small are whole, the others share the room that is left, so a large one
+  hides no other. Members that have no room for their name and 32 bytes (a `$ref`: for all of it) are left out: `"…": "+N"`;
+* a list keeps its first elements, the first that does not fit has the room that is left (from 256 bytes on): `"…+N"`;
+* a text keeps its beginning: `"abc…+N"`, N in the units of `substring`;
+* a number that does not fit is `"…"`: a part of a number is another number. Keys and references are never shortened.
+
+N counts what is missing altogether, whatever limit left it out (`?`: not known). The result gets one `output-truncated` warning that names
+the first places as paths and how to read the rest; `truncated` and `total` are about rows and items and stay as they are.
+
 **Display numbers.** Text meant for agents and people (the compact `table` encoding of the tool layer,
-`docs/agent-tool-contract.md`) prints every number with at most 15 significant digits, so a computed
-`0.1 + 0.2` shows as `0.3` (its JSON form stays `0.30000000000000004`); integral values print without fraction and
-non-finite values as `NaN` / `Infinity` / `-Infinity`. Numeric tuple text written by type adapters follows §13.
+`docs/agent-tool-contract.md`) prints the number: with 15 significant digits where those are the number (`1.50` prints `1.5`), else with all
+it has, so a literal copied from the text is that number (a computed `0.1 + 0.2` is `0.30000000000000004`); integral values
+print without fraction and non-finite values as `NaN` / `Infinity` / `-Infinity`. Numeric tuple text written by type adapters follows §13.
 
 `unchanged` (`set` receipts only): the number of no-op assignments left out of the rows (§8).
 
@@ -840,7 +854,7 @@ Budgets (request-level, all optional, runtime may clamp to its own hard caps):
 | `maxListItems` (per encoded list) | 20 | truncation marker |
 | `maxDepth` (recurse cap) | 16 | clamp + warning |
 | `timeoutMs` | 2 000 | `timeout` |
-| `maxOutputBytes` | 65 536 | truncation of rows + warning `output-truncated` |
+| `maxOutputBytes` | 65 536 | truncation of rows + warning `output-truncated`; also the size of one value when a request gives it (§6 "Size of a value", host default 32 768) |
 | `maxMutationTargets` | the host's (20 unless set, §8) | `mutation-limit` |
 
 **Reading collections.** Every collection a query reads — a source, a nested list or map, a collection method's argument,
@@ -1007,7 +1021,7 @@ templates in the reflection layer) only implement the exact / base / interface t
 
 | Capability | Contract |
 |---|---|
-| Members | Applied from the least to the most specific adapter, so a subclass adapter refines a base adapter. Can **add** virtual members (name, declared type, getter, optional setter with validation, description), **hide** members, keep **only** a whitelist, include **non-public fields** by predicate (e.g. Unity `[SerializeField]`), mark members read-only, non-owning reference, write-only (a virtual member with a setter and no getter, §3), or **explicit-only** (never read implicitly: not by generic `recurse`, inline encoding, ref search or snapshots — only when a path names it; `describe` lists it with `"explicitOnly": true`). Hidden members are unreadable AND unwritable (reads → `unknown-member` warning, writes → `unknown-member` error). Virtual members are non-owning by default (computed values are not structural children). Identity and display members are chosen among non-explicit-only members (they are read for every `$ref` and summary). Configuring a member that does not exist — including `hide` / `only` with an unknown name — is a host bug and fails the query with `internal-error`. |
+| Members | Applied from the least to the most specific adapter, so a subclass adapter refines a base adapter. Can **add** virtual members (name, declared type, getter, optional setter with validation, description), **hide** members, keep **only** a whitelist, include **non-public fields** by predicate (e.g. Unity `[SerializeField]`), mark members read-only, non-owning reference, write-only (a virtual member with a setter and no getter, §3), or **explicit-only** (never read implicitly: not by generic `recurse`, inline encoding, ref search or snapshots — only when a path names it; `describe` lists it with `"explicitOnly": true`). An existing member can be **wrapped**: other accessors or an additional validation (before the member's own, which still runs), and everything else as it was, "read-only" included; a plain struct's members too (the setter writes the copy that is written back). A literal built by a constructor is validated once it is built. Hidden members are unreadable AND unwritable (reads → `unknown-member` warning, writes → `unknown-member` error). Virtual members are non-owning by default (computed values are not structural children). Identity and display members are chosen among non-explicit-only members (they are read for every `$ref` and summary). Configuring a member that does not exist — including `hide` / `only` with an unknown name — is a host bug and fails the query with `internal-error`. |
 | Methods | Add callable methods (name, typed parameters with optional defaults, result type, description, optional validator, §8) invoked by the `call` stage exactly like host-allowlisted methods: arguments are coerced to the parameter types (adapter coercion applies), overloads are chosen by arity then coercibility, results go to the receipt, `dryRun` invokes nothing, and calls are not rolled back. Runtimes with method reflection MAY also expose existing host methods by name (for engine types that cannot be annotated) and hide methods. `describe` lists every callable method as `name(type param, …)` plus the description. |
 | Virtual maps | A member whose value is a string-keyed map defined by the adapter: the owner's keys, per-key get, optional per-key set and validation. An optional per-key existence test avoids scanning the keys on lookups. Reads and writes use the ordinary map paths (`M["k"]`, `set M["k"] = v`): values are coerced to the declared value type, validation runs before any write (`invalid-value` with the reason), writes take part in rollback, a map without setter is `readonly-member`, writes go to existing entries only (an absent key is `invalid-value` "no entry", because a new entry could not be
 removed again on rollback), and entries are never removed. Schemas show the type as `Dictionary<string, T>`. |

@@ -325,7 +325,7 @@ export class Pipeline {
       case 'expr': {
         const sel = this.c.compile(terminal.expr!);
         const r = reduce(x, this.values(stream, sel), terminal.op);
-        return { ok: true, kind: 'scalar', value: encoder.encode(r), diagnostics: [], stats: { visited: 0, membersRead: 0, elapsedMs: 0 } };
+        return encoder.scalar(r);
       }
       case 'set':
         return new Mutator(x, this.c, encoder).set(stream, terminal);

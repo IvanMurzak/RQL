@@ -125,6 +125,15 @@ public:
     MemberTable& add(std::string name, const TypeDescriptor* type, Getter get, Setter set = {}, Validator validate = {},
                      std::string description = {}, bool owning = false, bool nullable = false);
 
+    /// Reads, writes or checks an existing member in place of its own accessors, which it is given (`own`). Empty: the member's own.
+    using WrapGetter = std::function<Value(void* self, const std::function<Value()>& own)>;
+    using WrapSetter = std::function<void(void* self, const Value& v, const std::function<void(const Value&)>& own)>;
+    /// Replace how an existing member is read, written or checked, keeping everything else about it: type, read-only,
+    /// explicit-only, validation, reference and copy settings, description. For guards around members that are not safe to touch in
+    /// every state. `validate` runs before the member's own validation, which still runs when it accepts. What a member does
+    /// not have is not added: a getter of a write-only member, a setter of one that has none.
+    MemberTable& wrap(const std::string& name, WrapGetter get, WrapSetter set = {}, Validator validate = {});
+
     /// Typed read-only virtual member: get(T&) -> R (R any Traits-supported type).
     template <class T, class G>
     MemberTable& computed(std::string name, G get, std::string description = {}) {

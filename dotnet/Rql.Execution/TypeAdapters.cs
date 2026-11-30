@@ -339,12 +339,26 @@ namespace Rql.Execution
             return AddMember(name, type, null, set, validate, description, owning: false);
         }
 
+        /// <summary>
+        /// Replace how an existing member is read, written or checked, keeping everything else about it: its type, whether it is
+        /// read-only, init-only or explicit-only, its validation, reference, copy, JSON and description settings, its place in
+        /// constructors. For guards around members that are not safe to touch in every state:
+        /// <code>members.Wrap(m.Name, get: o => Dead(o) ? null : m.Getter(o), validate: (o, v) => Dead(o) ? "no native object" : null);</code>
+        /// <paramref name="get"/> and <paramref name="set"/> usually call the member's own <see cref="MemberAccessor.Getter"/> and
+        /// <see cref="MemberAccessor.SetValue"/>, taken before; null keeps them. A getter may return null whatever the type.
+        /// <paramref name="validate"/> runs while a mutation is planned, before the member's own validation, which still runs when it
+        /// accepts. A setter of a plain struct gets the boxed copy that is written back afterwards (and may write to it). What a
+        /// member does not have is not added: a getter for a write-only member, a setter or validation for a read-only one, never run.
+        /// </summary>
+        public MemberTable Wrap(string name, Func<object, object?>? get = null, Action<object, object?>? set = null, Func<object, object?, string?>? validate = null) =>
+            Change(new[] { name }, m => m.Wrapped(get, set, validate));
+
         private MemberTable AddMember(string name, Type type, Func<object, object?>? get, Action<object, object?>? set,
             Func<object, object?, string?>? validate, string? description, bool owning)
         {
             if (string.IsNullOrEmpty(name)) throw new ArgumentException("member name required", nameof(name));
             if (set != null && _type.IsValueType && !IsWritesThrough)
-                throw new ArgumentException($"virtual setters on value type {_type.Name} would write to a copy; expose a writable field or property instead (or mark the type WritesThrough if it is a handle)");
+                throw new ArgumentException($"virtual setters on value type {_type.Name} would write to a copy; expose a writable field or property instead, wrap an existing one (Wrap) (or mark the type WritesThrough if it is a handle)");
             var accessor = MemberAccessor.Virtual(name, type, _type, get, set, validate, description, owning, NextOrder(name));
             int i = _members.FindIndex(m => m.Name == name);
             if (i >= 0) _members[i] = accessor;
@@ -478,6 +492,16 @@ namespace Rql.Execution
             if (set == null) throw new ArgumentNullException(nameof(set));
             Untyped.AddWriteOnly(name, typeof(TValue), (o, v) => set((T)o, (TValue)v!),
                 validate == null ? null : (o, v) => validate((T)o, (TValue)v!), description);
+            return this;
+        }
+
+        /// <summary>Typed <see cref="MemberTable.Wrap"/>; a setter of a plain struct needs <see cref="Untyped"/> (<typeparamref name="T"/> would be another copy).</summary>
+        public MemberTable<T> Wrap<TValue>(string name, Func<T, TValue>? get = null, Action<T, TValue>? set = null, Func<T, TValue, string?>? validate = null)
+        {
+            if (set != null && typeof(T).IsValueType && !Untyped.IsWritesThrough)
+                throw new ArgumentException($"a typed setter of value type {typeof(T).Name} would write to a copy; use Untyped.Wrap, whose setter gets the boxed value");
+            Untyped.Wrap(name, get == null ? null : (Func<object, object?>)(o => get((T)o)), set == null ? null : (Action<object, object?>)((o, v) => set((T)o, (TValue)v!)),
+                validate == null ? null : (Func<object, object?, string?>)((o, v) => validate((T)o, (TValue)v!)));
             return this;
         }
 

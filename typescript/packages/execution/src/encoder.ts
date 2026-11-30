@@ -4,6 +4,7 @@ import { elements, knownSize, mapEntries, type MapLike } from './collections.js'
 import { MAX_COMPARE_DEPTH, toText } from './compiler.js';
 import { firstAnswer, type EncodeContext } from './adapters.js';
 import type { Exec } from './exec.js';
+import { Fit, jsonLength, LEAST_VALUE_BYTES, put } from './fit.js';
 import { EnumValue, friendlyName, StringMap, type MemberAccessor, type TypeInfo } from './types.js';
 import { ErrorValue, MISSING, MapEntry, RowValue, UNKNOWN } from './values.js';
 
@@ -13,26 +14,6 @@ export function emptyStats(): QueryResult['stats'] {
 
 /** Values one item may write out: nested lists of fresh lists multiply per level (the byte budget only drops whole items). */
 const MAX_VALUES = 100_000;
-
-/** Sets a key on a JSON object without the `__proto__` setter pitfall. */
-function put(o: JsonObject, key: string, v: JsonValue): void {
-  if (key === '__proto__') Object.defineProperty(o, key, { value: v, writable: true, enumerable: true, configurable: true });
-  else o[key] = v;
-}
-
-/** Size budget unit (spec §12): UTF-8 bytes of the compact JSON encoding. */
-function jsonLength(v: JsonValue): number {
-  const s = JSON.stringify(v);
-  let bytes = s.length;
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c >= 0x80) {
-      if (c >= 0xd800 && c <= 0xdbff) i++; // surrogate pair: 4 bytes in total
-      bytes += c < 0x800 ? 1 : 2;
-    }
-  }
-  return bytes;
-}
 
 export class Encoder {
   constructor(private readonly x: Exec) {}
@@ -58,9 +39,19 @@ export class Encoder {
     const out = r.rows!;
     let bytes = 0;
     for (const row of rows) {
-      const enc = row.map((v) => this.encode(v));
-      bytes += enc.reduce<number>((s, n) => s + jsonLength(n), 0) + columns.length;
+      const places = this.fit.places.length;
+      const enc: JsonValue[] = [];
+      let size = columns.length;
+      row.forEach((v, i) => {
+        const [n, length] = this.bounded(this.encode(v), columns[i]!);
+        enc.push(n);
+        size += length;
+      });
+      // The first row, which is always shown.
+      if (size > this.x.maxOutputBytes && out.length === 0 && enc.length > 1) this.fit.row(enc, Math.max(LEAST_VALUE_BYTES, this.x.maxOutputBytes), columns);
+      bytes += size;
       if (bytes > this.x.maxOutputBytes && out.length > 0) {
+        this.fit.forget(places);
         r.truncated = true;
         r.diagnostics.push(
           diagnostic(
@@ -77,7 +68,41 @@ export class Encoder {
       out.push(enc);
     }
     r.total = rows.length;
+    return this.shortened(r, receipt);
+  }
+
+  /** What shortened the result's values. */
+  private readonly fit = new Fit();
+
+  /** The value within its size (spec §6 "Size of a value"), and its size. */
+  private bounded(n: JsonValue, place: string): [JsonValue, number] {
+    const size = jsonLength(n);
+    if (size <= this.x.maxValueBytes) return [n, size];
+    const short = this.fit.to(n, this.x.maxValueBytes, place);
+    return [short, jsonLength(short)];
+  }
+
+  /** Says where values of the result were shortened. */
+  private shortened(r: QueryResult, receipt?: string): QueryResult {
+    const all = this.fit.places;
+    if (all.length === 0) return r;
+    const at = all.slice(0, 3).map((p) => (p === '' ? 'the value itself' : p.length > 80 ? p.slice(0, 80) + '…' : p));
+    r.diagnostics.push(
+      diagnostic(
+        'warning',
+        'output-truncated',
+        `a value is limited to ${this.x.maxValueBytes} bytes; what is left out is counted (…+N) at ${at.join(', ')}${all.length > 3 ? ` and ${all.length - 3} more` : ''}`,
+        receipt !== undefined
+          ? 'the receipt is shortened, not the change: do not repeat it; query the value to read it whole'
+          : `read the rest in parts: …${all[0] === '' ? '' : ` | get ${all[0]}`} | skip N | first M, a text by substring(text, start, length)${this.x.engine.defaults.budgetsAdjustable ? '; or raise budgets.maxOutputBytes' : ''}`,
+      ),
+    );
     return r;
+  }
+
+  scalar(v: unknown): QueryResult {
+    const [value] = this.bounded(this.encode(v), '');
+    return this.shortened({ ok: true, kind: 'scalar', value, diagnostics: [], stats: emptyStats() });
   }
 
   items(items: readonly unknown[]): QueryResult {
@@ -85,9 +110,11 @@ export class Encoder {
     const out = r.items!;
     let bytes = 0;
     for (const it of items) {
-      const n = this.encode(it);
-      bytes += jsonLength(n);
+      const places = this.fit.places.length;
+      const [n, size] = this.bounded(this.encode(it), '');
+      bytes += size;
       if (bytes > this.x.maxOutputBytes && out.length > 0) {
+        this.fit.forget(places);
         r.truncated = true;
         r.diagnostics.push(
           diagnostic('warning', 'output-truncated', `output limited to ${this.x.maxOutputBytes} bytes; ${out.length} of ${items.length} items returned`, 'use select to project fewer members'),
@@ -96,7 +123,7 @@ export class Encoder {
       }
       out.push(n);
     }
-    return r;
+    return this.shortened(r);
   }
 
   /**

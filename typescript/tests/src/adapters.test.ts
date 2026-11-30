@@ -242,3 +242,97 @@ test('ordering adapters apply to min / max (enum-like class with a custom order)
   assert.equal(e.execute('items | min r').value, 'common');
   assert.deepEqual(e.execute('items | sort r desc | first 1 | select r').rows, [['epic']]);
 });
+
+const utf8 = (v: unknown): number => [...JSON.stringify(v)].reduce((n, c) => n + (c < '\u0080' ? 1 : c < '\u0800' ? 2 : c.length === 1 ? 3 : 4), 0);
+
+test('wrap: other accessors, the same rules', () => {
+  class V {
+    x = 0;
+    y = 1;
+  }
+  class Body {
+    gone = false;
+    mass = 1;
+    kind = 3;
+    loud = 5;
+    at = new V();
+    secret = '';
+    fail = 0;
+  }
+  const types = new TypeModel()
+    .register(V, { kind: 'struct', members: [{ name: 'x', type: t.number }, { name: 'y', type: t.number }] })
+    .register(Body, {
+      members: [
+        { name: 'gone', type: t.bool },
+        { name: 'mass', type: t.number, description: 'how heavy' },
+        { name: 'kind', type: t.number },
+        { name: 'loud', type: t.number },
+        { name: 'at', type: t.of(V) },
+        { name: 'fail', type: t.number, get: () => 0, set: () => { throw new Error('no'); } },
+      ],
+    });
+  const body = new Body();
+  let reads = 0;
+  let writes = 0;
+  const e = new RqlEngine({ types })
+    .addSource('b', () => body)
+    .addAdapter({
+      target: Body,
+      members: (m) => {
+        m.readOnly('kind').explicitOnly('loud').reference('at').add<string>('secret', { set: (o, v) => void (o.secret = v) });
+        m.wrap<number>('mass', { validate: (_o, v) => (v < 0 ? 'own' : undefined) });
+        for (const own of m.members.filter((x) => x.name !== 'gone' && x.name !== 'at'))
+          m.wrap(own.name, {
+            get: (o) => {
+              reads++;
+              return o.gone ? null : own.get(o);
+            },
+            set: (o, v) => {
+              writes++;
+              own.set!(o, v);
+            },
+            validate: (o) => (o.gone ? 'gone' : undefined),
+          });
+      },
+    })
+    .addAdapter({ target: V, members: (m) => m.wrap<number>('x', { set: (o, v) => void (o.x = v * 2), validate: (_o, v) => (v > 9 ? 'too far' : undefined) }) });
+  e.mutations.enabled = true;
+  const run = (q: string): string | undefined => e.execute(q, undefined, { allowMutation: true, dryRun: false }).diagnostics.find((d) => d.severity === 'error')?.message;
+  const info = e.types.infoOf(body);
+  const member = (n: string) => info.members.find((m) => m.name === n)!;
+  assert.deepEqual([member('kind').canWrite, member('loud').explicitOnly, member('at').owning, member('mass').description, member('secret').canRead], [false, true, false, 'how heavy', false]);
+  assert.equal(run('b | set mass = 7, secret = "s", at.x = 3'), undefined);
+  assert.deepEqual([body.mass, body.secret, body.at.x, body.at.y], [7, 's', 6, 1]);
+  assert.ok(reads > 0 && writes === 2);
+  assert.ok(/read-only/.test(run('b | set kind = 1')!));
+  assert.ok(/own/.test(run('b | set mass = -1')!));
+  assert.ok(/too far/.test(run('b | set at.x = 10')!));
+  assert.ok(/rolled back/.test(run('b | set mass = 8, fail = 1')!));
+  assert.equal(body.mass, 7);
+  body.gone = true;
+  assert.ok(/gone/.test(run('b | set mass = -1')!));
+  assert.equal(e.execute('b | select mass').rows?.[0]?.[0], null);
+  const misspelt = new RqlEngine({ types }).addSource('b', () => body).addAdapter({ target: Body, members: (m) => void m.wrap('mas', {}) });
+  assert.equal(misspelt.execute('b | select mass').diagnostics[0]?.code, 'internal-error');
+});
+
+test('a value has a size: what is left out is counted and reported (spec §6)', () => {
+  class Doc {
+    Text = 'é'.repeat(40_000) + '😀';
+    End = 'end';
+  }
+  const types = new TypeModel().register(Doc, { members: [{ name: 'Text', type: t.string }, { name: 'End', type: t.string }] });
+  const e = new RqlEngine({ types }).addSource('d', () => new Doc());
+  const r = e.execute('d');
+  const shown = r.items![0] as { Text: string; End: string };
+  const kept = shown.Text.indexOf('…');
+  assert.equal(shown.Text, 'é'.repeat(kept) + '…+' + String(40_002 - kept));
+  assert.equal(shown.End, 'end');
+  assert.ok(utf8(shown) <= 32_768);
+  assert.equal(r.diagnostics[0]?.message, 'a value is limited to 32768 bytes; what is left out is counted (…+N) at Text');
+  assert.ok(/get Text \| skip N \| first M.*budgets\.maxOutputBytes/.test(r.diagnostics[0]!.hint!));
+  assert.equal(e.execute('d', { maxOutputBytes: 200_000 }).diagnostics.length, 0);
+  assert.equal((e.execute('d | select Text').rows![0]![0] as string).startsWith('éé'), true);
+  e.defaults.maxValueBytes = 5000;
+  assert.ok(utf8(e.execute('d | max Text').value) <= 5000);
+});

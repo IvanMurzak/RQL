@@ -50,6 +50,7 @@ Exec::Exec(Engine& e, const Budgets& b, const QueryOptions& o, const QueryPlan& 
     max_depth = b.max_depth.value_or(d.max_depth);
     timeout_ms = std::min(b.timeout_ms.value_or(d.timeout_ms), d.hard_timeout_ms);
     max_output_bytes = b.max_output_bytes.value_or(d.max_output_bytes);
+    max_value_bytes = std::max(kLeastValueBytes, b.max_output_bytes.value_or(std::min(d.max_value_bytes, d.max_output_bytes)));
     // Requests may change the per-request limit, but never beyond the host's hard ceiling (an out-of-range request is
     // refused before anything runs, spec §8).
     requested_max_targets = b.max_mutation_targets;
@@ -1510,12 +1511,7 @@ QueryResult run_core(Exec& x) {
                 set_scope(x, it, i++);
                 values.push_back(sel(x));
             }
-            QueryResult r;
-            r.ok = true;
-            r.kind = ResultKind::Scalar;
-            r.has_value = true;
-            r.value = enc.encode(reduce(x, values, terminal->op));
-            return r;
+            return enc.scalar(reduce(x, values, terminal->op));
         }
         case StageKind::Set: return run_set(x, c, enc, *stream, *terminal);
         case StageKind::Call: {

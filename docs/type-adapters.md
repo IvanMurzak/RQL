@@ -39,7 +39,7 @@ sealed class RendererAdapter : RqlTypeAdapter<Renderer>
 
 | Capability | Members of `RqlTypeAdapter` | Effect |
 |---|---|---|
-| Members | `ConfigureMembers(MemberTable)` / `Members(MemberTable<T>)`: `Add` (virtual member: getter, optional setter, `validate`, description), `AddWriteOnly` (setter only: set, never read, spec §3), `Hide`, `Only`, `IncludeFields`, `ReadOnly`, `Reference`, `ExplicitOnly`, `Describe` | Paths, `where`, `select`, `set`, `describe`, generic `recurse`, ref search |
+| Members | `ConfigureMembers(MemberTable)` / `Members(MemberTable<T>)`: `Add` (virtual member: getter, optional setter, `validate`, description), `AddWriteOnly` (setter only: set, never read, spec §3), `Wrap` (other accessors for an existing member, which keeps its rules: guards), `Hide`, `Only`, `IncludeFields`, `ReadOnly`, `Reference`, `ExplicitOnly`, `Describe` | Paths, `where`, `select`, `set`, `describe`, generic `recurse`, ref search |
 | Encode | `Encode(value, EncodeContext)` (context: `EncodeValue`, `Summary`, `Depth`) | Output cells |
 | Coerce | `TryCoerce(value, target, out result, out reason)` → `NotHandled` / `Ok` / `Failed` | `set` values, `call` arguments |
 | Compare | `AreEqual(value, other)`, `Compare(value, other)` | `==`, `!=`, `<`…, `sort`, `in`, `contains` |

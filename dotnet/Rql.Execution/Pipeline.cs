@@ -328,8 +328,7 @@ namespace Rql.Execution
                     var sel = _c.Compile(e.Expr!);
                     var values = Values(stream, sel);
                     var r = Compiler.Reduce(_x, values, e.Op);
-                    var res = new QueryResult { Ok = true, Kind = ResultKind.Scalar, HasValue = true, Value = encoder.Encode(r) };
-                    return res;
+                    return encoder.Scalar(r);
                 }
                 case SetStage s:
                     return new Mutator(_x, _c, encoder).Set(stream, s);

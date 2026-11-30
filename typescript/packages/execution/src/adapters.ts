@@ -45,6 +45,14 @@ export interface MemberTable<T extends object = object> {
   has(name: string): boolean;
   /** Add (or replace) a virtual member. */
   add<V>(name: string, spec: VirtualMemberSpec<T, V>): this;
+  /**
+   * Replace how an existing member is read, written or checked, keeping everything else about it: type, read-only, explicit-only,
+   * validation, reference and copy settings, description. For guards around members that are not safe to touch in every state;
+   * `get` and `set` usually call the member's own (`members.find(…)!.get`, taken before); absent keeps them. `validate` runs before
+   * the member's own validation, which still runs when it accepts. What a member does not have is not added: a getter of a
+   * write-only member, a setter of one that has none.
+   */
+  wrap<V>(name: string, spec: Pick<VirtualMemberSpec<T, V>, 'get' | 'set' | 'validate'>): this;
   /** Remove members entirely (unreadable and unwritable). Unknown names fail the query (internal-error). */
   hide(...names: string[]): this;
   /** Keep only the named members (unknown names fail the query). */

@@ -1,7 +1,10 @@
 // Live value → JSON (spec §6). Mirrors dotnet/Rql.Execution/Encoder.cs and Describe.cs.
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
+#include <limits>
 #include <optional>
 
 #include "exec.hpp"
@@ -222,14 +225,16 @@ QueryResult Encoder::rows(const std::vector<std::string>& columns, const std::ve
     r.rows.emplace();
     int64_t bytes = 0;
     for (auto& row : rows) {
+        const size_t places = fit_.places.size();
         std::vector<Json> enc;
         enc.reserve(row.size());
-        for (auto& v : row) {
-            enc.push_back(encode(v));
-            bytes += static_cast<int64_t>(enc.back().dump().size());
-        }
-        bytes += static_cast<int64_t>(columns.size());
+        int64_t size = static_cast<int64_t>(columns.size());
+        for (size_t i = 0; i < row.size(); ++i) enc.push_back(bounded(encode(row[i]), columns[i], size));
+        // The first row, which is always shown.
+        if (size > x_.max_output_bytes && r.rows->empty() && enc.size() > 1) fit_.row(enc, std::max(kLeastValueBytes, x_.max_output_bytes), columns);
+        bytes += size;
         if (bytes > x_.max_output_bytes && !r.rows->empty()) {
+            fit_.forget(places);
             r.truncated = true;
             r.diagnostics.push_back(Diagnostic::warning(
                 "output-truncated",
@@ -244,6 +249,7 @@ QueryResult Encoder::rows(const std::vector<std::string>& columns, const std::ve
         r.rows->push_back(std::move(enc));
     }
     r.total = static_cast<int64_t>(rows.size());
+    shortened(r, receipt != nullptr);
     return r;
 }
 
@@ -254,9 +260,10 @@ QueryResult Encoder::items(const std::vector<Value>& items) {
     r.items.emplace();
     int64_t bytes = 0;
     for (auto& it : items) {
-        Json n = encode(it);
-        bytes += static_cast<int64_t>(n.dump().size());
+        const size_t places = fit_.places.size();
+        Json n = bounded(encode(it), "", bytes);
         if (bytes > x_.max_output_bytes && !r.items->empty()) {
+            fit_.forget(places);
             r.truncated = true;
             r.diagnostics.push_back(Diagnostic::warning(
                 "output-truncated",
@@ -267,7 +274,195 @@ QueryResult Encoder::items(const std::vector<Value>& items) {
         }
         r.items->push_back(std::move(n));
     }
+    shortened(r, false);
     return r;
+}
+
+QueryResult Encoder::scalar(const Value& v) {
+    QueryResult r;
+    r.ok = true;
+    r.kind = ResultKind::Scalar;
+    r.has_value = true;
+    int64_t bytes = 0;
+    r.value = bounded(encode(v), "", bytes);
+    shortened(r, false);
+    return r;
+}
+
+// ------------------------------------------------------------------ the size of a value (spec §6)
+
+namespace {
+constexpr int64_t kMarker = 20;  // room for the marker that counts what is left out
+constexpr int64_t kFloor = 32;   // the least room a member, or the cell of a row, is shortened to
+
+int64_t size_of(const Json& v) { return static_cast<int64_t>(v.dump().size()); }
+
+int64_t text_size(const std::string& s) {
+    std::string out;
+    json_escape_to(out, s);
+    return static_cast<int64_t>(out.size());
+}
+
+/// What each of several parts may be long: the small ones are whole, the others share what remains.
+int64_t level_of(std::vector<int64_t> sizes, int64_t room) {
+    std::sort(sizes.begin(), sizes.end());
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        const int64_t share = room / static_cast<int64_t>(sizes.size() - i);
+        if (sizes[i] > share) return std::max(share, kFloor);
+        room -= sizes[i];
+    }
+    return std::numeric_limits<int64_t>::max();
+}
+
+/// What a marker of earlier limits counts: false: no marker; more < 0: not known.
+bool unmark(const Json& mark, const std::string& prefix, int64_t& more) {
+    if (!mark.is_string() || mark.as_string().compare(0, prefix.size(), prefix) != 0) return false;
+    const std::string n = mark.as_string().substr(prefix.size());
+    more = n.empty() || n.size() > 18 || n.find_first_not_of("0123456789") != std::string::npos ? -1 : static_cast<int64_t>(std::strtoll(n.c_str(), nullptr, 10));
+    return true;
+}
+
+std::string marker(const std::string& prefix, int64_t marked, int64_t left_out) {
+    return prefix + (marked < 0 ? std::string("?") : std::to_string(marked + left_out));
+}
+
+std::string short_text(const std::string& s, int64_t room) {
+    int64_t used = 2 + kMarker;
+    size_t end = 0;
+    while (end < s.size()) {
+        size_t next = end + 1;
+        while (next < s.size() && (static_cast<unsigned char>(s[next]) & 0xC0) == 0x80) ++next;
+        used += text_size(s.substr(end, next - end)) - 2;
+        if (used > room) break;
+        end = next;
+    }
+    return end == 0 ? std::string(kEllipsis) : s.substr(0, end) + kEllipsis + "+" + std::to_string(utf16_length(s.substr(end)));
+}
+
+/// A path that reads the member.
+std::string member_path(const std::string& place, const std::string& key) {
+    bool plain = !key.empty() && !(key[0] >= '0' && key[0] <= '9');
+    for (unsigned char c : key) plain = plain && (c >= 0x80 || c == '_' || c == '$' || std::isalnum(c));
+    if (plain) return place.empty() ? key : place + "." + key;
+    std::string quoted;
+    json_escape_to(quoted, key);
+    return (place.empty() ? std::string("$") : place) + "[" + quoted + "]";
+}
+}  // namespace
+
+void Fit::note(const std::string& place) {
+    if (std::find(places.begin(), places.end(), place) == places.end()) places.push_back(place);
+}
+
+Json Fit::to(Json v, int64_t room, const std::string& place) {
+    if (size_of(v) <= room) return v;
+    if (v.is_array()) return list(v, room, place);
+    if (v.is_object()) return members(v, room, place);
+    note(place);
+    return v.is_string() ? Json(short_text(v.as_string(), room)) : Json(kEllipsis);  // a part of a number is another number
+}
+
+void Fit::row(std::vector<Json>& cells, int64_t room, const std::vector<std::string>& columns) {
+    std::vector<int64_t> sizes;
+    int64_t sum = 0;
+    for (auto& c : cells) sum += sizes.emplace_back(size_of(c));
+    if (sum <= room) return;
+    const int64_t level = level_of(sizes, room);
+    for (size_t i = 0; i < cells.size(); ++i)
+        if (sizes[i] > level) cells[i] = to(std::move(cells[i]), level, columns[i]);
+}
+
+Json Fit::list(const Json& a, int64_t room, const std::string& place) {
+    // A list the limits had shortened says so in its last element.
+    const std::string prefix = std::string(kEllipsis) + "+";
+    int64_t marked = 0;
+    size_t count = a.size();
+    if (unmark(a.at(count - 1), prefix, marked)) --count;
+    Json kept = Json::array();
+    int64_t left = room - 2 - kMarker;
+    for (size_t i = 0; i < count; ++i) {
+        const int64_t size = size_of(a.at(i)) + 1;
+        if (size > left) {
+            // The first that does not fit has what is left, where that says something.
+            if (left >= 8 * kFloor) kept.push(to(a.at(i), left - 1, place + "[" + std::to_string(i) + "]"));
+            break;
+        }
+        kept.push(a.at(i));
+        left -= size;
+    }
+    if (kept.size() < count) note(place);
+    const int64_t left_out = static_cast<int64_t>(count - kept.size());
+    if (left_out > 0 || marked != 0) kept.push(Json(marker(prefix, marked, left_out)));
+    return kept;
+}
+
+Json Fit::members(const Json& o, int64_t room, const std::string& place) {
+    int64_t marked = 0;
+    size_t count = o.size();
+    if (o.key(count - 1) == kEllipsis && unmark(o.at(count - 1), "+", marked)) --count;
+    struct Part {
+        size_t at;
+        int64_t size;
+        bool whole;
+    };
+    std::vector<Part> kept;
+    std::vector<int64_t> sizes;
+    int64_t left = room - 2 - kMarker, given = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const int64_t size = size_of(o.at(i)), name = text_size(o.key(i)) + 2;
+        const bool whole = o.key(i) == "$ref";  // a part of a reference is none
+        const int64_t least = whole ? size : std::min(size, kFloor);
+        if (name + least > left) continue;
+        left -= name + least;
+        kept.push_back({i, size, whole});
+        if (!whole) {
+            given += least;
+            sizes.push_back(size);
+        }
+    }
+    const int64_t level = level_of(sizes, left + given);
+    Json result = Json::object();
+    for (auto& k : kept) {
+        const bool fits = k.whole || k.size <= level;
+        result.append(o.key(k.at), fits ? o.at(k.at) : to(o.at(k.at), level, member_path(place, o.key(k.at))));
+    }
+    if (kept.size() < count) note(place);
+    const int64_t left_out = static_cast<int64_t>(count - kept.size());
+    if (left_out > 0 || marked != 0) result.append(kEllipsis, Json(marker("+", marked, left_out)));
+    return result;
+}
+
+Json Encoder::bounded(Json v, const std::string& place, int64_t& bytes) {
+    int64_t size = size_of(v);
+    if (size > x_.max_value_bytes) {
+        v = fit_.to(std::move(v), x_.max_value_bytes, place);
+        size = size_of(v);
+    }
+    bytes += size;
+    return v;
+}
+
+void Encoder::shortened(QueryResult& r, bool receipt) {
+    const auto& all = fit_.places;
+    if (all.empty()) return;
+    std::string at;
+    for (size_t i = 0; i < all.size() && i < 3; ++i) {
+        std::string p = all[i].empty() ? std::string("the value itself") : all[i];
+        if (p.size() > 80) {
+            size_t end = 80;
+            while (end > 0 && (static_cast<unsigned char>(p[end]) & 0xC0) == 0x80) --end;
+            p = p.substr(0, end) + kEllipsis;
+        }
+        at += (i > 0 ? ", " : "") + p;
+    }
+    if (all.size() > 3) at += " and " + std::to_string(all.size() - 3) + " more";
+    r.diagnostics.push_back(Diagnostic::warning(
+        "output-truncated",
+        "a value is limited to " + std::to_string(x_.max_value_bytes) + " bytes; what is left out is counted (" + kEllipsis + "+N) at " + at,
+        receipt ? std::string("the receipt is shortened, not the change: do not repeat it; query the value to read it whole")
+                : std::string("read the rest in parts: ") + kEllipsis + (all[0].empty() ? std::string() : " | get " + all[0]) +
+                      " | skip N | first M, a text by substring(text, start, length)" +
+                      (x_.engine.defaults().budgets_adjustable ? "; or raise budgets.maxOutputBytes" : "")));
 }
 
 // ------------------------------------------------------------------ describe

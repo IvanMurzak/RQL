@@ -149,6 +149,8 @@ export interface EngineDefaults {
   maxDepth: number;
   timeoutMs: number;
   maxOutputBytes: number;
+  /** The size of one value, an item or a cell (spec §6 "Size of a value"); a request's `budgets.maxOutputBytes` replaces it. */
+  maxValueBytes: number;
   defaultRecurseDepth: number;
   /** Hard caps applied after request budgets. */
   hardMaxVisited: number;
@@ -184,6 +186,7 @@ export class RqlEngine {
     maxDepth: 16,
     timeoutMs: 2_000,
     maxOutputBytes: 65_536,
+    maxValueBytes: 32_768,
     defaultRecurseDepth: 8,
     hardMaxVisited: 5_000_000,
     hardMaxRows: 10_000,

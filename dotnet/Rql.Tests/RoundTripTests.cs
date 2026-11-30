@@ -198,9 +198,6 @@ namespace Rql.Tests
         /// </summary>
         private static bool Known(string error) => error.StartsWith("object keys must not be empty", StringComparison.Ordinal);
 
-        // A number of more than 15 digits with a fraction or an exponent.
-        private static readonly System.Text.RegularExpressions.Regex LongFraction = new System.Text.RegularExpressions.Regex(@"[\d.]{16,}(?<=\d*\.\d*)|\d\.\d{15,}|[\d.]{16,}E");
-
         [Fact]
         public void AnArgumentIsWhatTheResultShows()
         {
@@ -219,9 +216,9 @@ namespace Rql.Tests
                 string? why = null;
                 if (!e.TryEvaluateValue(text, type, out var again, out var error)) why = Known(error!) ? null : "refused: " + System.Text.RegularExpressions.Regex.Replace(error!, @"'[^']*'|\d+", "#");
                 else if (!Same(value, again)) why = "another value";
-                // The agent text leaves quotes out and shows 15 digits of a fraction (§6): it may be refused, never be another value.
+                // The agent text leaves quotes out (§6): it may be refused, never be another value.
                 var cell = AgentFormat.Cell(shown);
-                if (why == null && !(value is string or char) && !LongFraction.IsMatch(text) && e.TryEvaluateValue(cell, type, out again, out error) && !Same(value, again))
+                if (why == null && !(value is string or char) && e.TryEvaluateValue(cell, type, out again, out error) && !Same(value, again))
                     (why, text) = ("another value as agent text", cell);
                 if (why == null) continue;
                 failures[why] = (failures.TryGetValue(why, out var f) ? f.count + 1 : 1, f.example ?? $"seed {seed}: {TypeModel.FriendlyName(type)}: {text} ({error})");

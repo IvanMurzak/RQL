@@ -1321,6 +1321,14 @@ namespace Rql.Execution
                 why = $"the constructor {constructor.Signature(kernel.Types)} failed: {ex.Message}";
                 return false;
             }
+            // A wrapped member's validation holds for what a constructor takes for it too, once there is an object to ask about.
+            for (int i = 0; i < ps.Length; i++)
+            {
+                if (!(ps[i].Member is { Validate: { } validate } m) || Array.IndexOf(slots, i) < 0) continue;
+                var v = args[i];
+                if (ps[i].Type != m.Type && !Convert(kernel, v, m.Type, probe: false, null, out v, out var w, out _)) { why = $"'{ps[i].Label}': {w}"; return false; }
+                if (validate(instance, v) is string rejected) { why = $"'{ps[i].Label}': {rejected}"; return false; }
+            }
             depth = 0;
             return true;
         }

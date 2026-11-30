@@ -39,6 +39,8 @@ by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++]
 | `init` members read-only to `set`, inline arrays (§1.1, §8, ADR-0018) | ✅ | n/a | n/a |
 | Digits beyond a double in literals (§12, ADR-0018) | ✅ decimals, integers of any width, JSON | n/a (numbers are doubles) | n/a (numbers are doubles) |
 | JSON values and converters' objects compare by what they show (§4.1, ADR-0018) | ✅ | n/a | n/a |
+| Size of a value (§6, ADR-0019): items, cells, scalars | ✅ `EngineDefaults.MaxValueBytes`, presented items too | ✅ `maxValueBytes` | ✅ `max_value_bytes` |
+| Wrapped members (§13, ADR-0019) | ✅ `MemberTable.Wrap` | ✅ `wrap` | ✅ `wrap` (its callbacks get the own accessor) |
 | Base-library getters with effects and reflection objects explicit-only (§3, §6) | ✅ | n/a | n/a (no reflection) |
 | `MutationRecord.Owners` (enclosing-object chain for host undo) | ✅ | — pending | — pending |
 | Copy-on-read write-back through objects inside the copy | ✅ | — pending | — pending |
