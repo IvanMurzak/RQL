@@ -502,13 +502,29 @@ marker says so: `"…+?"`, `"…": "+?"`, `"<Type>[?]"`. A collection whose enum
 and then `{"$error": "getter-threw"}` (in a map under the key `"…"`), or that error alone when there is none. One encoded
 item or cell writes out at most 100 000 collections, structs and objects (nested lists of fresh lists multiply per level); the rest
 of it is `"…"`. A value of the runtime's reflection (a type, method, assembly) encodes as its name and its members are
-explicit-only (§13): through it everything loaded is reachable. Where a host presents a value with plain objects written out
-several levels deep (.NET `RqlEngine.Present`), an object inside itself, and every object after the first 2 000 of one item,
-is a summary, so objects that refer to each other do not multiply. Integers encode exactly (§12).
+explicit-only (§13): through it everything loaded is reachable. Integers encode exactly (§12).
 Numbers: integral values without fraction; floats in shortest round-trip form of the *runtime's
 own precision* (a C# `float` 0.1f encodes as `0.1`, not `0.10000000149`; `(float)Math.PI / 2` as `1.5707964`, the
 shortest of the 9-digit forms, not `1.57079637`). Non-finite numbers encode as the strings `"NaN"`, `"Infinity"` and
 `"-Infinity"`. This JSON form is exact: it is what plans, receipts and hosts may parse back.
+
+**Results.** A host that shows a value as a whole, such as what a tool returned (.NET `RqlEngine.Present`), presents a *result*.
+It is encoded as above with these differences, because the agent may have no other way to read the data:
+
+* *Objects.* The **host's own objects** — an identity or liveness adapter covers their type, or an adapter chose its identity
+  member (§13) — are summaries wherever they stand when they have an identity member, and deeper than 3 levels; otherwise they
+  show their members, within the limits of a query (what they hold can be queried). Every other object shows its members, the
+  top-level one (and each element of a top-level list) always. A *nested* object with an identity member (`Id`, `[RqlId]`) is a summary only when `ref()` of its
+  `$ref` gives back that very object; otherwise the summary would be all that is left of it. A top-level one that `ref()` gives
+  back shows its `$ref` before its members. The search of the sources runs once per result and stops at `timeoutMs`; what was not
+  found by then shows its members.
+* *Size.* A result is bounded by its size, not by its shape: up to a budget (.NET `EngineDefaults.MaxFullResultBytes`, 16 384) lists
+  and maps show all their elements and structs, objects and collections nest up to 32 levels. A result that passes it has the
+  limits of a query's values throughout (`maxListItems`, structs to depth 2) and objects and their collections to depth 3 (deeper:
+  a summary, `"<Type>[<count>]"`, with `?` for a count the collection does not state); `maxOutputBytes` drops whole items as for
+  a query, and an item longer than four times that ends in `"…"`.
+* *Repetition.* An object inside itself, and every object after the first 2 000 of one item, is a summary, so objects that refer to
+  each other do not multiply.
 
 **Display numbers.** Text meant for agents and people (the compact `table` encoding of the tool layer,
 `docs/agent-tool-contract.md`) prints every number with at most 15 significant digits, so a computed

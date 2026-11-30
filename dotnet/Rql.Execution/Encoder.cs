@@ -17,15 +17,35 @@ namespace Rql.Execution
         private readonly Func<object, JsonObject> _summary;
 
         /// <summary>
-        /// Levels of nested lists / maps / plain objects written out in full instead of as summaries ("List&lt;T&gt;[3]").
-        /// 0 = query output (compact); <see cref="RqlEngine.Present"/> raises it for whole values such as tool results.
+        /// Levels of nested lists / maps / plain objects / structs a result writes out (<see cref="RqlEngine.Present"/>) while it
+        /// is within its budget; 0 = query output (compact).
         /// </summary>
         private readonly int _expand;
+
+        /// <summary>The levels of a result past its budget (spec §6 "Results").</summary>
+        private const int TightExpand = 3;
+
+        /// <summary>The struct levels of query output and of a result past its budget.</summary>
+        private const int TightStructs = 2;
+
+        private bool IsResult => _expand > 0;
+
+        /// <summary>Whether the result still fits its budget: past it (and in queries) depth and lists are limited.</summary>
+        private bool _full;
+
+        /// <summary>The text written for the result so far, roughly, and where its current item began.</summary>
+        private long _size, _itemStart;
+
+        /// <summary>What becomes of the containers written only because the result was within its budget, once it is not.</summary>
+        private readonly Dictionary<JsonNode, Func<JsonNode?>> _cuts = new Dictionary<JsonNode, Func<JsonNode?>>();
+
+        private int Levels => _full ? _expand : Math.Min(_expand, TightExpand);
 
         public Encoder(Exec x, int expand = 0)
         {
             _x = x;
             _expand = expand;
+            _full = expand > 0;
             _encode = Encode;
             _summary = o => Summary(o, _x.Types.Info(o.GetType()));
         }
@@ -73,10 +93,69 @@ namespace Rql.Execution
         private bool Fits(QueryResult r, object? item, ref long bytes)
         {
             var n = Encode(item);
+            if (IsResult && !_full)
+            {
+                // Past the budget: what was written beyond the limits is taken back, once, everywhere.
+                if (_cuts.Count > 0)
+                {
+                    bytes = 0;
+                    for (int i = 0; i < r.Items!.Count; i++)
+                    {
+                        var kept = Tighten(r.Items[i]);
+                        if (!ReferenceEquals(kept, r.Items[i])) r.Items[i] = kept;
+                        bytes += r.Items[i]?.ToJsonString().Length ?? 4;
+                    }
+                    n = Tighten(n);
+                    _cuts.Clear();
+                }
+            }
             bytes += n?.ToJsonString().Length ?? 4;
             if (bytes > _x.MaxOutputBytes && r.Items!.Count > 0) return false;
             r.Items!.Add(n);
             return true;
+        }
+
+        /// <summary>The node within the limits of a result past its budget.</summary>
+        private JsonNode? Tighten(JsonNode? n)
+        {
+            if (n == null || n is JsonValue) return n;
+            if (_cuts.TryGetValue(n, out var cut))
+            {
+                var replaced = cut();
+                if (!ReferenceEquals(replaced, n)) return replaced;
+            }
+            if (n is JsonArray a)
+            {
+                for (int i = 0; i < a.Count; i++)
+                {
+                    var kept = Tighten(a[i]);
+                    if (!ReferenceEquals(kept, a[i])) a[i] = kept;
+                }
+            }
+            else if (n is JsonObject o)
+            {
+                foreach (var key in o.Select(kv => kv.Key).ToList())
+                {
+                    var kept = Tighten(o[key]);
+                    if (!ReferenceEquals(kept, o[key])) o[key] = kept;
+                }
+            }
+            return n;
+        }
+
+        /// <summary>Counts text the result gains.</summary>
+        private void Charge(long size)
+        {
+            if (!IsResult) return;
+            _size += size;
+            if (_full && _size > _x.Engine.Defaults.MaxFullResultBytes) _full = false;
+        }
+
+        private JsonNode? Charged(JsonNode? n)
+        {
+            if (IsResult)
+                Charge(n == null ? 5 : n is JsonValue v ? (v.TryGetValue<string>(out var s) ? s.Length + 3 : 8) : n.ToJsonString().Length + 1);
+            return n;
         }
 
         private void ItemsTruncated(QueryResult r, string total)
@@ -166,7 +245,7 @@ namespace Rql.Execution
                     return failed != null ? null : "?";
                 }
                 total++;
-                if (taken < _x.MaxListItems)
+                if (taken < _x.MaxListItems || _full)
                 {
                     if (add(e.Current)) taken++;
                     else if (!Countable()) return "?";
@@ -189,8 +268,9 @@ namespace Rql.Execution
             {
                 _x.BeginOutput();
                 _values = _whole = 0;
+                _itemStart = _size;
             }
-            if (v != null && _x.Types.IsDead(v)) return null; // final guard: destroyed objects encode as null
+            if (v != null && _x.Types.IsDead(v)) return Charged(null); // final guard: destroyed objects encode as null
             if (v != null && (_x.Types.Caps & AdapterCaps.Encode) != 0)
             {
                 var adapters = _x.Types.Info(v.GetType()).EncodeAdapters;
@@ -200,37 +280,62 @@ namespace Rql.Execution
                     foreach (var a in adapters)
                     {
                         var n = a.Encode(v, ctx);
-                        if (n != null) return n;
+                        if (n != null) return Charged(n);
                     }
                 }
             }
+            return Scalar(v, out var scalar) ? Charged(scalar) : Composite(v!, depth);
+        }
+
+        /// <summary>The JSON of a value without parts.</summary>
+        private bool Scalar(object? v, out JsonNode? node)
+        {
+            node = null;
             switch (v)
             {
                 case null:
                 case Missing _:
                 case Unknown _:
-                    return null;
+                    return true;
                 case RqlError e:
                     if (e.Detail != null && _x.CellErrors.Count < 3)
                     {
                         var text = e.Code + ": " + e.Detail;
                         if (!_x.CellErrors.Contains(text)) _x.CellErrors.Add(text);
                     }
-                    return new JsonObject { ["$error"] = e.Code };
+                    node = new JsonObject { ["$error"] = e.Code };
+                    return true;
                 case bool b:
-                    return JsonValue.Create(b);
+                    node = JsonValue.Create(b);
+                    return true;
                 case string s:
-                    return JsonValue.Create(s);
+                    node = JsonValue.Create(s);
+                    return true;
                 case char c:
-                    return JsonValue.Create(c.ToString());
+                    node = JsonValue.Create(c.ToString());
+                    return true;
                 case float f:
-                    return Number(double.Parse(V.FormatNumber(f), CultureInfo.InvariantCulture));
+                    node = Number(double.Parse(V.FormatNumber(f), CultureInfo.InvariantCulture));
+                    return true;
                 case double d:
-                    return Number(d);
+                    node = Number(d);
+                    return true;
                 case decimal m:
-                    return JsonValue.Create(m);
+                    node = JsonValue.Create(m);
+                    return true;
                 case Enum en:
-                    return JsonValue.Create(en.ToString());
+                    node = JsonValue.Create(en.ToString());
+                    return true;
+            }
+            if (V.Exact(v) is BigInteger exact) { node = JsonNode.Parse(exact.ToString(CultureInfo.InvariantCulture))!; return true; }
+            if (V.TryNumber(v, out var num)) { node = Number(num); return true; }
+            return false;
+        }
+
+        private JsonNode? Composite(object v, int depth)
+        {
+            switch (v)
+            {
                 case RowValue row:
                 {
                     var o = new JsonObject();
@@ -240,18 +345,17 @@ namespace Rql.Execution
                 case MapEntry me:
                     return new JsonObject { ["key"] = Encode(me.Key, depth + 1), ["value"] = Encode(me.Value, depth + 1) };
             }
-            if (V.Exact(v) is BigInteger exact) return JsonNode.Parse(exact.ToString(CultureInfo.InvariantCulture))!;
-            if (V.TryNumber(v, out var num)) return Number(num);
             var info = _x.Types.Info(v.GetType());
-            if (info.IsReflection) return JsonValue.Create(v is Type type ? type.FullName ?? type.Name : v.ToString());
-            if (info.Kind != TypeKind.Scalar && info.Kind != TypeKind.Enum && ++_values > MaxValues) return JsonValue.Create("…");
+            if (info.IsReflection) return Charged(JsonValue.Create(v is Type type ? type.FullName ?? type.Name : v.ToString()));
+            if (info.Kind != TypeKind.Scalar && info.Kind != TypeKind.Enum && (++_values > MaxValues || PastItem)) return Charged(JsonValue.Create("…"));
             switch (info.Kind)
             {
                 case TypeKind.List:
                 {
-                    if (!Open(v)) return JsonValue.Create("…");
+                    if (!Open(v)) return Charged(JsonValue.Create("…"));
                     try
                     {
+                        Charge(2);
                         var arr = new JsonArray();
                         var rest = Read(v, V.Iterate(v), el => { arr.Add(Encode(el, depth + 1)); return true; }, out var failed);
                         if (failed != null)
@@ -260,22 +364,26 @@ namespace Rql.Execution
                             if (arr.Count == 0) return error;
                             arr.Add(error);
                         }
-                        else if (rest != null) arr.Add(JsonValue.Create("…+" + rest));
+                        else if (rest != null) arr.Add(Charged(JsonValue.Create("…+" + rest)));
+                        if (arr.Count > _x.MaxListItems + 1 || (arr.Count > _x.MaxListItems && failed == null && rest == null))
+                            _cuts[arr] = () => Shorten(arr, rest, failed != null);
                         return arr;
                     }
                     finally { _open.Remove(v); }
                 }
                 case TypeKind.Map:
                 {
-                    if (!Open(v)) return JsonValue.Create("…");
+                    if (!Open(v)) return Charged(JsonValue.Create("…"));
                     try
                     {
+                        Charge(2);
                         var obj = new JsonObject();
                         var rest = Read(v, V.EnumerateMap(v, info), e =>
                         {
                             var me = (MapEntry)e!;
                             var key = KeyText(me.Key);
                             if (obj.ContainsKey(key)) return false;
+                            Charge(key.Length + 3);
                             obj[key] = Encode(me.Value, depth + 1);
                             return true;
                         }, out var failed);
@@ -285,19 +393,24 @@ namespace Rql.Execution
                             if (obj.Count == 0) return error;
                             obj["…"] = error;
                         }
-                        else if (rest != null) obj["…"] = JsonValue.Create("+" + rest);
+                        else if (rest != null) obj["…"] = Charged(JsonValue.Create("+" + rest));
+                        if (obj.Count > _x.MaxListItems + 1 || (obj.Count > _x.MaxListItems && failed == null && rest == null))
+                            _cuts[obj] = () => Shorten(obj, rest, failed != null);
                         return obj;
                     }
                     finally { _open.Remove(v); }
                 }
                 case TypeKind.Struct:
                 {
-                    if (depth > 2) return JsonValue.Create("…");
+                    if (depth > (_full ? _expand : TightStructs)) return Charged(JsonValue.Create("…"));
+                    Charge(2);
                     var obj = new JsonObject();
+                    if (depth > TightStructs) _cuts[obj] = () => JsonValue.Create("…");
                     foreach (var m in info.ImplicitMembers)
                     {
                         object? mv;
                         try { mv = m.Getter(v); } catch (Exception ex) { mv = new RqlError("getter-threw", ex.Message); }
+                        Charge(m.Name.Length + 3);
                         obj[m.Name] = Encode(mv, depth + 1);
                     }
                     return obj;
@@ -305,9 +418,37 @@ namespace Rql.Execution
                 case TypeKind.Object:
                     return Whole(v, info, depth);
                 default:
-                    return JsonValue.Create(V.ScalarText(v) ?? Convert.ToString(v, CultureInfo.InvariantCulture));
+                    return Charged(JsonValue.Create(V.ScalarText(v) ?? Convert.ToString(v, CultureInfo.InvariantCulture)));
             }
         }
+
+        /// <summary>A result's item that is far past every budget: what it has left is "…" (strings are never cut).</summary>
+        private bool PastItem => IsResult && _size - _itemStart > 4L * _x.MaxOutputBytes;
+
+        /// <summary>A list written out beyond the limit of elements, cut to it.</summary>
+        private JsonNode Shorten(JsonArray arr, string? rest, bool failed)
+        {
+            int elements = failed || rest != null ? arr.Count - 1 : arr.Count;
+            int removed = elements - _x.MaxListItems;
+            for (int i = 0; i < removed; i++) arr.RemoveAt(elements - 1 - i);
+            if (failed) return arr;
+            if (rest != null) arr.RemoveAt(arr.Count - 1);
+            arr.Add(JsonValue.Create("…+" + More(rest, removed)));
+            return arr;
+        }
+
+        private JsonNode Shorten(JsonObject map, string? rest, bool failed)
+        {
+            var keys = map.Select(kv => kv.Key).ToList();
+            int elements = failed || rest != null ? keys.Count - 1 : keys.Count;
+            for (int i = _x.MaxListItems; i < elements; i++) map.Remove(keys[i]);
+            if (!failed) map["…"] = JsonValue.Create("+" + More(rest, elements - _x.MaxListItems));
+            return map;
+        }
+
+        private static string More(string? rest, int removed) =>
+            rest == null ? removed.ToString(CultureInfo.InvariantCulture)
+            : long.TryParse(rest, NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) ? (n + removed).ToString(CultureInfo.InvariantCulture) : rest;
 
         /// <summary>
         /// Identity-less, nameless objects (settings blocks, inventory slots) are value-like: encode their
@@ -315,15 +456,35 @@ namespace Rql.Execution
         /// </summary>
         private JsonObject Whole(object o, TypeInfo info, int depth)
         {
-            // A display member only shapes summaries; whole values (expand > 0) write plain objects out in full.
-            if (info.IdMember != null || (info.DisplayMember != null && _expand == 0) || depth > Math.Max(1, _expand)) return Summary(o, info);
-            if (_expand == 0) return Members(o, info, depth); // one level below the item: nothing multiplies
+            if (!IsResult)
+                return info.IdMember != null || info.DisplayMember != null || depth > 1 ? Summary(o, info) : Members(o, info, depth); // one level below the item: nothing multiplies
+            // A result shows data: only the host's own objects, and nested ones that ref() gives back, are references (spec §6 "Results").
+            bool host = info.HasHostIdentity;
+            if (depth > (host ? Math.Min(_expand, TightExpand) : Levels)) return Summary(o, info);
+            bool resolves = info.IdMember != null && (host || Resolves(o, info));
+            if (resolves && (host || depth > 0)) return Summary(o, info);
             // Objects that refer to each other multiply per level: one inside itself, and any past the limit, is a summary.
-            if (_whole >= MaxWhole || !_inside.Add(o)) return Summary(o, info);
+            if (_whole >= MaxWhole || PastItem || !_inside.Add(o)) return Summary(o, info);
             _whole++;
-            try { return Members(o, info, depth); }
-            finally { _inside.Remove(o); }
+            bool full = _full;
+            // What the host's objects hold can be queried: the limits of a query apply inside them.
+            if (host) _full = false;
+            try
+            {
+                var obj = Members(o, info, depth, resolves ? _x.Engine.RefOf(o) : null);
+                if (depth > TightExpand) _cuts[obj] = () => Summary(o, info);
+                return obj;
+            }
+            finally
+            {
+                _inside.Remove(o);
+                _full = full && _size <= _x.Engine.Defaults.MaxFullResultBytes;
+            }
         }
+
+        private SourceWalk? _walk;
+
+        private bool Resolves(object o, TypeInfo info) => _x.Engine.Resolves(o, info, _walk ??= new SourceWalk(_x));
 
         /// <summary>Objects written out in full for one presented item (spec §6).</summary>
         private const int MaxWhole = 2_000;
@@ -333,24 +494,31 @@ namespace Rql.Execution
         /// <summary>The objects being written out, by identity.</summary>
         private readonly HashSet<object> _inside = new HashSet<object>(RefEq.Instance);
 
-        private JsonObject Members(object o, TypeInfo info, int depth)
+        /// <param name="reference">The object's own reference, shown first; null: none.</param>
+        private JsonObject Members(object o, TypeInfo info, int depth, string? reference = null)
         {
             var obj = new JsonObject();
+            if (reference != null) obj["$ref"] = Charged(JsonValue.Create(reference));
+            Charge(2);
             foreach (var m in info.ImplicitMembers)
             {
                 object? mv;
                 try { mv = m.Getter(o); } catch (Exception ex) { mv = new RqlError("getter-threw", ex.Message); }
+                Charge(m.Name.Length + 3);
                 if (mv != null && !(mv is string) && !(mv is RqlError) && !(mv is Missing))
                 {
                     var mi = _x.Types.Info(mv.GetType());
-                    if ((mi.IsList || mi.IsMap) && depth < _expand)
+                    if ((mi.IsList || mi.IsMap) && depth < Levels)
                     {
-                        obj[m.Name] = Encode(mv, depth + 1);
+                        var part = Encode(mv, depth + 1);
+                        if (depth >= TightExpand && part != null && !(part is JsonValue))
+                            _cuts[part] = () => JsonValue.Create(TypeModel.FriendlyName(mv.GetType()) + "[" + (V.KnownCount(mv)?.ToString(CultureInfo.InvariantCulture) ?? "?") + "]");
+                        obj[m.Name] = part;
                         continue;
                     }
                     if (mi.IsList || mi.IsMap)
                     {
-                        obj[m.Name] = JsonValue.Create(TypeModel.FriendlyName(mv.GetType()) + "[" + SizeText(mv) + "]");
+                        obj[m.Name] = Charged(JsonValue.Create(TypeModel.FriendlyName(mv.GetType()) + "[" + SizeText(mv) + "]"));
                         continue;
                     }
                     if (mi.IsObject && !mi.IsReflection) { obj[m.Name] = Whole(mv, mi, depth + 1); continue; }

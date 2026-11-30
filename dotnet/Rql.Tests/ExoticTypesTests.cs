@@ -409,6 +409,7 @@ namespace Rql.Tests
             self.Me = self;
             Assert.StartsWith("{\"Me\":{\"$ref\":\"Self@", Json(e.Present(self).Items![0]));
             // Only what is inside itself and what is past the limit is cut: not depth, not a tree whose nodes refer back.
+            e.Defaults.MaxFullResultBytes = 1_000_000;
             Chain? chain = null;
             for (int i = 0; i < 25; i++) chain = new Chain { Next = chain == null ? null : new List<Chain> { chain } };
             Assert.Equal(25, Json(e.Present(chain, 60).Items![0]).Split("Next").Length - 1);

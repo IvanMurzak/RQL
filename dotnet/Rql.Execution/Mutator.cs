@@ -201,7 +201,7 @@ namespace Rql.Execution
                 var lacking = types.Where(i => i.Find(name) == null).ToList();
                 if (lacking.Count == 0 || lacking.Count == types.Count) continue;
                 var having = types.Where(i => i.Find(name) != null).Select(i => i.ShortName).Distinct().Take(3).ToList();
-                int n = targets.Count(t => !(t.Value is MapEntry) && lacking.Contains(_x.Types.Info(t.Value.GetType())));
+                int n = targets.Count(t => !(t.Value is MapEntry) && lacking.Any(i => i.Type == t.Value.GetType())); // by type: another model may clear the cached infos meanwhile
                 throw new RqlException("unknown-member",
                     $"no member '{name}' on {string.Join(", ", lacking.Select(i => i.ShortName).Take(4))} ({n} of {targets.Count} targets); nothing was changed", null,
                     FilterHint(having, $"'{name}'", "set …") + $", or … | where has({name}) | set …");

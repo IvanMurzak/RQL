@@ -172,6 +172,13 @@ namespace Rql.Execution
         public int MaxDepth { get; set; } = 16;
         public int TimeoutMs { get; set; } = 2_000;
         public int MaxOutputBytes { get; set; } = 65_536;
+
+        /// <summary>
+        /// The text up to which <see cref="RqlEngine.Present"/> shows a result whole: every element and every level (spec §6
+        /// "Results"). A larger one has the limits of a query: 20 elements per nested list, three levels.
+        /// </summary>
+        public int MaxFullResultBytes { get; set; } = 16_384;
+
         public int DefaultRecurseDepth { get; set; } = 8;
         /// <summary>Hard caps applied after request budgets.</summary>
         public int HardMaxVisited { get; set; } = 5_000_000;
@@ -651,12 +658,15 @@ namespace Rql.Execution
         }
 
         /// <summary>
-        /// Host API: <paramref name="value"/> encoded as a query result would be — one item per element of a list, one item
-        /// otherwise (scalars as a scalar result) — e.g. to show a tool's return value in the agent format. Nested lists and
-        /// plain objects are written out <paramref name="expand"/> levels deep (queries summarise them). A sequence that is endless or
-        /// too long to count within the default budgets is shown in part, without a <see cref="QueryResult.Total"/> (spec §6).
+        /// Host API: <paramref name="value"/> as a result (spec §6 "Results") — one item per element of a list, one item
+        /// otherwise (scalars as a scalar result) — e.g. to show a tool's return value in the agent format. A result up to
+        /// <see cref="EngineDefaults.MaxFullResultBytes"/> is written out whole, at most <paramref name="expand"/> levels deep; a larger
+        /// one within the limits of a query, three levels deep. The host's own objects (identity or liveness by an adapter) are
+        /// references, and so are nested objects that <c>ref()</c> resolves; every other object shows its members.
+        /// A sequence that is endless or too long to count within the default budgets is shown in part, without a <see cref="QueryResult.Total"/>.
         /// </summary>
-        public QueryResult Present(object? value, int expand = 3)
+        /// <param name="expand">0: the value as a query shows it (objects with an identity or a name are references).</param>
+        public QueryResult Present(object? value, int expand = MaxPresentLevels)
         {
             var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(new LitExpr(null), Array.Empty<Stage>()));
             using var running = x.Run();
@@ -668,7 +678,21 @@ namespace Rql.Execution
             return enc.Items(new List<object?> { value });
         }
 
+        /// <summary>The levels <see cref="Present"/> writes out unless the caller says otherwise.</summary>
+        public const int MaxPresentLevels = 32;
+
         // ------------------------------------------------------------ references
+
+        /// <summary>Whether <c>ref()</c> of the object's reference gives back this very object.</summary>
+        internal bool Resolves(object o, TypeInfo info, SourceWalk walk)
+        {
+            try
+            {
+                if (!(StableIdOf(o, info) is string id)) return false;
+                return ResolveStableRef == null ? walk.Reaches(o) : ReferenceEquals(ResolveStableRef(info.ShortName, id), o);
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; } // a source or the host's lookup failed: the data says more
+        }
 
         /// <summary>Stable reference string for an object: "Type#id" or session handle "Type@n".</summary>
         public string RefOf(object o)
@@ -878,6 +902,19 @@ namespace Rql.Execution
         private object? SearchSourcesCore(string type, string id, string? display, Exec? x)
         {
             object? displayMatch = null;
+            foreach (var (o, info) in ReachableFromSources(x))
+            {
+                if (!info.IsA(type)) continue;
+                var sid = StableIdOf(o, info);
+                if (sid == id) return o;
+                if (display != null && displayMatch == null && sid == display) displayMatch = o;
+            }
+            return displayMatch;
+        }
+
+        /// <summary>The objects ref() can find, in its order: one bounded walk over the owning members of all sources.</summary>
+        internal IEnumerable<(object o, TypeInfo info)> ReachableFromSources(Exec? x)
+        {
             var visited = new HashSet<object>(RefEq.Instance);
             var stack = new Stack<(object, int)>();
             foreach (var s in _sources.Values)
@@ -910,12 +947,7 @@ namespace Rql.Execution
                     continue;
                 }
                 if (!info.IsObject) continue;
-                if (info.IsA(type))
-                {
-                    var sid = StableIdOf(o, info);
-                    if (sid == id) return o;
-                    if (display != null && displayMatch == null && sid == display) displayMatch = o;
-                }
+                yield return (o, info);
                 if (depth >= 32) continue;
                 foreach (var m in info.ImplicitMembers)
                 {
@@ -925,7 +957,35 @@ namespace Rql.Execution
                     if (v != null && !v.GetType().IsValueType) stack.Push((v, depth + 1));
                 }
             }
-            return displayMatch;
+        }
+    }
+
+    /// <summary>
+    /// What ref() can find, walked only as far as a result asks and only once for it (spec §6 "Results"), within the time the result
+    /// may read for. An object not found by then counts as one ref() does not give back: its data is shown.
+    /// </summary>
+    internal sealed class SourceWalk
+    {
+        private readonly Exec _x;
+        private readonly HashSet<object> _found = new HashSet<object>(RefEq.Instance);
+        private IEnumerator<(object o, TypeInfo info)>? _rest;
+        private bool _ended;
+
+        public SourceWalk(Exec x) { _x = x; }
+
+        public bool Reaches(object o)
+        {
+            if (_found.Contains(o)) return true;
+            if (_ended) return false;
+            _rest ??= _x.Engine.ReachableFromSources(null).GetEnumerator();
+            _ended = true; // also when the walk throws
+            for (int n = 0; (n & 15) != 0 || !_x.ReadTimeUp; n++)
+            {
+                if (!_rest.MoveNext()) return false;
+                _found.Add(_rest.Current.o);
+                if (ReferenceEquals(_rest.Current.o, o)) { _ended = false; return true; }
+            }
+            return false;
         }
     }
 

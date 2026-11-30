@@ -88,6 +88,7 @@ namespace Rql.Tests
             var e = new RqlEngine();
             e.Mutations.Enabled = true;
             e.Defaults.MaxVisited = 100_000; // keeps counting short; the default only takes longer
+            e.Defaults.MaxFullResultBytes = 1; // results have the limits of one past its budget (ResultTests: within it)
             e.AddSource("h", () => new Holder { V = v });
             e.AddSource("s", () => v);
             return e;

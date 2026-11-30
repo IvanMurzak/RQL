@@ -198,9 +198,11 @@ namespace Rql.Execution
                     return json.Length > 0 && (json[0] == '-' || char.IsDigit(json[0])) && json.IndexOfAny(FractionMarks) >= 0
                            && double.TryParse(json, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
                         ? FormatNumber(d) : json;
-                case JsonObject o when o["$ref"] is JsonValue rv && rv.TryGetValue<string>(out var r):
+                // A summary; an object shown with its members has its $ref among them (spec §6 "Results").
+                case JsonObject o when o.Count <= 2 && o["$ref"] is JsonValue rv && rv.TryGetValue<string>(out var r)
+                                       && (o.Count == 1 || o.ContainsKey("name")):
                     return o.TryGetPropertyValue("name", out var name) && name is JsonValue nv && nv.TryGetValue<string>(out var ns) ? r + "(" + ns + ")" : r;
-                case JsonObject o when o["$error"] is JsonValue ev && ev.TryGetValue<string>(out var code):
+                case JsonObject o when o.Count == 1 && o["$error"] is JsonValue ev && ev.TryGetValue<string>(out var code):
                     return "error(" + code + ")";
                 case JsonObject o:
                     return "{" + string.Join(",", o.Select(kv => Key(kv.Key) + ":" + Cell(kv.Value, nested: true))) + "}";

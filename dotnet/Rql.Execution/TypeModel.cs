@@ -146,6 +146,11 @@ namespace Rql.Execution
         internal Dictionary<string, MemberAccessor> ByName { get; set; } = new Dictionary<string, MemberAccessor>();
         internal Dictionary<string, MemberAccessor?> ByNameCI { get; set; } = new Dictionary<string, MemberAccessor?>(StringComparer.OrdinalIgnoreCase);
         public MemberAccessor? IdMember { get; internal set; }
+        /// <summary>
+        /// The host says what identifies the type's objects or when they are alive (an identity or liveness adapter, an adapter that
+        /// chose the identity member): results show them as references (spec §6). An identity member found by name or attribute says neither.
+        /// </summary>
+        internal bool HasHostIdentity { get; set; }
         public MemberAccessor? DisplayMember { get; internal set; }
         public IReadOnlyCollection<string> TypeNames { get; internal set; } = Array.Empty<string>();
         public Type? ElementType { get; internal set; }
@@ -700,6 +705,7 @@ namespace Rql.Execution
                 info.WritesThrough = table.IsWritesThrough;
                 info.HiddenNames = table.Removed;
                 if (table.IdentityName != null) identityName = table.IdentityName;
+                info.HasHostIdentity = identityName != null || info.IdentityAdapters.Length > 0 || info.LivenessAdapters.Length > 0;
                 if (table.DisplayName != null) displayName = table.DisplayName;
             }
 
