@@ -214,5 +214,4 @@
   give what a host's code throws as the error (it escaped; a denial by `CanWrite` still does). Enums order by their exact numbers (.NET). Expressions nest at most 30 levels (it was 100) and are at most 100 levels deep (a chain of 1 000 `or`s, or of calls on one another without any limit, overflowed
   small stacks) — **behaviour change**: deeper ones are `syntax-error` / `invalid-plan` (§11).
 * Denied members (protocol stays `0.1`; no new error code, no plan change): what the lists, maps and structs of a member hold that the host denies is
-  denied with it (§8) — **behaviour change**: `set L[0]` and `set M["k"]` wrote through `[RqlReadOnly]`, `readOnly` and the per-member policy. A path read runs no converter of a map's key (§8 "Map keys"; .NET):
-  the key that is shown as the text is meant. An attribute whose assembly is missing costs only itself (.NET; the type was unusable).
+  denied with it (§8) — **behaviour change**: `set L[0]` and `set M["k"]` wrote through `[RqlReadOnly]`, `readOnly` and the per-member policy. The per-member policy is asked about members without a setter, too, when what they hold is written. An attribute whose assembly is missing costs only itself (.NET; the type was unusable).

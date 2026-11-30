@@ -459,7 +459,7 @@ namespace Rql.Execution
                 return policy != null && (_policyDenied = !policy(_declaring, M));
             }
             public override string DenyCode => _policyDenied ? "permission-denied" : "readonly-member";
-            public override string DenyReason => _policyDenied ? " (denied by host policy)" : M.InitOnly ? " (init-only member: set the whole value)" : " (read-only member)";
+            public override string DenyReason => _policyDenied ? " (denied by host policy)" : M.InitOnly && !M.WriteDenied ? " (init-only member: set the whole value)" : " (read-only member)";
         }
 
         private sealed class ListSlot : Slot
@@ -566,9 +566,10 @@ namespace Rql.Execution
                     var way = chain.Select(c => c.slot).ToList();
                     int copyRoot = CopyRoot(way);
                     containers = chain.Select(c => c.value).Prepend(root).ToArray();
-                    if (Refusing(way, containers, copyRoot, out bool isCopy) is int at)
-                        throw new RqlException(way[at].DenyCode, $"'{label}' on {_x.Engine.RefOf(root)} is not writable: "
-                            + (isCopy ? $"'{segs[at]}' is a copy (value type or copy-on-read member) that must be written back through a non-writable member" : $"it is a part of '{segs[at]}'") + way[at].DenyReason);
+                    if (Refusing(way, containers, copyRoot, out bool isCopy, out int at) is Slot by)
+                        throw new RqlException(by.DenyCode, $"'{label}' on {_x.Engine.RefOf(root)} is not writable: "
+                            + (isCopy ? $"'{segs[at]}' is a copy (value type or copy-on-read member) that must be written back through a non-writable member"
+                                : $"it is a part of '{(at >= 0 ? segs[at].ToString() : ((MemberSlot)by).M.Name)}'") + by.DenyReason);
                     // The owner whose state changes: the nearest enclosing object (never a collection, map view or struct),
                     // e.g. the Material for Uniforms["_Color"], the ParticleSystem for main.duration (spec §13). Inside a
                     // copy-on-read member it is the object holding that member (the copies are not the real state).
@@ -655,7 +656,7 @@ namespace Rql.Execution
             if (same) return;
             w.Refused = true;
             var way = slots.Take(last).ToList();
-            var by = !slots[last].Writable(_x) ? slots[last] : Refusing(way, containers, CopyRoot(way), out _) is int at ? way[at] : null;
+            var by = !slots[last].Writable(_x) ? slots[last] : Refusing(way, containers, CopyRoot(way), out _, out _);
             if (by != null) throw new RqlException(by.DenyCode, $"'{w.Label}' is not writable{by.DenyReason} on the object that an earlier write put there");
             if (slots[last].Validate(containers[last], w.New) is string rejected) throw new RqlException("invalid-value", rejected);
             if (slots[last].CanRead)
@@ -674,21 +675,56 @@ namespace Rql.Execution
         /// denied (not only unassignable, like a get-only collection) is not changed in part either.
         /// </summary>
         /// <param name="containers">What each step is read from, then what is written.</param>
-        private int? Refusing(IReadOnlyList<Slot> way, IReadOnlyList<object> containers, int copyRoot, out bool isCopy)
+        /// <param name="at">Its position; -1: a member that the stream itself was read through.</param>
+        private Slot? Refusing(IReadOnlyList<Slot> way, IReadOnlyList<object> containers, int copyRoot, out bool isCopy, out int at)
         {
             bool copied = true, part = true;
             isCopy = false;
-            for (int j = way.Count - 1; j >= 0 && (copied || part); j--)
+            for (at = way.Count - 1; at >= 0 && (copied || part); at--)
             {
-                var value = containers[j + 1];
-                bool writeBack = NeedsWriteBack(way[j], value);
-                copied &= writeBack || j > copyRoot && copyRoot >= 0;
+                var value = containers[at + 1];
+                bool writeBack = NeedsWriteBack(way[at], value);
+                copied &= writeBack || at > copyRoot && copyRoot >= 0;
                 isCopy = copied && writeBack;
-                if (isCopy && !way[j].Writable(_x)) return j;
+                if (isCopy && !way[at].Writable(_x)) return way[at];
                 part &= IsPart(value);
-                if (part && !isCopy && way[j].Denied(_x)) return j;
+                if (part && !isCopy && way[at].Denied(_x)) return way[at];
+            }
+            at = -1;
+            return part && IsPart(containers[0]) ? DeniedInStream() : null;
+        }
+
+        private bool _streamAsked;
+        private Slot? _deniedInStream;
+
+        /// <summary>
+        /// A stream of lists, maps, entries or structs does not say what holds them: a denied member that is named where the stream is read
+        /// from (a source path, get, recurse, select, group-by), on any type met so far, is taken to. What can name any member (recurse
+        /// without members, a computed index) names all of them.
+        /// </summary>
+        private Slot? DeniedInStream()
+        {
+            if (_streamAsked) return _deniedInStream;
+            _streamAsked = true;
+            bool any = PlanScan.StreamNames(_x.Plan, out var names);
+            foreach (var type in _x.Types.Known())
+            {
+                var info = _x.Types.Info(type);
+                foreach (var m in any ? info.Members : names.Select(n => info.Find(n)).Where(m => m != null).Select(m => m!))
+                {
+                    var slot = new MemberSlot(type, m);
+                    if (MayHoldParts(m.Type) && slot.Denied(_x)) return _deniedInStream = slot;
+                }
             }
             return null;
+        }
+
+        private bool MayHoldParts(Type type)
+        {
+            type = Nullable.GetUnderlyingType(type) ?? type;
+            if (type == typeof(object) || type.IsInterface) return true;
+            var info = _x.Types.Info(type);
+            return info.IsList || info.IsMap || info.IsStruct;
         }
 
         /// <summary>A value without an identity of its own: it changes with the member that holds it.</summary>
@@ -876,7 +912,7 @@ namespace Rql.Execution
         {
             // Tier by tier: a later one only when a value needs it and nothing fits without it.
             var before = kernel.Allowed;
-            var kept = kernel.Keep();
+            using var sequences = RqlKernel.ReadOnce();
             (kernel.Allowed, kernel.NeedsScalars, kernel.NeedsAll) = (RqlKernel.Tier.Base, false, false);
             try
             {
@@ -889,11 +925,7 @@ namespace Rql.Execution
                     else return r;
                 }
             }
-            finally
-            {
-                kernel.Allowed = before;
-                kernel.Forget(kept);
-            }
+            finally { kernel.Allowed = before; }
         }
 
         private static (CallableMethod? method, object?[]? args, string why, bool denied) ResolveOnce(RqlKernel kernel, IReadOnlyList<CallableMethod> candidates, object?[] given, object? outer)
@@ -1886,7 +1918,7 @@ namespace Rql.Execution
         /// </summary>
         internal static bool FindKey(Exec x, object map, TypeInfo info, object? key, out object? result)
         {
-            if (Compiler.TryCoerceKey(key, info.KeyType, out result, x.Types, build: false))
+            if (Compiler.TryCoerceKey(key, info.KeyType, out result, x.Types))
             {
                 // A time given with its offset is the same instant as a key in UTC.
                 if (result is DateTime { Kind: DateTimeKind.Local } local && !Holds(map, info, local)) result = local.ToUniversalTime();
@@ -1896,10 +1928,10 @@ namespace Rql.Execution
             if (!(key is string text) || TypeModel.IsScalarType(info.KeyType!)) return false;
             var type = Nullable.GetUnderlyingType(info.KeyType!) ?? info.KeyType!;
             var ki = x.Types.Info(type);
+            if (ki.ReadConversion != null) return false; // its converter decided
             // What the text means, if the map has it; else the key that is shown as it (a shortened display); else a new key.
-            // (A key with a converter is shown as that writes it; making one is the converter's own code, which no read runs.)
-            bool meant = ki.ReadConversion == null && TryReference(x, text, ki, out result)
-                || (ki.ReadConversion == null && ki.CoerceAdapters.Length > 0 && Convert(x.Types.ReadKernel, text, type, probe: false, null, out result, out _, out _) && result != null);
+            bool meant = TryReference(x, text, ki, out result)
+                || (ki.CoerceAdapters.Length > 0 && Convert(x.Types.ReadKernel, text, type, probe: false, null, out result, out _, out _) && result != null);
             if (meant && Holds(map, info, result!)) return true;
             var encoder = new Encoder(x);
             foreach (MapEntry e in V.EnumerateMap(map, info)!)
@@ -2118,7 +2150,7 @@ namespace Rql.Execution
             }
             if ((v is ObjectValue || v is List<object?>) && conversion == null && target.IsInstanceOfType(v)) return TryAny(kernel, v, target, probe, build: true, outer, out result, out why, out depth);
             // A literal for a member with its own converter is its JSON form, also where it happens to be of the member's type.
-            if ((conversion == null || !IsLiteral(v)) && (target == typeof(object) || target.IsInstanceOfType(v))) { result = v; return true; }
+            if ((conversion == null || !IsLiteral(v)) && (target == typeof(object) || target.IsInstanceOfType(v))) { result = RqlKernel.Unread(v, target); return true; }
 
             if ((model.Caps & AdapterCaps.Coerce) != 0)
                 switch (ByAdapters(kernel, v, target, probe, outer, out result, out var reason))
@@ -2250,7 +2282,7 @@ namespace Rql.Execution
                 _lists++;
                 try
                 {
-                    foreach (var el in kernel.Elements(v))
+                    foreach (var el in RqlKernel.Elements(v))
                     {
                         Exec.Running?.ReadTick();
                         if (!Convert(kernel, model.Live(el), elem, probe, outer, out var ce, out var w, out var d)) { why = $"[{items.Count}]: " + w; depth = d + 1; return false; }

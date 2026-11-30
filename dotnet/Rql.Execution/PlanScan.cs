@@ -22,6 +22,34 @@ namespace Rql.Execution
                 .Any(e => UsesSegment(e, s => s.Kind == SegmentKind.Member && string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase)));
         }
 
+        /// <summary>The names by which a plan may read what its last stage gets, its source's own excepted; true: there may be any other.</summary>
+        public static bool StreamNames(QueryPlan plan, out HashSet<string> names)
+        {
+            var found = names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool any = plan.Stages.Any(s => s is RecurseStage { Via: null });
+            var from = plan.Stages.Where(s => s is SelectStage || s is GroupByStage || s is RecurseStage || s is GenericStage || s is ExprStage { Op: "get" }).SelectMany(StageExprs);
+            foreach (var e in from) Add(e, 0);
+            Add(plan.Source, plan.Source is PathExpr { On: null } ? 1 : 0);
+            return any;
+
+            void Add(Expr e, int skip)
+            {
+                switch (e)
+                {
+                    case PathExpr p:
+                        foreach (var s in p.Segments.Skip(skip))
+                            if (s.Kind == SegmentKind.Member) found.Add(s.Name!);
+                            else if (s.Kind == SegmentKind.Key && s.Key is string key) found.Add(key);
+                        if (p.On != null) Add(p.On, 0);
+                        break;
+                    case OpExpr o: any |= o.Op == "index"; foreach (var a in o.Args) Add(a, 0); break;
+                    case CallExpr c: foreach (var a in c.Args) Add(a, 0); if (c.On != null) Add(c.On, 0); break;
+                    case ListExpr l: foreach (var i in l.Items) Add(i, 0); break;
+                    case ObjectExpr m: foreach (var kv in m.Entries) Add(kv.Value, 0); break;
+                }
+            }
+        }
+
         private static bool UsesSegment(Expr e, Func<Segment, bool> test) => e switch
         {
             PathExpr p => p.Segments.Any(test) || (p.On != null && UsesSegment(p.On, test)),

@@ -290,14 +290,17 @@ Value safe_get(const Slot& slot, const Value& container, const std::string& labe
     }
 }
 
-/// Member slots must be writable and allowed by policy; list/map slots were checked by slot_of.
-void check_writable(Exec& x, const Slot& slot, const std::string& label, const Value& root, const std::string& what) {
-    if (slot.kind != Slot::Member) return;
-    if (!member_writable(*slot.member, slot.id))
-        throw RqlException("readonly-member", "'" + label + "' on " + x.ref_of(root) + " is not writable" + what + " (read-only member)");
+void check_allowed(Exec& x, const Slot& slot, const std::string& label, const Value& root, const std::string& what, bool readonly) {
+    if (readonly) throw RqlException("readonly-member", "'" + label + "' on " + x.ref_of(root) + " is not writable" + what + " (read-only member)");
     auto& policy = x.engine.mutations().can_write;
     if (policy && !policy(*slot.owner, *slot.member))
         throw RqlException("permission-denied", "'" + label + "' on " + x.ref_of(root) + " is not writable" + what + " (denied by host policy)");
+}
+
+/// Member slots must be writable and allowed by policy; list/map slots were checked by slot_of.
+void check_writable(Exec& x, const Slot& slot, const std::string& label, const Value& root, const std::string& what) {
+    if (slot.kind != Slot::Member) return;
+    check_allowed(x, slot, label, root, what, !member_writable(*slot.member, slot.id));
 }
 
 /// Whether a container read through `slot` is a copy that must be assigned back after writing into it:
@@ -319,11 +322,54 @@ bool is_part(Exec& x, const Value& value) {
 
 /// The host says that the member is not changed, in part neither: not only one that cannot be assigned.
 void check_not_denied(Exec& x, const Slot& slot, const std::string& label, const Value& root, const std::string& what) {
-    if (slot.kind != Slot::Member) return;
-    if (slot.member->readonly) throw RqlException("readonly-member", "'" + label + "' on " + x.ref_of(root) + " is not writable" + what + " (read-only member)");
-    auto& policy = x.engine.mutations().can_write;
-    if (policy && !policy(*slot.owner, *slot.member))
-        throw RqlException("permission-denied", "'" + label + "' on " + x.ref_of(root) + " is not writable" + what + " (denied by host policy)");
+    if (slot.kind == Slot::Member) check_allowed(x, slot, label, root, what, slot.member->readonly);
+}
+
+/// The names by which a plan may read what its last stage gets, its source's own excepted; any: there may be any other.
+void stream_names(const Expr& e, size_t skip, std::vector<std::string>& names, bool& any) {
+    for (size_t i = skip; i < e.segments.size(); ++i) {
+        if (e.segments[i].kind == SegmentKind::Member) names.push_back(e.segments[i].name);
+        else if (e.segments[i].kind == SegmentKind::Key && e.segments[i].key.type == Literal::Type::String) names.push_back(e.segments[i].key.s);
+    }
+    if (e.kind == ExprKind::Op && e.name == "index") any = true;
+    for (auto& a : e.args) stream_names(*a, 0, names, any);
+    if (e.on) stream_names(*e.on, 0, names, any);
+}
+
+/// A stream of lists, maps, entries or structs does not say what holds them: a denied member that is named where the stream is read
+/// from (a source path, get, recurse, select, group-by), on any registered type, is taken to. What can name any member (recurse
+/// without members, a computed index) names all of them.
+void check_stream_not_denied(Exec& x, const std::string& label, const Value& root) {
+    std::vector<std::string> names;
+    bool any = false;
+    const Expr& source = *x.plan.source;
+    stream_names(source, source.kind == ExprKind::Path && !source.on ? 1 : 0, names, any);
+    for (auto& s : x.plan.stages) {
+        if (s.kind == StageKind::Get || s.kind == StageKind::GroupBy) {
+            if (s.expr) stream_names(*s.expr, 0, names, any);
+        } else if (s.kind == StageKind::Recurse) {
+            if (!s.has_via) any = true;
+            for (auto& v : s.via) stream_names(*v, 0, names, any);
+        } else if (s.kind == StageKind::Generic) {
+            for (auto& a : s.args) stream_names(*a, 0, names, any);
+            for (auto& a : s.named) stream_names(*a.second, 0, names, any);
+        }
+        if (s.kind == StageKind::Select || s.kind == StageKind::GroupBy)
+            for (auto& f : s.fields) stream_names(*f.expr, 0, names, any);
+    }
+    for (const TypeDescriptor* t : x.engine.types().registered()) {
+        if (t->kind != TypeKind::Object && t->kind != TypeKind::Struct) continue;
+        const TypeView tv = x.view(t);
+        for (auto& m : tv.members()) {
+            const bool holds = !m.type || m.type->kind == TypeKind::List || m.type->kind == TypeKind::Map || m.type->kind == TypeKind::Struct;
+            if (!holds || (!any && std::none_of(names.begin(), names.end(), [&](const std::string& n) { return iequals(n, m.name); }))) continue;
+            Slot slot;
+            slot.kind = Slot::Member;
+            slot.member = &m;
+            slot.owner = t;
+            check_not_denied(x, slot, label, root, ": it is a part of '" + m.name + "'");
+        }
+    }
 }
 
 /// Checks the way to what is written. Every copy (value type or copy-on-read member) is written back into its parent: that must be
@@ -340,6 +386,7 @@ void check_way(Exec& x, size_t count, SlotAt slot, ValueAt value, const std::vec
         part = part && is_part(x, value(j));
         if (part && !copied) check_not_denied(x, slot(j), label, root, ": it is a part of '" + segs[j].to_string() + "'");
     }
+    if (part && is_part(x, root)) check_stream_not_denied(x, label, root);
 }
 
 /// The value read through a copy-on-read member, as a private writable copy (lists / maps; structs are

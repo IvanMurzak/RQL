@@ -23,3 +23,4 @@ Conformance: all golden vectors pass (`cd typescript && npm test`). Gaps vs the 
 | Trigonometry and `$count` (§3, §4.3, §8): `sin` … `atan2`, `pi()`, `deg` / `rad`; `$count` in set values / call arguments | full | |
 | Hints (ADR-0013): misspelt parameter names rank first (`klass` → `className`), `languageRules(createCall)` puts the host creation call into the shared rules (or the host's own examples, `LanguageRuleExamples`), shortened receipts never suggest paging | full | `AgentFormat` (receipt note) and module reports are .NET only |
 | Several statements in one request (§14, ADR-0014): `splitStatements`, `runStatements`, `execute(text)` with `;`, `statements` in the result | full | JSON only (the `[i/n]` table blocks are .NET `AgentFormat`) |
+| Denied members are not changed in part (§8) | full | a plain object that no member declares as a map is an object, so what it holds is not a part of the member |

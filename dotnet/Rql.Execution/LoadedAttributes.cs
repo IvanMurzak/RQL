@@ -35,11 +35,14 @@ namespace Rql.Execution
         public static IEnumerable<Attribute> Of(MemberInfo member) => TryOf(member) ?? Enumerable.Empty<Attribute>();
 
         /// <summary>As <see cref="Of"/>; null: they cannot be read.</summary>
-        public static IEnumerable<Attribute>? TryOf(MemberInfo member)
+        private static IEnumerable<Attribute>? TryOf(MemberInfo member)
         {
             try { return member.GetCustomAttributes(false).OfType<Attribute>(); }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { }
-            return Read(member, out _);
+            if (Read(member, out _) is { } read) return read;
+            // The serializer's alone may be readable.
+            try { return member.GetCustomAttributes(typeof(System.Text.Json.Serialization.JsonAttribute), false).OfType<Attribute>(); }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return null; }
         }
 
         // A flag of the field, not an attribute in its metadata; the enum's name for it is obsolete.
@@ -153,7 +156,8 @@ namespace Rql.Execution
             public Type GetSZArrayType(Type element) => element.MakeArrayType();
             public Type GetTypeFromDefinition(MetadataReader reader, TypeDefinitionHandle handle, byte rawTypeKind) => _module.ResolveType(MetadataTokens.GetToken(handle));
             public Type GetTypeFromReference(MetadataReader reader, TypeReferenceHandle handle, byte rawTypeKind) => _module.ResolveType(MetadataTokens.GetToken(handle));
-            public Type GetTypeFromSerializedName(string name) => _module.Assembly.GetType(name) ?? Type.GetType(name, throwOnError: true)!;
+            public Type GetTypeFromSerializedName(string name) => _module.Assembly.GetType(name)
+                ?? Type.GetType(name, n => System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(_module.Assembly)!.LoadFromAssemblyName(n), null, throwOnError: true)!;
             public PrimitiveTypeCode GetUnderlyingEnumType(Type type) => Type.GetTypeCode(Enum.GetUnderlyingType(type)) switch
             {
                 TypeCode.Byte => PrimitiveTypeCode.Byte, TypeCode.SByte => PrimitiveTypeCode.SByte, TypeCode.Int16 => PrimitiveTypeCode.Int16,

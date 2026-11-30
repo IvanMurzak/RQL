@@ -1,5 +1,5 @@
 /** Permissioned, all-or-nothing `set` / `call` (spec §8). Port of dotnet/Rql.Execution/Mutator.cs. */
-import { RqlError, formatNumber, segmentToString, terminalNotLast, type CallStage, type PathExpr, type QueryResult, type Segment, type SetStage } from '@rql/contracts';
+import { RqlError, formatNumber, segmentToString, terminalNotLast, type CallStage, type Expr, type PathExpr, type QueryPlan, type QueryResult, type Segment, type SetStage } from '@rql/contracts';
 import { findMapKey, isMapLike, listItems, mapGet, type MapLike } from './collections.js';
 import { describeValue, equal, type Compiler, type Eval } from './compiler.js';
 import type { Encoder } from './encoder.js';
@@ -127,6 +127,59 @@ class MemberSlot extends Slot {
   override get denyReason(): string {
     return this.policyDenied ? ' (denied by host policy)' : ' (read-only member)';
   }
+}
+
+/** The names by which a plan may read what its last stage gets, its source's own excepted; `any`: there may be any other. */
+function streamNames(plan: QueryPlan): { names: string[]; any: boolean } {
+  const names = new Set<string>();
+  let any = false;
+  const add = (e: Expr, skip = 0): void => {
+    switch (e.kind) {
+      case 'path':
+        for (const s of e.segments.slice(skip)) {
+          if (s.kind === 'member') names.add(s.name);
+          else if (s.kind === 'key' && typeof s.key === 'string') names.add(s.key);
+        }
+        if (e.on !== undefined) add(e.on);
+        break;
+      case 'op':
+        any ||= e.op === 'index';
+        e.args.forEach((a) => add(a));
+        break;
+      case 'call':
+        e.args.forEach((a) => add(a));
+        if (e.on !== undefined) add(e.on);
+        break;
+      case 'list':
+        e.items.forEach((i) => add(i));
+        break;
+      case 'object':
+        e.entries.forEach((i) => add(i.value));
+        break;
+    }
+  };
+  add(plan.source, plan.source.kind === 'path' && plan.source.on === undefined ? 1 : 0);
+  for (const s of plan.stages) {
+    switch (s.kind) {
+      case 'expr':
+        if (s.op === 'get' && s.expr !== undefined) add(s.expr);
+        break;
+      case 'select':
+        s.fields.forEach((f) => add(f.expr));
+        break;
+      case 'group-by':
+        s.keys.forEach((k) => add(k.expr));
+        break;
+      case 'recurse':
+        if (s.via === undefined) any = true;
+        else s.via.forEach((v) => add(v));
+        break;
+      case 'generic':
+        [...s.args, ...Object.values(s.named)].forEach((a) => add(a));
+        break;
+    }
+  }
+  return { names: [...names], any };
 }
 
 class ListSlot extends Slot {
@@ -654,8 +707,8 @@ export class Mutator {
         const containers = [root, ...chain.map((c) => c.value)];
         const no = this.refusing(chain.map((c) => c.slot), containers);
         if (no !== undefined) {
-          const by = chain[no.at]!.slot;
-          const seg = segmentToString(segs[no.at]!);
+          const by = no.by;
+          const seg = no.at >= 0 ? segmentToString(segs[no.at]!) : (by as MemberSlot).m.name;
           throw new RqlError(
             by.denyCode,
             `'${lbl}' on ${this.refOf(root)} is not writable: ${no.copy ? `'${seg}' is a copy (value type or copy-on-read member) that must be written back through a non-writable member` : `it is a part of '${seg}'`}${by.denyReason}`,
@@ -716,7 +769,7 @@ export class Mutator {
     const last = containers.length - 1;
     w.refused = true;
     const way = slots.slice(0, last);
-    const by = slots[last]!.writable(this.x) ? way[this.refusing(way, containers)?.at ?? last] : slots[last];
+    const by = slots[last]!.writable(this.x) ? this.refusing(way, containers)?.by : slots[last];
     if (by !== undefined) throw new RqlError(by.denyCode, `'${w.label}' is not writable${by.denyReason} on the object that an earlier write put there`);
     const rejected = slots[last]!.validate(containers[last]!, w.new);
     if (rejected !== undefined) throw new RqlError('invalid-value', rejected);
@@ -728,19 +781,49 @@ export class Mutator {
    * The step of the way to what is written that refuses the write. Every copy (struct or copy-on-read member) is written back into
    * its parent: that must be writable and allowed too. What a list, a map or a struct holds is a part of the member that holds it, up
    * to the first object: a member that is denied (not only unassignable, like a getter-only collection) is not changed in part either.
-   * `containers`: what each step is read from, then what is written.
+   * `containers`: what each step is read from, then what is written. `at` -1: a member that the stream itself was read through.
    */
-  private refusing(way: readonly Slot[], containers: readonly object[]): { at: number; copy: boolean } | undefined {
+  private refusing(way: readonly Slot[], containers: readonly object[]): { by: Slot; at: number; copy: boolean } | undefined {
     let copied = true;
     let part = true;
     for (let j = way.length - 1; j >= 0 && (copied || part); j--) {
       const value = containers[j + 1]!;
       copied &&= this.needsWriteBack(way[j]!, value);
-      if (copied && !way[j]!.writable(this.x)) return { at: j, copy: true };
+      if (copied && !way[j]!.writable(this.x)) return { by: way[j]!, at: j, copy: true };
       part &&= this.isPart(value);
-      if (part && !copied && way[j]!.denied(this.x)) return { at: j, copy: false };
+      if (part && !copied && way[j]!.denied(this.x)) return { by: way[j]!, at: j, copy: false };
     }
+    if (!part || !this.isPart(containers[0]!)) return undefined;
+    const by = this.deniedInStream();
+    return by === undefined ? undefined : { by, at: -1, copy: false };
+  }
+
+  private streamDenial: { by: Slot | undefined } | undefined;
+
+  /**
+   * A stream of lists, maps, entries or structs does not say what holds them: a denied member that is named where the stream is read
+   * from (a source path, get, recurse, select, group-by), on any type met so far, is taken to. What can name any member (recurse
+   * without members, a computed index) names all of them.
+   */
+  private deniedInStream(): Slot | undefined {
+    if (this.streamDenial !== undefined) return this.streamDenial.by;
+    const { names, any } = streamNames(this.x.plan);
+    for (const info of this.x.types.known()) {
+      for (const m of any ? info.members : names.map((n) => info.find(n))) {
+        if (m === undefined || !this.mayHoldParts(m.type)) continue;
+        const slot = new MemberSlot(info, m);
+        if (slot.denied(this.x)) return (this.streamDenial = { by: slot }).by;
+      }
+    }
+    this.streamDenial = { by: undefined };
     return undefined;
+  }
+
+  private mayHoldParts(type: TypeRef): boolean {
+    const t = unwrapNullable(type);
+    if (t === 'any') return true;
+    if (typeof t !== 'object' || t instanceof EnumType) return false;
+    return t.kind !== 'class' || this.x.types.infoForCtor(t.ctor)?.kind !== 'object';
   }
 
   /** A value without an identity of its own: it changes with the member that holds it. */

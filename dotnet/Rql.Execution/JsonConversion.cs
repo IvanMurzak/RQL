@@ -336,7 +336,7 @@ namespace Rql.Execution
             if (info.IsList)
             {
                 var list = new JsonArray();
-                foreach (var e in V.Iterate(v))
+                foreach (var e in RqlKernel.Elements(v))
                 {
                     Exec.Running?.ReadTick(); // lists of the host's may hold each other many times
                     list.Add(Of(model, e, probe, depth + 1));

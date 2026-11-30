@@ -161,6 +161,7 @@ struct Frame {
 
 struct Denied {
     std::vector<int> List{1, 2}, Open{1, 2};
+    std::vector<std::vector<int>> Lists{{1}};
     std::unordered_map<std::string, int> Map{{"k", 1}};
     std::map<std::string, std::vector<int>> Deep{{"k", {1}}};
     std::vector<conformance::Vec2> Points{{1, 2}};
@@ -268,6 +269,7 @@ void engine_tests() {
         auto c = reg.object<Denied>("Denied");
         c.member("List", &Denied::List).readonly().member("Map", &Denied::Map).readonly().member("Deep", &Denied::Deep).readonly();
         c.member("Points", &Denied::Points).readonly().member("Counters", &Denied::Counters).readonly();
+        c.member("Lists", &Denied::Lists).readonly();
         c.member("Open", &Denied::Open);
         Denied d;
         d.Counters.push_back(std::make_shared<Counter>());
@@ -281,6 +283,10 @@ void engine_tests() {
             check(first_code(set(path)) == "readonly-member", std::string("a part of a denied member: ") + path);
         auto entry = run(de, R"({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"get","expr":{"path":["Map"]}},{"op":"set","assign":[{"target":{"path":["Value"]},"value":{"lit":5}}]}]})", true);
         check(first_code(entry) == "readonly-member", "an entry of a denied map");
+        entry = run(de, R"({"rql":"0.1","source":{"path":["d","Map"]},"stages":[{"op":"set","assign":[{"target":{"path":["Value"]},"value":{"lit":5}}]}]})", true);
+        check(first_code(entry) == "readonly-member", "an entry of a denied map as the source");
+        entry = run(de, R"({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"get","expr":{"path":["Lists"]}},{"op":"set","assign":[{"target":{"path":[{"index":0}]},"value":{"lit":5}}]}]})", true);
+        check(!entry.ok && d.Lists[0][0] == 1, "a list of a denied list");
         check(d.List[0] == 1 && d.Map.size() == 1 && d.Map["k"] == 1 && d.Deep["k"][0] == 1 && d.Points[0].x == 1, "a denied member is unchanged");
         check(set(R"("Counters",{"index":0},"Count")").ok && d.Counters[0]->Count == 5, "an object a denied member names");
         de.mutations().can_write = [](const rql::TypeDescriptor&, const rql::MemberDescriptor& m) { return m.name != "Open"; };

@@ -397,7 +397,7 @@ namespace Rql.Execution
         /// <summary>An absent map key reads as null (spec §3); inside has() it is missing, so has(M["k"]) tests the key.</summary>
         private static object? AbsentKey(Exec x) => x.KeyProbe > 0 ? Missing.Value : null;
 
-        internal static bool TryCoerceKey(object? key, Type? keyType, out object? result, TypeModel model, bool convert = true, bool build = true)
+        internal static bool TryCoerceKey(object? key, Type? keyType, out object? result, TypeModel model, bool convert = true)
         {
             result = key;
             if (keyType == null || key == null || keyType.IsInstanceOfType(key)) return true;
@@ -431,7 +431,7 @@ namespace Rql.Execution
                     try { result = V.IsHalf(keyType) ? V.ToHalf(dv) : Convert.ChangeType(dv, keyType, CultureInfo.InvariantCulture); return true; } catch { return false; }
                 }
                 // The text a converter writes the key as.
-                if (convert && build && model.Info(keyType).ReadConversion is JsonConversion c) return c.TryRead(model, s, keyType, nullable: false, out result, out _) && result != null;
+                if (convert && model.Info(keyType).ReadConversion is JsonConversion c) return c.TryRead(model, s, keyType, nullable: false, out result, out _) && result != null;
             }
             return false;
         }

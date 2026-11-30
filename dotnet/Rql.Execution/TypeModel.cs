@@ -699,6 +699,9 @@ namespace Rql.Execution
             return DeclaredMembers(t).Any(m => Writable(m.member) || (m.overridden != null && !LoadedAttributes.Has<RqlReadOnlyAttribute>(m.member, unknown: true) && HasPublicSetter(m.overridden)));
         }
 
+        /// <summary>The types met so far.</summary>
+        internal Type[] Known() => _cache.Keys.ToArray();
+
         // Cached delegate: a method-group argument would allocate a new delegate on every lookup.
         public TypeInfo Info(Type t) => _cache.TryGetValue(t, out var info) ? info : _cache.GetOrAdd(t, _build);
 

@@ -76,29 +76,45 @@ namespace Rql.Execution
         /// <summary>The tier in force; all of them except while overloads (and equal constructors) are tried.</summary>
         internal Tier Allowed = Tier.All;
 
-        // What choosing an overload read of sequences that may not be readable twice; null: nothing is kept.
-        private Dictionary<object, Kept>? _kept;
+        [ThreadStatic] private static Sequences? _sequences;
 
-        /// <summary>From here to <see cref="Forget"/> every sequence is read once, however many overloads are tried.</summary>
-        internal object? Keep()
-        {
-            var before = _kept;
-            _kept = new Dictionary<object, Kept>(RefEq.Instance);
-            return before;
-        }
-
-        internal void Forget(object? before)
-        {
-            foreach (var k in _kept!.Values) k.Rest.Dispose();
-            _kept = (Dictionary<object, Kept>?)before;
-        }
+        /// <summary>Until it is disposed, every sequence that may not be readable twice is read once, however many overloads are tried.</summary>
+        internal static IDisposable ReadOnce() => _sequences = new Sequences(_sequences);
 
         /// <summary>The elements of a list value.</summary>
-        internal IEnumerable<object?> Elements(object list)
+        internal static IEnumerable<object?> Elements(object list) => _sequences == null || IsReadable(list) ? V.Iterate(list) : _sequences.Of(list).All();
+
+        /// <summary>A sequence for a place that takes it as it is; one that a check has begun to read, as an array where that does as well.</summary>
+        internal static object Unread(object v, Type target)
         {
-            if (_kept == null || list is System.Collections.ICollection || TypeModel.Get(list.GetType()) is { } info && (info.IsStored || info.InlineLength > 0)) return V.Iterate(list);
-            if (!_kept.TryGetValue(list, out var kept)) _kept[list] = kept = new Kept(V.Iterate(list).GetEnumerator());
-            return kept.All();
+            if (_sequences?.Begun(v) is not Kept kept || !target.IsInterface || TypeModel.Get(v.GetType()).ElementType is not Type of || !target.IsAssignableFrom(of.MakeArrayType())) return v;
+            var items = new List<object?>(kept.All());
+            var all = Array.CreateInstance(of, items.Count);
+            for (int i = 0; i < items.Count; i++) all.SetValue(items[i], i);
+            return all;
+        }
+
+        private static bool IsReadable(object list) => list is System.Collections.ICollection || TypeModel.Get(list.GetType()) is var info && (info.IsStored || info.InlineLength > 0);
+
+        private sealed class Sequences : IDisposable
+        {
+            private readonly Sequences? _before;
+            private Dictionary<object, Kept>? _kept;
+            public Sequences(Sequences? before) { _before = before; }
+
+            public Kept Of(object list)
+            {
+                _kept ??= new Dictionary<object, Kept>(RefEq.Instance);
+                return _kept.TryGetValue(list, out var kept) ? kept : _kept[list] = new Kept(V.Iterate(list).GetEnumerator());
+            }
+
+            public Kept? Begun(object list) => _kept != null && _kept.TryGetValue(list, out var kept) ? kept : null;
+
+            public void Dispose()
+            {
+                _sequences = _before;
+                if (_kept != null) foreach (var k in _kept.Values) k.Rest.Dispose();
+            }
         }
 
         private sealed class Kept

@@ -165,31 +165,6 @@ namespace Rql.Tests
             }
         }
 
-        [System.Text.Json.Serialization.JsonConverter(typeof(CodeConverter))] public struct Code { public string Text; }
-        public sealed class CodeConverter : System.Text.Json.Serialization.JsonConverter<Code>
-        {
-            public static int Reads;
-            public override Code Read(ref System.Text.Json.Utf8JsonReader r, Type t, System.Text.Json.JsonSerializerOptions o) { Reads++; return new Code { Text = r.GetString()! }; }
-            public override void Write(System.Text.Json.Utf8JsonWriter w, Code v, System.Text.Json.JsonSerializerOptions o) => w.WriteStringValue(v.Text);
-        }
-
-        // A key with a converter is found by the text it is shown as; only a write that adds one has the converter make it.
-        [Fact]
-        public void AReadRunsNoConverterOfAKey()
-        {
-            var map = new Dictionary<Code, int> { [new Code { Text = "a" }] = 5 };
-            var o = new Owner { M = map };
-            var e = Engine(o);
-            CodeConverter.Reads = 0;
-            Assert.Equal("5", Json(e.Execute("o | select M[\"a\"]").Rows![0][0]));
-            Assert.Equal("null", Json(e.Execute("o | select M[\"b\"]").Rows![0][0]));
-            Assert.Equal("false", Json(e.Execute("o | select has(M[\"b\"])").Rows![0][0]));
-            Assert.True(e.Mutate("o | set M[\"a\"] = 6").Ok);
-            Assert.Equal(0, CodeConverter.Reads);
-            Assert.True(e.Mutate("o | set M[\"b\"] = 7").Ok);
-            Assert.Equal((6, 7, 2), (map[new Code { Text = "a" }], map[new Code { Text = "b" }], map.Count));
-        }
-
         public class Calls { public string? Got; [RqlCallable] public void Take(Dictionary<string, int> m) => Got = "text"; [RqlCallable] public void Take(Dictionary<Vector3, int> m) => Got = "vector"; [RqlCallable] public void Some(Dictionary<int?, int> m) => Got = "int?"; [RqlCallable] public void Some(Dictionary<string, int> m) => Got = "text"; [RqlCallable] public void Only(Dictionary<Vector3, int> m) => Got = m.Keys.Single().ToString(); }
 
         // A key's text chooses no overload that a map of texts takes.

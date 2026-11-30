@@ -670,8 +670,10 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   write policy) is not changed in part either: a path through it to what its value holds — an element, an entry, a member of a struct, and what lists,
   maps and structs in it hold, up to the first object — is refused like the member itself (`readonly-member`, `permission-denied`; `set L[0]`,
   `set M["k"]`, an entry that `get M` streams). A member that only cannot be assigned (a get-only collection) is changed in part as before,
-  and an object that a denied member names is another object. The denial is the path's: entries streamed without one (below) and other members that hold
-  the same collection are not looked for. An indexed target (`set Tags[1] = "x"`) replaces an existing
+  and an object that a denied member names is another object. An item that is itself a list, a map,
+  an entry without a path or a part of one (`o.M`, `get Maps`, `get S | get M`, a computed `get`, `recurse`) does not say what holds it: the `set` is refused when a
+  member that is denied on any type met so far, and may hold parts, is named where the stream is read from (the source's path, `get`, `select`, `group-by`, `recurse`, host stages' arguments;
+  `recurse` without members and a computed index name every one). Another member that shows the same collection is not looked for. An indexed target (`set Tags[1] = "x"`) replaces an existing
   element; an index out of range is `invalid-plan`, with a hint to assign the whole list instead
   (`set Tags = append(Tags, "x")`, `insert(…)` or a list literal).
 * `call m(args)`: only methods allowlisted by the runtime policy; arguments coerced as above. A method MAY declare a

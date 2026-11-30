@@ -25,8 +25,8 @@ namespace Rql.Execution
             try
             {
                 if (Construction.IsByRefLike(t)) return 0; // no value of it can be boxed
-                foreach (var a in t.GetCustomAttributesData())
-                    if (a.AttributeType.FullName == Attribute && a.ConstructorArguments[0].Value is int n) return n;
+                foreach (var a in LoadedAttributes.Of(t))
+                    if (a.GetType() is var type && type.FullName == Attribute && type.GetProperty("Length")?.GetValue(a) is int n) return n;
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { } // attributes that do not load: as a struct
             return 0;

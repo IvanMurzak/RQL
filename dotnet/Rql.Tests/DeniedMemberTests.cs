@@ -10,6 +10,7 @@ namespace Rql.Tests
     public class DeniedMemberTests
     {
         public struct Bag { public List<int> Items; public int N; }
+        public struct MapBag { public Dictionary<string, int> M; }
         public class Leaf { public int X { get; set; } public List<int> Own { get; } = new List<int> { 1 }; }
         public class Owner
         {
@@ -23,6 +24,10 @@ namespace Rql.Tests
             [RqlReadOnly] public Dictionary<string, Bag> Bags { get; } = new Dictionary<string, Bag> { ["k"] = new Bag { Items = new List<int> { 1 } } };
             public Bag Got => new Bag { Items = Open };
             [RqlReadOnly] public Leaf Leaf { get; } = new Leaf();
+            [RqlReadOnly] public List<List<int>> Lists { get; } = new List<List<int>> { new List<int> { 1 } };
+            [RqlReadOnly] public List<Dictionary<string, int>> Maps { get; } = new List<Dictionary<string, int>> { new Dictionary<string, int> { ["k"] = 1 } };
+            [RqlReadOnly] public MapBag Sack = new MapBag { M = new Dictionary<string, int> { ["k"] = 1 } };
+            public List<List<int>> OpenLists { get; } = new List<List<int>> { new List<int> { 1 } };
             public Dictionary<string, int> Props { get; } = new Dictionary<string, int> { ["k"] = 1 };
             public Dictionary<string, Leaf> Named { get; } = new Dictionary<string, Leaf> { ["k"] = new Leaf() };
         }
@@ -61,6 +66,42 @@ namespace Rql.Tests
             Assert.Equal((1, 1, 1, 1, 1, 0, 1, 1), (o.Open[0], o.List[0], o.Array[0], o.Map["k"], o.Deep["k"][0], o.Held.N, o.Held.Items[0], o.Bags["k"].Items[0]));
             Assert.Single(o.Map);
             Assert.NotNull(o.Leaves[0]);
+        }
+
+        // A stream of lists, maps and entries does not say what holds them.
+        [Theory]
+        [InlineData("o.Map | set Value = 5")]
+        [InlineData("o.Lists | set $[0] = 5")]
+        [InlineData("o | get Lists | set $[0] = 5")]
+        [InlineData("o | get lists | where true | first 1 | set $[0] = 5")]
+        [InlineData("o | get Maps | set k = 5")]
+        [InlineData("o | get Maps | set $[\"k\"] = 5")]
+        [InlineData("o | get Maps | get $ | set Value = 5")]
+        [InlineData("o | get Sack | get M | set Value = 5")]
+        [InlineData("o.Sack.M | set Value = 5")]
+        [InlineData("o | get coalesce(Map, Map) | set Value = 5")]
+        [InlineData("o | get $[(\"M\" + \"ap\")] | set Value = 5")]
+        [InlineData("o | select m = Map | get m | set Value = 5")]
+        public void InAStream(string query)
+        {
+            var o = new Owner();
+            var r = Engine(o).Mutate(query);
+            Assert.Equal("readonly-member", r.Diagnostics[0].Code);
+            Assert.Equal((1, 1, 1, 1), (o.Map["k"], o.Lists[0][0], o.Maps[0]["k"], o.Sack.M["k"]));
+        }
+
+        [Fact]
+        public void AStreamOfWhatIsNotDenied()
+        {
+            var o = new Owner();
+            var rows = new Dictionary<string, Leaf> { ["k"] = new Leaf() };
+            var table = new Dictionary<string, int> { ["k"] = 1 };
+            var e = Engine(o);
+            e.AddSource("rows", () => rows);
+            e.AddSource("map", () => table); // the source's name is none of a member
+            foreach (var q in new[] { "o | get OpenLists | set $[0] = 5", "o.OpenLists | set $[0] = 5", "o.Props | set Value = 5", "rows | where Value.Own.contains(1) | set Value.X = 5", "map | set Value = 5" })
+                Assert.True(e.Mutate(q) is { Ok: true } r, q);
+            Assert.Equal((5, 5, 5, 5), (o.OpenLists[0][0], o.Props["k"], rows["k"].X, table["k"]));
         }
 
         // What only cannot be assigned, and objects that a denied member names.

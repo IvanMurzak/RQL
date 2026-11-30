@@ -18,6 +18,9 @@ class Owner {
   leaves = [new Leaf()];
   pair = new Pair();
   pairs = new Map([['k', new Pair()]]);
+  lists = [[1]];
+  maps = [new Map([['k', 1]])];
+  openLists = [[1]];
   get got(): number[] {
     return this.open;
   }
@@ -25,12 +28,12 @@ class Owner {
     return this.map;
   }
 }
-const denied = ['list', 'map', 'deep', 'leaves', 'pair', 'pairs'];
+const denied = ['lists', 'maps', 'list', 'map', 'deep', 'leaves', 'pair', 'pairs'];
 
 function engine(o: Owner, marked = true): RqlEngine {
   const types = new TypeModel()
     .register(Pair, { kind: 'struct', members: ['n', 'items'] })
-    .register(Owner, { members: ['open', 'got', 'props', ...denied.map((name) => ({ name, readonly: marked }))] });
+    .register(Owner, { members: ['open', 'openLists', 'got', 'props', ...denied.map((name) => ({ name, readonly: marked }))] });
   const e = new RqlEngine({ types });
   e.mutations.enabled = true;
   e.addSource('o', () => o);
@@ -48,6 +51,25 @@ for (const set of [
     assert.deepEqual(o, new Owner());
   });
 }
+
+for (const query of [
+  'o.map | set Value = 5', 'o.lists | set $[0] = 5', 'o | get lists | set $[0] = 5', 'o | get lists | where true | first 1 | set $[0] = 5', 'o | get maps | set k = 5', 'o | get maps | set $["k"] = 5',
+  'o | get maps | get $ | set Value = 5', 'o | get coalesce(map, map) | set Value = 5', 'o | get $[("m" + "ap")] | set Value = 5',
+]) {
+  test(`a stream does not say what holds its items: ${query}`, () => {
+    const o = new Owner();
+    assert.equal(engine(o).execute(query, undefined, { allowMutation: true }).diagnostics[0]?.code, 'readonly-member');
+    assert.deepEqual(o, new Owner());
+  });
+}
+
+test('a stream of what is not denied', () => {
+  const e = engine(new Owner());
+  const table = new Map([['k', 1]]);
+  e.addSource('map', () => table);
+  for (const q of ['o | get openLists | set $[0] = 5', 'o.props | set Value = 5', 'map | set Value = 5']) assert.equal(e.execute(q, undefined, { allowMutation: true }).ok, true, q);
+  assert.equal(table.get('k'), 5);
+});
 
 for (const set of ['set open[0] = 5', 'set got[0] = 5', 'set props["k"] = 5', 'set props["new"] = 5', 'get props | set Value = 5', 'set leaves[0].x = 5'])
   test(`what only cannot be assigned, or is an object: ${set}`, () => assert.equal(code(engine(new Owner()), set), undefined));

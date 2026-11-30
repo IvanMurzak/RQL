@@ -290,10 +290,10 @@ namespace Rql.Tests
             public IEnumerator<int> GetEnumerator() { if (_read) throw new System.InvalidOperationException("read twice"); _read = true; return new List<int> { 1, 2, 3 }.GetEnumerator(); }
             System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
         }
-        public class Taker { public string Got = ""; [RqlCallable] public void Take(List<string> v) => Got = "text"; [RqlCallable] public void Take(List<int> v) => Got = string.Join(",", v); [RqlCallable] public void Nested(List<List<int>> v) => Got = string.Join(",", v.SelectMany(x => x)); }
+        public class Taker { public string Got = ""; [RqlCallable] public void Whole(List<string> v) => Got = "text"; [RqlCallable] public void Whole(IEnumerable<int> v) => Got = string.Join(",", v); [RqlCallable] public void Json(System.Text.Json.Nodes.JsonNode v) => Got = v.ToJsonString(); [RqlCallable] public void Take(List<string> v) => Got = "text"; [RqlCallable] public void Take(List<int> v) => Got = string.Join(",", v); [RqlCallable] public void Nested(List<List<int>> v) => Got = string.Join(",", v.SelectMany(x => x)); }
 
         // Choosing an overload reads a sequence that can be read only once; the call takes what was read.
-        [Theory, InlineData("Take(f.once())", "1,2,3"), InlineData("Nested([f.once(), [4]])", "1,2,3,4")]
+        [Theory, InlineData("Take(f.once())", "1,2,3"), InlineData("Nested([f.once(), [4]])", "1,2,3,4"), InlineData("Whole(f.once())", "1,2,3"), InlineData("Json(f.once())", "[1,2,3]")]
         public void ASequenceIsReadOnce(string call, string got)
         {
             var t = new Taker();

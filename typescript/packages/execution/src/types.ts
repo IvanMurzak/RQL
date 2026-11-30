@@ -1027,6 +1027,11 @@ export class TypeModel {
   }
 
   /** Metadata of a registered class (or of a subclass of one); undefined when unknown. */
+  /** The types met so far. */
+  known(): readonly TypeInfo[] {
+    return [...this.infos.values()];
+  }
+
   infoForCtor(ctor: Ctor): TypeInfo | undefined {
     this.sync();
     const proto = ctor.prototype as object;
