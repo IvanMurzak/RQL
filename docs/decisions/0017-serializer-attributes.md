@@ -36,8 +36,13 @@ A type with `[JsonConverter]` was built and shown member by member: a `Money` it
 11. **Dates compare by value with text**, as enums do: a text that stands for no value is not equal, so `!=` keeps the item.
     Text that is no date is incomparable for `<`.
 
+12. **A value becomes JSON as it is shown, or not at all.** A live struct or object is refused where JSON is wanted: the serializer would
+    take its members by its own rules (a `[RqlIgnore]` member, fields left out, a whole object graph).
+
 ## Not done
 
 * A presented value's declared type (`[JsonPolymorphic]` discriminators in results).
 * `where Price == "5 USD"` for a converter's class or struct: unknown, as for any struct against a literal.
 * `starts-with` on dates.
+* Digits beyond 64-bit integers and doubles in literals nested in other values (§12); `RqlEngine.TryConvertValue` keeps those of a whole JSON value.
+* `Memory<T>` under NativeAOT: an error that says so (its members are found by reflection).
