@@ -78,7 +78,7 @@ namespace Rql.Execution
         {
             var pis = m.GetParameters();
             var ps = pis
-                .Select(p => new CallableParameter(p.Name ?? "arg", p.ParameterType, p.HasDefaultValue, p.HasDefaultValue ? p.DefaultValue : null))
+                .Select(p => new CallableParameter(p.Name ?? "arg", p.ParameterType, ParameterDefault.TryGet(p, out var value), value))
                 .ToArray();
             // Companion validator: a public instance method Validate<Name> with the same parameter types returning string.
             var types = pis.Select(p => p.ParameterType).ToArray();

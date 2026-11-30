@@ -460,7 +460,7 @@ namespace Rql.Execution
             var flags = (include == null ? BindingFlags.Public : BindingFlags.NonPublic) | BindingFlags.Instance | BindingFlags.DeclaredOnly;
             foreach (var f in decl.GetFields(flags).OrderBy(f => f.MetadataToken))
             {
-                if (f.IsDefined(typeof(RqlIgnoreAttribute)) || f.FieldType.IsByRefLike || IsDelegate(f.FieldType)) continue;
+                if (f.IsDefined(typeof(RqlIgnoreAttribute)) || Construction.IsByRefLike(f.FieldType) || IsDelegate(f.FieldType)) continue;
                 // Compiler-generated backing fields ("<Name>k__BackingField") are never members.
                 if (include != null && (f.Name.IndexOf('<') >= 0 || !include(f))) continue;
                 if (!seen.Add(f.Name)) continue;
@@ -490,7 +490,7 @@ namespace Rql.Execution
                 foreach (var p in decl.GetProperties(flags).OrderBy(p => p.MetadataToken))
                 {
                     if (!Readable(p)) continue;
-                    if (p.IsDefined(typeof(RqlIgnoreAttribute)) || p.PropertyType.IsByRefLike || IsDelegate(p.PropertyType)) continue;
+                    if (p.IsDefined(typeof(RqlIgnoreAttribute)) || Construction.IsByRefLike(p.PropertyType) || IsDelegate(p.PropertyType)) continue;
                     var most = mostDerived[p.Name];
                     if (!seen.Add(p.Name)) continue;
                     bool canWrite = most.SetMethod != null && most.SetMethod.IsPublic && !most.IsDefined(typeof(RqlReadOnlyAttribute));

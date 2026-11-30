@@ -594,6 +594,7 @@ namespace Rql.Tests
             [RqlCallable] public string Pick(CtorOnly only) => "only";
             [RqlCallable] public string Pick(Entity entity, int n = 0) => "entity " + entity.Id;
             [RqlCallable] public string One(CtorOnly only) => only.Label;
+            [RqlCallable] public string NullableEnum(int n, Mode? mode = Mode.High, in int m = 5, long l = 6, Vec v = default, [System.Runtime.InteropServices.Optional, System.Runtime.CompilerServices.DateTimeConstant(5)] long bad) => n + " " + mode + " " + m + l + v.x;
         }
 
         [Theory]
@@ -603,6 +604,7 @@ namespace Rql.Tests
         [InlineData("Pick({Position: {x: 1}})", "only")]
         [InlineData("Tag({Position: {x: 1}})", "only d")]
         [InlineData("One({Label: \"l\"})", "l")]
+        [InlineData("NullableEnum(3)", "3 High 560")]
         [InlineData("One({only: {Label: \"l\"}})", "l")]
         public void CallsThatResolvedBeforeResolveTheSameWay(string call, string expected)
         {

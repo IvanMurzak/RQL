@@ -38,15 +38,8 @@ namespace Rql.Execution
             Nameable = Name.Length > 0 && !typeof(Delegate).IsAssignableFrom(Type) && Type != typeof(IntPtr) && Type != typeof(UIntPtr) && !model.IsExcludedType(Type)
                 && (Member != null ? Member.Member != null && !Member.WriteDenied : !owner.ByNameCI.ContainsKey(Name))
                 && (Member?.Name == Name || !IsHidden(owner, Name));
-            // Some runtimes throw for defaults they cannot represent (a struct's `= default`): that default is the zero value.
-            try
-            {
-                HasDefault = info.HasDefaultValue;
-                // Not read where the runtime reads a wrong value: the parameter is then null, as without a default.
-                bool unread = HasDefault && Nullable.GetUnderlyingType(Type)?.IsEnum == true && !ReadsNullableEnumDefaults.Value;
-                Default = HasDefault && !unread ? ToType(info.DefaultValue, Type) : null;
-            }
-            catch (FormatException) { HasDefault = true; }
+            HasDefault = ParameterDefault.TryGet(info, out var value);
+            Default = value;
         }
 
         public ParameterInfo Info { get; }
@@ -82,6 +75,26 @@ namespace Rql.Execution
                     if (shown ? !owner.ByName.ContainsKey(m.Name) : m.IsDefined(typeof(RqlIgnoreAttribute)) || m.IsDefined(typeof(RqlReadOnlyAttribute))) return true;
                 }
             return false;
+        }
+    }
+
+    /// <summary>The declared defaults of parameters, as values the parameter takes.</summary>
+    internal static class ParameterDefault
+    {
+        /// <summary>Whether <paramref name="p"/> has a default, and the default as its type (null: the zero value).</summary>
+        internal static bool TryGet(ParameterInfo p, out object? value)
+        {
+            value = null;
+            var type = p.ParameterType.IsByRef ? p.ParameterType.GetElementType()! : p.ParameterType;
+            // Some runtimes throw for defaults they cannot represent (a struct's `= default`), and attributes may declare one of another type: the zero value.
+            try
+            {
+                if (!p.HasDefaultValue) return false;
+                // Not read where the runtime reads a wrong value: the parameter is then null, as without a default.
+                if (Nullable.GetUnderlyingType(type)?.IsEnum != true || ReadsNullableEnumDefaults.Value) value = ToType(p.DefaultValue, type);
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { }
+            return true;
         }
 
         private enum KnownEnum { Value = 0x5A17 }
@@ -246,7 +259,7 @@ namespace Rql.Execution
         }
 
         /// <summary>IL2CPP answers false for a constructed type such as Span&lt;int&gt;; its definition is right everywhere.</summary>
-        private static bool IsByRefLike(Type t) => t.IsByRefLike || (t.IsGenericType && t.GetGenericTypeDefinition().IsByRefLike);
+        internal static bool IsByRefLike(Type t) => t.IsByRefLike || (t.IsGenericType && t.GetGenericTypeDefinition().IsByRefLike);
 
         /// <summary>
         /// Constructors with arguments may acquire resources while a mutation is only planned (<c>new FileStream(path, mode)</c>),
