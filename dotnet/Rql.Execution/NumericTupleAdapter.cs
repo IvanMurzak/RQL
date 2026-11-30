@@ -151,6 +151,7 @@ namespace Rql.Execution
             result = value;
             object boxed = value;
             var info = kernel.Types.Info(typeof(T));
+            if (info.WritesThrough) return false; // its copy writes the live value
             foreach (var kv in literal)
             {
                 var m = info.Find(kv.Key);

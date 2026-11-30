@@ -29215,6 +29215,106 @@
       }
     },
     {
+      "name": "mut-err-ref-literal-other-type-key",
+      "rql": "ref(\"Node#1\") | set Peer = {$ref: \"Node#2\", \"$type\": \"Graph\"}",
+      "then": "ref(\"Node#1\") | select Peer.$ref",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "Peer"
+                  ]
+                },
+                "value": {
+                  "object": [
+                    {
+                      "key": "$ref",
+                      "value": {
+                        "lit": "Node#2"
+                      }
+                    },
+                    {
+                      "key": "$type",
+                      "value": {
+                        "lit": "Graph"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "diagnostics": [
+          {
+            "severity": "error",
+            "code": "coercion-failed"
+          }
+        ]
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Peer.$ref",
+                "expr": {
+                  "path": [
+                    "Peer",
+                    {
+                      "meta": "ref"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Peer.$ref"
+        ],
+        "rows": [
+          [
+            "Node#5"
+          ]
+        ],
+        "total": 1
+      }
+    },
+    {
       "name": "mut-err-ref-literal-other-type",
       "rql": "ref(\"Node#1\") | set Peer = {$ref: \"Graph#2\"}",
       "then": "ref(\"Node#1\") | select Peer.$ref",

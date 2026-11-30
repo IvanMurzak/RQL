@@ -85,7 +85,8 @@ namespace Rql.Execution
             var full = t.FullName;
             if (full == null) return null;
             int tick = full.IndexOf('`');
-            return tick < 0 ? full : full.Substring(0, tick);
+            // A type nested in a generic one has no name of this form: its own would be its outer's.
+            return tick < 0 ? full : full.IndexOf('+', tick) < 0 ? full.Substring(0, tick) : null;
         }
     }
 }

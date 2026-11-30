@@ -336,7 +336,11 @@ namespace Rql.Execution
             if (info.IsList)
             {
                 var list = new JsonArray();
-                foreach (var e in V.Iterate(v)) list.Add(Of(model, e, probe, depth + 1));
+                foreach (var e in V.Iterate(v))
+                {
+                    Exec.Running?.ReadTick(); // lists of the host's may hold each other many times
+                    list.Add(Of(model, e, probe, depth + 1));
+                }
                 return list;
             }
             throw Refused($"a {info.ShortName} is no JSON value"); // never by its members, which the host or its author may have hidden

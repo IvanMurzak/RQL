@@ -426,7 +426,7 @@ namespace Rql.Execution
         // current values: a source that is null right now (no selection, no open prefab) keeps the types it had, and the
         // reachability walk reruns only when a source shows a new type (spec §8 known names).
         private readonly Dictionary<string, List<TypeRef>> _sourceTypes = new Dictionary<string, List<TypeRef>>(StringComparer.Ordinal);
-        private int _knownVersion;
+        private int _knownVersion, _knownGeneration;
 
         private void InvalidateKnownMembers()
         {
@@ -486,8 +486,8 @@ namespace Rql.Execution
         private (HashSet<string> names, List<Type> types) Known()
         {
             lock (_sourceTypes)
-                if (_knownMembers != null && _knownTypes != null) return (_knownMembers, _knownTypes.Select(t => t.Type!).Where(t => t != null).ToList());
-            int version;
+                if (_knownMembers != null && _knownTypes != null && _knownGeneration == Types.Generation) return (_knownMembers, _knownTypes.Select(t => t.Type!).Where(t => t != null).ToList());
+            int version, generation = Types.Generation;
             lock (_sourceTypes) version = _knownVersion;
             var roots = SourceTypes().Select(st => st.type).Distinct().ToList();
             var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "key", "value", "count", "Count", "Length" };
@@ -503,7 +503,7 @@ namespace Rql.Execution
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { /* a type the model cannot describe adds no names */ }
             }
             lock (_sourceTypes)
-                if (version == _knownVersion) { _knownMembers = known; _knownTypes = reachable.Select(t => new TypeRef(t)).ToList(); } // changed meanwhile: walk again next time
+                if (version == _knownVersion) { _knownGeneration = generation; _knownMembers = known; _knownTypes = reachable.Select(t => new TypeRef(t)).ToList(); } // changed meanwhile: walk again next time
             return (known, reachable);
         }
 
@@ -673,6 +673,7 @@ namespace Rql.Execution
                 return false;
             }
             catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
+            catch (Exception ex) when (V.Host(ex)) { value = null; error = ex.GetType().Name + ": " + ex.Message; return false; }
         }
 
         /// <summary>The end of the reason when <see cref="TryEvaluateValue"/> refuses a value that names a destroyed object: such a text is no other value.</summary>
@@ -695,6 +696,7 @@ namespace Rql.Execution
             using var running = x.Run();
             try { return Coerce.TryTo(x.Kernel, raw, target, out value, out error); }
             catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
+            catch (Exception ex) when (V.Host(ex)) { value = null; error = ex.GetType().Name + ": " + ex.Message; return false; }
         }
 
         /// <summary>

@@ -377,7 +377,7 @@ namespace Rql.Tests
         {
             Assert.StartsWith("no parameter or member 'S'", Fails<Secretive>("{S: null}", e => e.ExcludeTypes(t => t == typeof(Stream))));
             Assert.Equal(1, Build<Secretive>("{N: 1}", e => e.ExcludeTypes(t => t == typeof(Stream))).N);
-            Assert.StartsWith("cannot construct Loose", Fails<Loose>("{secret: 1}", e => e.ExcludeTypes(t => t == typeof(Loose))));
+            Assert.StartsWith("Loose is excluded by the host", Fails<Loose>("{secret: 1}", e => e.ExcludeTypes(t => t == typeof(Loose))));
             Scene.Constructed = 0;
             Assert.Contains("is an engine object", Fails<Scene>("{x: 1}", e => e.AddAdapter(new SceneAdapter())));
             Assert.Contains("is an engine object", Fails<Loose>("{secret: 1}", e => e.Mutations.CanConstructFromLiteral = t => t == typeof(Loose) ? false : (bool?)null));

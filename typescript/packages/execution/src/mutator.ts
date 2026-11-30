@@ -1356,7 +1356,7 @@ function referenced(model: TypeModel, v: unknown, t: TypeRef, rules: CoerceRules
   }
   if (literal !== undefined) {
     for (const k of literal.keys()) {
-      if (k === '$ref' || k === '$type' || k === 'name') continue; // the name only says which it is
+      if (k === '$ref' || k === 'name') continue; // the name only says which it is
       return { ok: false, why: `a literal with $ref is that object and changes nothing of it: leave out '${k}' (set changes it)` };
     }
   }

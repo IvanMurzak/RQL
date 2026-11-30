@@ -778,7 +778,7 @@ bool referenced(Exec& x, const Value& v, const TypeDescriptor* target, Value& fo
         bool ok = true;
         v.map().for_each([&](const Value& k, const Value&) {
             const std::string key = to_text(k);
-            if (key == "$ref" || key == "$type" || key == "name") return true;  // the name only says which it is
+            if (key == "$ref" || key == "name") return true;  // the name only says which it is
             why = "a literal with $ref is that object and changes nothing of it: leave out '" + key + "' (set changes it)";
             return ok = false;
         });

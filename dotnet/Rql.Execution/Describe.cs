@@ -131,12 +131,12 @@ namespace Rql.Execution
                 result.Add(t);
                 foreach (var m in info.Members) queue.Enqueue(m.Type);
                 if (byConstructor != null && byConstructor(info))
-                    foreach (var p in info.Construction.Candidates.SelectMany(c => c.Parameters).Where(p => p.Nameable)) queue.Enqueue(p.Type);
+                    foreach (var p in info.Construction.Candidates.SelectMany(c => c.Parameters).Where(p => p.Nameable && !model.IsExcludedType(p.Type))) queue.Enqueue(p.Type);
                 if (info.Kind == TypeKind.Object)
                 {
                     foreach (var sub in TypeModel.LoadableTypes(t.Assembly))
                     {
-                        if (sub != t && t.IsAssignableFrom(sub) && sub.IsPublic && !sub.IsGenericTypeDefinition) queue.Enqueue(sub);
+                        if (sub != t && t.IsAssignableFrom(sub) && sub.IsPublic && !model.IsExcludedType(sub) && !sub.IsGenericTypeDefinition) queue.Enqueue(sub);
                     }
                 }
             }

@@ -150,6 +150,11 @@ namespace Rql.Execution
             public object? Planned;
             public object Owner = null!;
             public IReadOnlyList<object> Owners = null!;
+            /// <summary>What the last segment is a part of, as it was checked.</summary>
+            public object Container = null!;
+            public Type Type = null!;
+            /// <summary>Refused when it was to be written: there is nothing to put back.</summary>
+            public bool Refused;
             /// <summary>The member is write-only: there is no old value (spec §8).</summary>
             public bool WriteOnly;
         }
@@ -259,12 +264,12 @@ namespace Rql.Execution
                     writes.Add(new PlannedWrite
                     {
                         Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = bound, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced,
-                        Owner = owner, Owners = owners,
+                        Owner = owner, Owners = owners, Container = container, Type = slot.Type,
                     });
                 }
             }
 
-            CheckWriteOnlyOrder(writes);
+            CheckOrder(writes);
             IReadOnlyList<MutationRecord>? planned = null;
             ValidateBatch("set", () => planned ??= Records(writes));
             var records = HooksOn ? planned ?? Records(writes) : Array.Empty<MutationRecord>();
@@ -276,13 +281,13 @@ namespace Rql.Execution
                 int applied = 0;
                 try
                 {
-                    for (; applied < order.Count; applied++) Assign(order[applied].Item, order[applied].Segments, order[applied].New);
+                    for (; applied < order.Count; applied++) Assign(order[applied].Item, order[applied].Segments, order[applied].New, order[applied]);
                 }
                 catch (Exception ex)
                 {
                     // The failed write itself is restored too: adapter setters may change state before throwing.
                     bool selfRestored = !order[applied].WriteOnly;
-                    if (selfRestored) selfRestored = Restore(order[applied]);
+                    if (selfRestored) selfRestored = order[applied].Refused || Restore(order[applied]);
                     int rollbackFailures = 0, unrestorable = 0;
                     for (int k = applied - 1; k >= 0; k--)
                     {
@@ -300,6 +305,8 @@ namespace Rql.Execution
                     else if (!selfRestored) rolled += $"; restoring '{order[applied].Label}' itself also failed, so it may be partially modified";
                     throw new RqlException("coercion-failed", $"write '{order[applied].Label}' failed ({inner.Message}); {rolled}");
                 }
+                // What is written is reported, however much of the query's time the writing took.
+                _x.BeginOutput();
                 // The receipt (and the committed hook) report what the host stored, which a setter may have clamped (spec §8).
                 foreach (var w in writes) w.New = ReadBack(w);
                 if (HooksOn) records = Records(writes);
@@ -308,28 +315,62 @@ namespace Rql.Execution
             RunHook(_x.Engine.Mutations.Committed, records, veto: false);
             // No-op assignments (the asked-for value and the stored one both equal the old one) are counted, not listed
             // (spec §8 receipt); a write the host refused or clamped back to the old value stays listed.
-            var changed = writes.Where(w => w.WriteOnly || !(Compiler.Equal(_x.Types, w.Old, w.Planned) == true && Compiler.Equal(_x.Types, w.Old, w.New) == true)).ToList();
+            var changed = writes.Where(w => w.WriteOnly || !(Same(w.Old, w.Planned) && Same(w.Old, w.New))).ToList();
             var rows = changed.Select(w => new object?[] { w.Ref, w.Label, w.WriteOnly ? WriteOnlyText : w.Old, w.New }).ToList();
-            var r = _enc.Rows(new[] { "$ref", "member", "old", "new" }, rows, receipt: "changes");
+            var r = Receipt(new[] { "$ref", "member", "old", "new" }, rows, "changes");
             r.DryRun = _x.Options.DryRun;
             if (changed.Count < writes.Count) r.Unchanged = writes.Count - changed.Count;
             return r;
         }
 
-        /// <summary>
-        /// Write-only members are written last, so a <c>set</c> that also assigns what one of them is reached through would write it
-        /// into another object than the planned one (spec §8).
-        /// </summary>
-        private static void CheckWriteOnlyOrder(List<PlannedWrite> writes)
+        // Whether a change changes nothing; host code that fails, or values too long to compare, say nothing.
+        private bool Same(object? a, object? b)
         {
-            foreach (var w in writes)
+            try { return Compiler.Equal(_x.Types, a, b) == true; }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; }
+        }
+
+        // The changes are made: a value that cannot be shown is an error in its cell.
+        private QueryResult Receipt(string[] columns, List<object?[]> rows, string receipt)
+        {
+            try { return _enc.Rows(columns, rows, receipt: receipt); }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { }
+            foreach (var row in rows)
+                for (int i = 0; i < row.Length; i++)
+                {
+                    try { _enc.Encode(row[i]); }
+                    catch (Exception ex) when (!(ex is OutOfMemoryException)) { row[i] = new RqlError(ex is RqlException e ? e.Code : "getter-threw", ex.Message); }
+                }
+            return _enc.Rows(columns, rows, receipt: receipt);
+        }
+
+        /// <summary>
+        /// A part of something that the same <c>set</c> assigns before it (write-only members are written last) would be written into
+        /// another object than the one that was checked, and put back into it (spec §8). Parts of a struct are parts of the same owner.
+        /// </summary>
+        private static void CheckOrder(List<PlannedWrite> writes)
+        {
+            for (int i = 0; i < writes.Count; i++)
             {
-                if (!w.WriteOnly) continue;
-                foreach (var o in writes)
-                    if (!o.WriteOnly && ReferenceEquals(o.Item, w.Item) && w.Label.Length > o.Label.Length && w.Label.StartsWith(o.Label, StringComparison.OrdinalIgnoreCase) && ".[".IndexOf(w.Label[o.Label.Length]) >= 0)
-                        throw new RqlException("invalid-plan", $"'{w.Label}' is write-only and written last, but '{o.Label}' is assigned in the same set; nothing was changed", null,
-                            "use two statements, in the order you mean");
+                var w = writes[i];
+                if (w.Segments.Count == 1) continue;
+                for (int k = 0; k < writes.Count; k++)
+                {
+                    var o = writes[k];
+                    if (o.WriteOnly || (!w.WriteOnly && k >= i) || !ReferenceEquals(o.Item, w.Item) || o.Segments.Count >= w.Segments.Count
+                        || !o.Segments.Select((s, n) => SameStep(s, w.Segments[n])).All(same => same)) continue;
+                    if (!w.WriteOnly && o.Type.IsValueType && w.Container.GetType().IsValueType && ReferenceEquals(o.Owner, w.Owner)) continue;
+                    throw new RqlException("invalid-plan", w.WriteOnly
+                        ? $"'{w.Label}' is write-only and written last, but '{o.Label}' is assigned in the same set; nothing was changed"
+                        : $"'{w.Label}' is a part of '{o.Label}', which is assigned before it in the same set; nothing was changed", null, "use two statements, in the order you mean");
+                }
             }
+        }
+
+        private static bool SameStep(Segment a, Segment b)
+        {
+            static string Text(Segment s) => s.Kind == SegmentKind.Index ? s.Index.ToString(CultureInfo.InvariantCulture) : s.Kind == SegmentKind.Key ? Compiler.ToText(s.Key) : s.Name ?? "";
+            return string.Equals(Text(a), Text(b), StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>The <c>old</c> cell of a write-only member's receipt row (spec §8).</summary>
@@ -577,7 +618,8 @@ namespace Rql.Execution
         }
 
         /// <summary>Navigate fresh, write, then write back modified value-type copies up the chain.</summary>
-        private void Assign(object root, IReadOnlyList<Segment> segs, object? value)
+        /// <param name="planned">The write that is made; null: one that is put back.</param>
+        private void Assign(object root, IReadOnlyList<Segment> segs, object? value, PlannedWrite? planned = null)
         {
             string label = Label(segs);
             var containers = new List<object> { root };
@@ -591,6 +633,7 @@ namespace Rql.Execution
                 cur = slot.Get(cur)!;
                 containers.Add(cur);
             }
+            if (planned != null) CheckMoved(planned, slots[slots.Count - 1], containers[containers.Count - 1]);
             slots[slots.Count - 1].Set(containers[containers.Count - 1], value);
             int copyRoot = CopyRoot(slots.Take(slots.Count - 1).ToList());
             for (int j = containers.Count - 1; j >= 1; j--)
@@ -599,6 +642,22 @@ namespace Rql.Execution
                 else if (copyRoot >= 0 && j - 1 > copyRoot) continue; // an object inside the copy: changed in place, keep going up
                 else break;
             }
+        }
+
+        // Another object than the one that was checked (an earlier write changed what a getter returns): checked as that one was, and
+        // what it holds is what a failed change puts back.
+        private void CheckMoved(PlannedWrite w, Slot slot, object container)
+        {
+            if (ReferenceEquals(container, w.Container) || container.GetType().IsValueType) return;
+            w.Refused = true;
+            if (!slot.Writable(_x)) throw new RqlException(slot.DenyCode, $"'{w.Label}' is not writable{slot.DenyReason} on the object that an earlier write put there");
+            if (slot.Validate(container, w.New) is string rejected) throw new RqlException("invalid-value", rejected);
+            if (slot.CanRead)
+            {
+                w.Stored = SafeGet(slot, container, w.Label, stored: true);
+                w.Old = _x.Types.Live(w.Stored);
+            }
+            w.Refused = false;
         }
 
         /// <summary>Index of the outermost copy-on-read member slot on a path, or -1.</summary>
@@ -626,7 +685,7 @@ namespace Rql.Execution
         public QueryResult Call(IEnumerable<Item> stream, CallStage s, Func<object>? resolveReceiver = null)
         {
             var rows = RunCalls(stream, s, resolveReceiver, readOnly: false);
-            var r = _enc.Rows(CallColumns, rows, receipt: "calls");
+            var r = Receipt(CallColumns, rows, "calls");
             r.DryRun = _x.Options.DryRun;
             return r;
         }
@@ -708,7 +767,10 @@ namespace Rql.Execution
                 done++;
                 // A source-qualified call reports what each invocation returned (the created object, spec §8).
                 var refOf = receiver != null && result != null && !_x.Options.DryRun && IsIdentified(result) ? result : item;
-                rows.Add(new object?[] { _x.Engine.RefOf(refOf), method.Signature, result });
+                string made;
+                try { made = _x.Engine.RefOf(refOf); }
+                catch (Exception ex) when (!(ex is OutOfMemoryException)) { made = _x.Types.NameOf(refOf.GetType()); } // it was called all the same
+                rows.Add(new object?[] { made, method.Signature, result });
             }
             RunHook(_x.Engine.Mutations.Committed, callRecords, veto: false);
             return rows;
@@ -986,7 +1048,15 @@ namespace Rql.Execution
 
             private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TypeRef[]> _constructed = new System.Collections.Concurrent.ConcurrentDictionary<string, TypeRef[]>(StringComparer.Ordinal);
 
-            private bool Concrete(Type t) => t.IsConstructedGenericType && Nullable.GetUnderlyingType(t) == null && !t.IsAbstract && !t.IsInterface && !t.ContainsGenericParameters && _target.IsAssignableFrom(t);
+            private bool Concrete(Type t) => t.IsConstructedGenericType && t.GetGenericArguments().All(IsData) && Nullable.GetUnderlyingType(t) == null && !t.IsAbstract && !t.IsInterface && !t.ContainsGenericParameters && _target.IsAssignableFrom(t);
+            // What a place never declared is named by its arguments: of the runtime's libraries only values and collections of data.
+            private static bool IsData(Type t)
+            {
+                if (t.HasElementType) return IsData(t.GetElementType()!);
+                if (t.IsConstructedGenericType && !t.GetGenericArguments().All(IsData)) return false;
+                return t.IsValueType || TypeModel.IsScalarType(t) || t == typeof(object) || !Construction.IsOfRuntime(t) || typeof(System.Collections.IEnumerable).IsAssignableFrom(t) && !Construction.IsResource(t);
+            }
+
             public IEnumerable<Type> All => _byName.Values.SelectMany(Live).Distinct();
             private static IEnumerable<Type> Live(TypeRef[] types) => types.Select(t => t.Type).Where(t => t != null)!;
         }
@@ -1019,7 +1089,7 @@ namespace Rql.Execution
             var model = kernel.Types;
             if (model.Info(type).Find("$type") != null) return null;
             if (declared == typeof(object)) return type.FullName is string full && NamedType(kernel, full) == type ? full : null;
-            if (type.IsConstructedGenericType) return model.FriendlyNameOf(type);
+            if (type.IsConstructedGenericType) return SubtypesOf(declared).Constructed(model, model.FriendlyNameOf(type)) is { Length: 1 } one && one[0] == type ? model.FriendlyNameOf(type) : null;
             var name = TypeModel.ShortName(type);
             return SubtypesOf(declared).Named(name).Count(t => !model.IsExcludedType(t)) == 1
                 && (!(model.Info(declared).Discriminators?.Find(name) is Type author) || author == type) ? name : type.FullName;
@@ -1117,7 +1187,11 @@ namespace Rql.Execution
                         case true: result = found; return true;
                     }
                     if (build && map == null && literal.TryGetValue("$type", out var named) && named is string name && NamedType(kernel, name) is Type type)
-                        return TryConstruct(kernel, literal, type, probe, outer, out result, out why, out depth);
+                    {
+                        var made = new ObjectValue();
+                        foreach (var kv in literal) if (kv.Key != "$type") made[kv.Key] = kv.Value;
+                        return Convert(kernel, made, type, probe, outer, out result, out why, out depth); // adapters and converters first, as anywhere
+                    }
                     ObjectValue? copy = null;
                     foreach (var kv in literal)
                     {
@@ -1353,7 +1427,11 @@ namespace Rql.Execution
                         else { why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}"; depth = 1; return false; }
                     }
                     if (!Convert(kernel, kv.Value, valueType, probe, outer, out var mv, out var w, out var d)) { why = $"'{kv.Key}': {w}"; depth = d + 1; return false; }
-                    try { if (map != null) map[key!] = mv; }
+                    try
+                    {
+                        if (map != null && map.Contains(key!)) { why = $"the key '{kv.Key}' is named twice"; depth = 1; return false; }
+                        if (map != null) map[key!] = mv;
+                    }
                     catch (Exception ex) when (!(ex is OutOfMemoryException)) { why = $"'{kv.Key}': {ex.Message}"; return false; }
                 }
                 result = map;
@@ -1388,6 +1466,7 @@ namespace Rql.Execution
                 if (found.Length > 1) { why = $"'{tn}' is ambiguous: " + string.Join(", ", found.Select(t => t.FullName)); return false; }
                 concrete = found[0];
             }
+            if (model.IsExcludedType(concrete)) { why = $"{TypeModel.FriendlyName(concrete)} is excluded by the host"; return false; }
             // Engine objects are never built from literals (spec §4.5), abstract or not: only existing ones can be passed.
             var kind = kernel.KindOf(concrete);
             if (kind == LiteralKind.Engine)
@@ -1451,6 +1530,7 @@ namespace Rql.Execution
             // Values nested in an object literal belong to the object it builds; a struct passes its own outer on.
             var inner = ci.IsObject ? instance ?? ProbeOuter : outer;
             int k = -1;
+            var assigned = new HashSet<MemberAccessor>();
             foreach (var kv in literal)
             {
                 k++;
@@ -1459,6 +1539,7 @@ namespace Rql.Execution
                 var m = ci.FindKey(kv.Key);
                 if (m == null) { why = $"no member '{kv.Key}' on {ci.ShortName}"; return false; }
                 if (!m.InLiterals) { why = NotInLiterals(m, ci); return false; }
+                if (!assigned.Add(m)) { why = $"member '{m.Name}' is named twice"; return false; }
                 // Building a value assigns members, so the host's per-member write policy applies as for `set`.
                 if (kernel.WritePolicy != null) CheckWritePolicy(kernel, ci, m);
                 if (!Convert(kernel, kv.Value, m.Type, probe, inner, out var mv, out var w, out var d, m.Conversion))
@@ -1867,6 +1948,8 @@ namespace Rql.Execution
             return false;
         }
 
+        [ThreadStatic] private static int _lists;
+
         /// <summary>Stands for the object a probed literal would build (nothing is constructed), so its nested values have an outer.</summary>
         private static readonly object ProbeOuter = new object();
 
@@ -2046,6 +2129,7 @@ namespace Rql.Execution
                     why = EnumTexts(model, target) ?? EnumNames.Expected(target);
                     return false;
                 }
+                if (PlanCodec.DigitsOf(v) is string written && FromDigits(written, target, out _, out _) == false) { why = EnumTexts(model, target) ?? EnumNames.Expected(target); return false; }
                 if (V.Integer(v) is BigInteger n && V.TryInteger(n, target, out var number) && (Enum.IsDefined(target, number!) || (conversion == null && Unnamed(kernel))))
                 {
                     result = number;
@@ -2062,7 +2146,7 @@ namespace Rql.Execution
                 if (!V.TryNumber(v, out var d)) { why = "expected a number"; return false; }
                 if (V.Exact(v) is BigInteger exact) return Integer(exact, target, out result, out why);
                 var code = Type.GetTypeCode(target);
-                if (V.IsIntegral(target) && Math.Floor(d) != d) { why = "expected an integer"; return false; }
+                if (V.IsIntegral(target) && (Math.Floor(d) != d || V.IsFraction(v))) { why = "expected an integer"; return false; }
                 try
                 {
                     result = code == TypeCode.Single ? float.IsInfinity((float)d) && !double.IsInfinity(d) ? throw new OverflowException() : (float)d : System.Convert.ChangeType(d, target, CultureInfo.InvariantCulture);
@@ -2116,11 +2200,19 @@ namespace Rql.Execution
                 var info = TypeModel.Get(target);
                 var elem = info.ElementType ?? typeof(object);
                 var items = new List<object?>();
-                foreach (var el in V.Iterate(v))
+                // Lists of the host's may hold themselves, and each other many times.
+                if (_lists > RqlParser.MaxNesting) { why = $"lists nested deeper than {RqlParser.MaxNesting} levels"; return false; }
+                _lists++;
+                try
                 {
-                    if (!Convert(kernel, model.Live(el), elem, probe, outer, out var ce, out var w, out var d)) { why = $"[{items.Count}]: " + w; depth = d + 1; return false; }
-                    items.Add(ce);
+                    foreach (var el in V.Iterate(v))
+                    {
+                        Exec.Running?.ReadTick();
+                        if (!Convert(kernel, model.Live(el), elem, probe, outer, out var ce, out var w, out var d)) { why = $"[{items.Count}]: " + w; depth = d + 1; return false; }
+                        items.Add(ce);
+                    }
                 }
+                finally { _lists--; }
                 if (info.InlineLength > 0)
                 {
                     if (items.Count != info.InlineLength) { why = $"expected {info.InlineLength} elements, got {items.Count}"; return false; }
@@ -2155,6 +2247,7 @@ namespace Rql.Execution
                 if (!TryInstantiate(concrete, out var inst, out why)) return false;
                 var add = concrete.GetMethod("Add", new[] { elem });
                 if (add == null) { why = "collection has no Add"; return false; }
+                if (concrete.IsValueType && add.ReturnType == concrete) { why = $"{TypeModel.FriendlyName(concrete)} is immutable"; return false; }
                 try
                 {
                     foreach (var it in items)

@@ -215,6 +215,7 @@ namespace Rql.Execution
         public static BigInteger? Integer(object? v)
         {
             if (Exact(v) is BigInteger e) return e;
+            if (IsFraction(v)) return null;
             return TryNumber(v, out var d, out _) && Math.Floor(d) == d && !double.IsInfinity(d) ? new BigInteger(d) : (BigInteger?)null;
         }
 
@@ -305,6 +306,9 @@ namespace Rql.Execution
                 default: return Convert.ChangeType((long)v, t, CultureInfo.InvariantCulture);
             }
         }
+
+        /// <summary>A decimal that is no integer, though its double may be one.</summary>
+        public static bool IsFraction(object? v) => v is decimal m && decimal.Truncate(m) != m;
 
         private static double Finite(double d) => double.IsInfinity(d) ? throw new OverflowException() : d;
 

@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Threading;
 
 namespace Rql.Execution
 {
@@ -36,6 +37,7 @@ namespace Rql.Execution
             Stored = m.Stored; InitOnly = m.InitOnly;
             IgnoredBy = m.IgnoredBy; JsonName = m.JsonName; LiteralOnly = m.LiteralOnly; Conversion = m.Conversion;
             HasHostGetter = m.HasHostGetter;
+            _wrapped = m._wrapped;
         }
 
         /// <param name="get">Null: a write-only member (spec §3).</param>
@@ -84,6 +86,7 @@ namespace Rql.Execution
                 // A failed change reads and restores through the wrapper too.
                 Stored = CanRead && get != null ? null : Stored,
                 HasHostGetter = HasHostGetter || (CanRead && get != null),
+                _wrapped = _wrapped || get != null,
             };
         }
 
@@ -95,6 +98,7 @@ namespace Rql.Execution
         /// <summary>Reads the member; throws <see cref="InvalidOperationException"/> when <see cref="CanRead"/> is false.</summary>
         public Func<object, object?> Getter => _getter.Read;
         private readonly LazyGetter _getter;
+        private bool _wrapped;
         /// <summary>No value of it was read yet, so nothing was compiled.</summary>
         internal bool IsGetterPending => _getter.IsPending;
         /// <summary>Reads what is stored, destroyed objects included, so a failed change can put it back; null: the same as <see cref="Getter"/>.</summary>
@@ -158,7 +162,7 @@ namespace Rql.Execution
         internal Func<object, object?, string?>? Validate { get; private set; }
 
         /// <summary>A field or property of a value type that has no null: one read as null has no value to restore.</summary>
-        internal bool IsNeverNull => Member != null && CanRead && Type.IsValueType && Nullable.GetUnderlyingType(Type) == null;
+        internal bool IsNeverNull => (Member != null || _wrapped) && CanRead && Type.IsValueType && Nullable.GetUnderlyingType(Type) == null;
 
         internal bool IsDefined(Type attribute) => Member != null && Member.IsDefined(attribute);
 
@@ -197,12 +201,11 @@ namespace Rql.Execution
             Read = o =>
             {
                 // Also for a caller that kept this delegate.
-                if (IsPending)
-                {
-                    Read = make();
-                    IsPending = false;
-                }
-                return Read!(o);
+                if (!IsPending) return Read!(o);
+                var read = make();
+                Read = read;
+                IsPending = false;
+                return read(o);
             };
         }
 
@@ -398,7 +401,7 @@ namespace Rql.Execution
         public TypeModel(AccessorMode mode)
         {
             Mode = mode;
-            _build = Build;
+            _build = BuildCurrent;
             lock (Models)
             {
                 Models.RemoveAll(w => !w.TryGetTarget(out _));
@@ -413,6 +416,20 @@ namespace Rql.Execution
             _enumTexts.Clear();
             ConverterOptions.Clear();
         }
+
+        // What was configured while a type was looked at is not missed.
+        private TypeInfo BuildCurrent(Type t)
+        {
+            for (int tries = 0; ; tries++)
+            {
+                int generation = Volatile.Read(ref _generation);
+                var info = Build(t);
+                if (generation == Volatile.Read(ref _generation) || tries == 3) return info;
+            }
+        }
+
+        /// <summary>Changes whenever what is known of types may have changed.</summary>
+        internal int Generation => Volatile.Read(ref _generation);
 
         private Func<Type, bool>? _excluded;
 
@@ -914,7 +931,10 @@ namespace Rql.Execution
 
             void Put(MemberInfo m, PropertyInfo? overridden)
             {
-                if (!byName.ContainsKey(m.Name)) names.Add(m.Name);
+                if (!byName.TryGetValue(m.Name, out var known)) names.Add(m.Name);
+                // An override of another type: reflection does not see that it inherits the attribute.
+                else if (m is PropertyInfo { GetMethod: { IsVirtual: true } getter } && known.member.IsDefined(typeof(RqlIgnoreAttribute))
+                         && getter.GetCustomAttributesData().Any(a => a.AttributeType.Name == "PreserveBaseOverridesAttribute")) return;
                 byName[m.Name] = (m, overridden);
             }
         }
@@ -1024,14 +1044,6 @@ namespace Rql.Execution
                 }
             }
 
-            foreach (var m in members)
-            {
-                // A member's name is never another member's JSON name; one that several have names none.
-                if (m.JsonName == null || members.Any(o => string.Equals(o.Name, m.JsonName, StringComparison.OrdinalIgnoreCase))) continue;
-                info.JsonNames ??= new Dictionary<string, MemberAccessor?>(StringComparer.OrdinalIgnoreCase);
-                info.JsonNames[m.JsonName] = info.JsonNames.ContainsKey(m.JsonName) ? null : m;
-            }
-
             info.Members = members;
             static bool Implicit(MemberAccessor m) => m.CanRead && !m.ExplicitOnly;
             info.ImplicitMembers = members.All(Implicit) ? (IReadOnlyList<MemberAccessor>)members : members.Where(Implicit).ToArray();
@@ -1062,6 +1074,14 @@ namespace Rql.Execution
                 info.ByNameCI[ro.Name] = info.ByNameCI.TryGetValue(ro.Name, out var prev) && prev == null ? null : ro;
                 info.IdMember = ro;
             }
+            foreach (var m in members)
+            {
+                // A member's name is never another member's JSON name; one that several have names none.
+                if (m.JsonName == null || members.Any(o => string.Equals(o.Name, m.JsonName, StringComparison.OrdinalIgnoreCase))) continue;
+                info.JsonNames ??= new Dictionary<string, MemberAccessor?>(StringComparer.OrdinalIgnoreCase);
+                info.JsonNames[m.JsonName] = info.JsonNames.ContainsKey(m.JsonName) ? null : m;
+            }
+
             info.DisplayMember = displayName != null
                 ? members.FirstOrDefault(m => Marked(m) && m.Name == displayName)
                 : members.FirstOrDefault(m => Marked(m) && m.IsDefined(typeof(RqlDisplayAttribute)))
@@ -1077,7 +1097,7 @@ namespace Rql.Execution
             foreach (var decl in Chain(t))
                 foreach (var f in InDeclarationOrder(decl.GetFields(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly)))
                     // Compiler-generated backing fields ("<Name>k__BackingField") are no value members.
-                    if (IsValueMember(f) && include(f) && seen.Add(f.Name)) members.Add(Accessor(f, order++));
+                    if (IsValueMember(f) && !IsExcludedType(f.FieldType) && !(_serializerAttributes && f.IsDefined(typeof(NonSerializedAttribute), false)) && include(f) && seen.Add(f.Name)) members.Add(Accessor(f, order++));
         }
 
         /// <summary>The loadable types of an assembly (partial on load failures, which <paramref name="onError"/> reports).</summary>
