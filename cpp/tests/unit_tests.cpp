@@ -3120,7 +3120,11 @@ struct ArgNode {
 struct ArgHandle {
     int value = 0;
 };
+struct ArgDto {
+    int Id = 0, N = 0;
+};
 struct ArgOwner {
+    ArgDto* D = nullptr;
     ArgMode Mode = ArgMode::X;
     ArgOpen Open = ArgOpenA;
     ArgHandle H;
@@ -3137,7 +3141,9 @@ void argument_tests() {
     reg.enumeration<ArgOpen>("ArgOpen").value("A", ArgOpenA);
     reg.object<ArgNode>("ArgNode").member("gone", &ArgNode::gone);
     reg.structure<ArgHandle>("ArgHandle").member("value", &ArgHandle::value);
+    reg.object<ArgDto>("ArgDto").constructible().member("Id", &ArgDto::Id).member("N", &ArgDto::N);
     reg.object<ArgOwner>("ArgOwner")
+        .member("D", &ArgOwner::D)
         .member("Mode", &ArgOwner::Mode)
         .member("Open", &ArgOwner::Open)
         .member("H", &ArgOwner::H)
@@ -3173,6 +3179,21 @@ void argument_tests() {
     check(first_code(set("Open", "9")) == "coercion-failed" && set("Open", "1").ok, "enum number: an unscoped enum has its entries only");
     const std::pair<const char*, const char*> over[] = {{R"J({"lit":1})J", "enum"}, {R"J({"lit":9})J", "number"}, {R"J({"lit":"9"})J", "enum"}};
     for (auto& c : over) check(call("Over", c.first).ok && o.got == c.second, std::string("enum number and overloads: ") + c.first);
+
+    auto dto = [&]() { return run(e, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"set","assign":[{"target":{"path":["D"]},"value":{"object":[{"key":"Id","value":{"lit":7}},{"key":"N","value":{"lit":1}}]}}]}]})J", true); };
+    check(dto().ok && o.D && o.D->Id == 7 && o.D->N == 1, "identity: a literal sets that of a new object");
+    check(first_code(run(e, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"set","assign":[{"target":{"path":["D","Id"]},"value":{"lit":8}}]}]})J", true)) == "readonly-member", "identity: a path never does");
+    {
+        rql::Engine own(reg);
+        own.add_object_source("o", &o);
+        own.mutations().enabled = true;
+        rql::TypeAdapter chosen;
+        chosen.target = reg.descriptor<ArgDto>();
+        chosen.configure_members = [](rql::MemberTable& m) { m.identity("Id"); };
+        own.add_adapter(chosen);
+        auto r = run(own, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"set","assign":[{"target":{"path":["D"]},"value":{"object":[{"key":"Id","value":{"lit":7}}]}}]}]})J", true);
+        check(!r.ok && r.diagnostics[0].message.find("member 'Id' of ArgDto is read-only") != std::string::npos, "identity: the host's own is not set");
+    }
 
     auto cell = [&]() {
         auto r = run(e, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"select","fields":[{"name":"H","expr":{"path":["H"]}},{"name":"n","expr":{"op":"==","args":[{"path":["H"]},{"lit":null}]}}]}]})J");

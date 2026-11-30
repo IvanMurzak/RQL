@@ -619,7 +619,7 @@ std::optional<Value> construct(Exec& x, const Value& literal, const TypeDescript
         depth = 1;
         if (!m) {
             why = "no member '" + name + "' on " + concrete->name;
-        } else if (!view.member_writable(*m)) {
+        } else if (!(m->has_setter() && (m != view.id() || !view.host_identity()))) {  // a new object has no reference yet (spec §7)
             why = "member '" + m->name + "' of " + concrete->name + " is read-only";
         } else if (x.engine.mutations().can_write && !x.engine.mutations().can_write(*concrete, *m)) {
             throw RqlException("permission-denied",

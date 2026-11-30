@@ -1359,7 +1359,7 @@ function construct(model: TypeModel, literal: ObjectValue, ctor: Ctor, ti: TypeI
     if (key === '$type') continue;
     const m = ci.find(key, instance);
     if (m === undefined) return { ok: false, why: `no member '${key}' on ${ci.shortName}`, depth: 1 };
-    if (!m.canWrite || m.set === undefined) return { ok: false, why: `member '${m.name}' of ${ci.shortName} is read-only`, depth: 1 };
+    if (!m.inLiterals || m.set === undefined) return { ok: false, why: `member '${m.name}' of ${ci.shortName} is read-only`, depth: 1 };
     // Construction is a write: the host policy applies to every member assigned (spec §13).
     if (rules.policy !== undefined && !rules.policy(ci, m)) return { ok: false, why: `member '${m.name}' of ${ci.shortName} is denied by host policy`, code: 'permission-denied', depth: 1 };
     const co = coerce(model, value === undefined ? null : value, m.type, inner);

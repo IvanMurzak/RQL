@@ -363,6 +363,7 @@ std::unique_ptr<AdaptedType> build_adapted(TypeRegistry& registry, const TypeDes
                 if (m.name == n) return m.implicit() ? &m : nullptr;
             return nullptr;
         };
+        a->identity_chosen = !table.identity_name().empty();
         a->id = table.identity_name().empty() ? type.id_member_in(a->members) : by_name(table.identity_name());
         a->display = table.display_name().empty() ? type.display_member_in(a->members) : by_name(table.display_name());
     }

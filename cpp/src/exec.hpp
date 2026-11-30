@@ -52,6 +52,7 @@ struct AdaptedType {
     bool owns_members = false;                                              // members configured by an adapter
     std::vector<MemberDescriptor> members;                                  // valid when owns_members
     const MemberDescriptor* id = nullptr;                                   // valid when owns_members
+    bool identity_chosen = false;                                           // an adapter named the identity member
     const MemberDescriptor* display = nullptr;                              // valid when owns_members
     std::vector<MethodDescriptor> methods;                                  // valid when owns_members (host + adapter methods)
     bool writes_through = false;                                            // handle struct: no write-back (spec §13)
@@ -100,6 +101,8 @@ public:
     const MemberDescriptor* id() const { return a_ && a_->owns_members ? a_->id : t_->id_member(); }
     const MemberDescriptor* display() const { return a_ && a_->owns_members ? a_->display : t_->display_member(); }
     bool member_writable(const MemberDescriptor& m) const { return rql::member_writable(m, id()); }
+    /// The host says what identifies the type's objects or when they are alive.
+    bool host_identity() const { return a_ && (a_->identity_chosen || !with(Capability::StableId).empty() || !with(Capability::IsAlive).empty()); }
     /// Callable methods: host-registered plus adapter methods (spec §13), unsorted.
     const std::vector<MethodDescriptor>& methods() const { return a_ && a_->owns_members ? a_->methods : t_->methods; }
     const std::string& description() const { return a_ ? a_->description : t_->description; }

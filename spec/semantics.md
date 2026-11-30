@@ -567,8 +567,8 @@ conformance form.
   the host names one (e.g. `unity.find("Floor")`), otherwise a `where Name == "…"` query.
 * Object identity (for cycles, `distinct`, `==`) is reference identity in the owning runtime.
 * The identity member that backs `$ref` is always read-only to `set` (`readonly-member`). A literal builds a new object, which has
-  no reference yet: it may set the member where it could be written, except when an adapter chose it or gives the type's
-  identity (.NET; TypeScript and C++ refuse the key, feature matrix).
+  no reference yet: it may set the member where it could be written, except when an adapter chose it or the type has an
+  identity or liveness adapter.
 
 ## 8. Mutations
 

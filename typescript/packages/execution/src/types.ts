@@ -484,6 +484,8 @@ export interface MemberInit {
   readonly explicitOnly?: boolean;
   /** The getter returns a copy: writes into the value are assigned back through the setter (spec §13). */
   readonly copyOnRead?: boolean;
+  /** The identity of a plain object: a literal sets it on the new object it builds, a path never (spec §7). */
+  readonly literalOnly?: boolean;
   /** Validation of a coerced value while a mutation is planned; returns a rejection reason. */
   readonly validate?: ((target: object, value: unknown) => string | undefined) | undefined;
 }
@@ -531,6 +533,10 @@ export class MemberAccessor {
   get copyOnRead(): boolean {
     return this.init.copyOnRead ?? false;
   }
+  /** Whether an object literal may set it (spec §4.5). */
+  get inLiterals(): boolean {
+    return (this.canWrite || (this.init.literalOnly ?? false)) && this.set !== undefined;
+  }
   get explicitOnly(): boolean {
     return this.init.explicitOnly ?? false;
   }
@@ -548,7 +554,7 @@ export class MemberAccessor {
   }
 
   /** A copy with some properties changed (identity members, inheritance, adapters). */
-  with(changes: Partial<Pick<MemberInit, 'canWrite' | 'order' | 'owning' | 'explicitOnly' | 'description' | 'copyOnRead'>>): MemberAccessor {
+  with(changes: Partial<Pick<MemberInit, 'canWrite' | 'order' | 'owning' | 'explicitOnly' | 'description' | 'copyOnRead' | 'literalOnly'>>): MemberAccessor {
     return new MemberAccessor({ ...this.init, ...changes }, this.model);
   }
 
@@ -1106,7 +1112,9 @@ export class TypeModel {
     let idMember = pick(idSpec, inheritedId, (m) => m.name === 'Id' && ID_TYPES.has(unwrapNullable(m.type)));
     if (idMember !== undefined && idMember.canWrite) {
       // Stable identities never change through RQL (refs would silently break).
-      const ro = idMember.with({ canWrite: false });
+      // A literal builds a new object, which has no reference yet; the host's own objects have theirs from the host.
+      const host = table?.identityName !== undefined || adapters.some((a) => a.stableId !== undefined || a.isAlive !== undefined);
+      const ro = idMember.with({ canWrite: false, literalOnly: !host });
       members[members.indexOf(idMember)] = ro;
       idMember = ro;
     }

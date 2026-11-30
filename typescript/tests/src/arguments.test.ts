@@ -92,6 +92,28 @@ test('numbers of enums: what results show is taken, names stay checked', () => {
   }
 });
 
+class Dto {
+  Id = 0;
+  N = 0;
+}
+
+test('a literal sets the identity of a new object, unless the host gives it; a path never does', () => {
+  const holder = { D: new Dto() };
+  const types = new TypeModel().register(Dto, { members: [{ name: 'Id', type: t.int }, { name: 'N', type: t.int }] });
+  class Holder {
+    D = holder.D;
+  }
+  types.register(Holder, { members: [{ name: 'D', type: t.of(Dto) }] });
+  const h = new Holder();
+  const e = new RqlEngine({ types }).addSource('h', () => h);
+  e.mutations.enabled = true;
+  assert.ok(run(e, 'h | set D = {Id: 7, N: 1}').ok);
+  assert.deepEqual([h.D.Id, h.D.N], [7, 1]);
+  assert.equal(run(e, 'h | set D.Id = 8').diagnostics[0]?.code, 'readonly-member');
+  e.addAdapter({ target: Dto, members: (m) => void m.identity('Id') });
+  assert.ok(run(e, 'h | set D = {Id: 8}').diagnostics[0]!.message.includes("member 'Id' of Dto is read-only"));
+});
+
 test('a dead handle reads as null; other structs are never asked about', () => {
   const { e, o } = engine();
   assert.deepEqual(e.execute('o | select H a = (H == null) P').rows, [[null, true, { x: 1 }]]);
