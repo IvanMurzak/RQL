@@ -631,7 +631,9 @@ namespace Rql
         {
             double d => -d,
             long l => -l,
-            ulong u => -(double)u,
+            ulong u => -(System.Numerics.BigInteger)u,
+            decimal m => -m,
+            System.Numerics.BigInteger n => -n,
             _ => null,
         };
 

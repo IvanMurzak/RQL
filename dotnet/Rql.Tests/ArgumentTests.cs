@@ -162,6 +162,56 @@ namespace Rql.Tests
             Assert.True(Run(e, "o | set Nodes[1].N = 5").Ok);
         }
 
+        public class Money { public decimal D { get; set; } public decimal? Maybe { get; set; } public System.Numerics.BigInteger B { get; set; } public double F { get; set; } public Dictionary<decimal, int> ByAmount { get; } = new Dictionary<decimal, int> { [0.1234567890123456789m] = 5 }; [RqlCallable] public string Take(decimal d) => d.ToString(System.Globalization.CultureInfo.InvariantCulture); }
+
+        // Every digit of a literal reaches a decimal and a wide integer: alone, nested, as a key, in a plan, negative, in an argument.
+        [Theory]
+        [InlineData("0.1234567890123456789"), InlineData("79228162514264337593543950335"), InlineData("-79228162514264337593543950335"), InlineData("1234567890.123456789"), InlineData("-0.0000000000000000000000000001"), InlineData("12345678901234567890.12345678"), InlineData("18446744073709551616"), InlineData("-18446744073709551615"), InlineData("0.12345678901234567"), InlineData("1e-28"), InlineData("7.5"), InlineData("9007199254740993.5"), InlineData("7.9228162514264337593543950335e28")]
+        public void DecimalsKeepTheirDigits(string text)
+        {
+            var exact = decimal.Parse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture);
+            var o = new Money();
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            e.AddSource("o", () => o);
+            Assert.True(e.TryEvaluateValue(text, typeof(decimal), out var v, out var error), error);
+            Assert.Equal(exact, v);
+            Assert.True(e.TryEvaluateValue($"[{{D: {text}, Maybe: {text}}}]", typeof(List<Money>), out v, out error), error);
+            Assert.Equal((exact, exact), (((List<Money>)v!)[0].D, ((List<Money>)v)[0].Maybe));
+            Assert.True(e.TryEvaluateValue($"{{\"{text}\": 1}}", typeof(Dictionary<decimal, int>), out v, out error), error);
+            Assert.Equal(exact, ((Dictionary<decimal, int>)v!).Keys.Single());
+            // Shown and taken again: as a value and as a key.
+            Assert.True(e.TryEvaluateValue(Json(e.Present(exact).Value), typeof(decimal), out v, out error), error);
+            Assert.Equal(exact, v);
+            Assert.True(e.TryEvaluateValue(Json(e.Present(new Dictionary<decimal, int> { [exact] = 1 }).Items![0]), typeof(Dictionary<decimal, int>), out v, out error), error);
+            Assert.Equal(exact, ((Dictionary<decimal, int>)v!).Keys.Single());
+            var plan = PlanCodec.Deserialize(PlanCodec.Serialize(RqlParser.Parse($"o | set D = {text}, Maybe = {text}")));
+            Assert.True(e.Execute(plan, options: new QueryOptions { AllowMutation = true }).Ok);
+            Assert.Equal((exact, exact), (o.D, o.Maybe));
+            Assert.Equal(exact, decimal.Parse((string)Run(e, $"o | call Take({text})").Rows![0][2]!, System.Globalization.CultureInfo.InvariantCulture));
+            // As a number it is the double it always was.
+            Assert.True(Run(e, $"o | set F = {text}").Ok);
+            Assert.Equal(double.Parse(text, System.Globalization.CultureInfo.InvariantCulture), o.F);
+            Assert.Equal("1", Json(e.Execute($"o | where D == {text} | count").Value));
+            if (Math.Abs(exact) < 9007199254740992m) Assert.Equal("1", Json(e.Execute($"o | where F == {text} and F >= {text} and D == {text} | count").Value)); // else integers by their own value (§1.1)
+        }
+
+        [Fact]
+        public void WideIntegersKeepTheirDigitsInLiterals()
+        {
+            const string big = "123456789012345678901234567890123456789012345";
+            var e = new RqlEngine();
+            Assert.True(e.TryEvaluateValue($"[{{B: {big}}}, {{B: -{big}}}]", typeof(Money[]), out var v, out var error), error);
+            Assert.Equal((big, "-" + big), (((Money[])v!)[0].B.ToString(), ((Money[])v)[1].B.ToString()));
+            Assert.True(e.TryEvaluateValue($"[170141183460469231731687303715884105727, -170141183460469231731687303715884105728]", typeof(Int128[]), out v, out error), error);
+            Assert.Equal(new[] { Int128.MaxValue, Int128.MinValue }, v);
+            Assert.False(e.TryEvaluateValue(big, typeof(decimal), out _, out error));
+            Assert.Equal("out of range for decimal", error);
+            Assert.Equal("5", Json(e.TryEvaluateValue("{V: 0.1234567890123456789}", typeof(Holder2), out v, out _) && ((Holder2)v!).V is decimal ? System.Text.Json.Nodes.JsonValue.Create(5) : null));
+        }
+
+        public class Holder2 { public object? V { get; set; } }
+
         public struct Point { public int X { get; init; } public int Y { get; set; } }
         public readonly record struct Pair(int A, int B);
         public record Rec { public int X { get; init; } public Point P { get; init; } public Point Q { get; set; } [RqlReadOnly] public int R { get; init; } public int Id { get; init; } }

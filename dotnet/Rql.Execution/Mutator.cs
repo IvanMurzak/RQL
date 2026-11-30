@@ -1446,7 +1446,7 @@ namespace Rql.Execution
             catch (RqlException) { return false; }
         }
 
-        private static bool IsLiteral(object? v) => v is string || v is bool || v is double || v is ObjectValue || v is List<object?> || (v is long && V.Exact(v) != null);
+        private static bool IsLiteral(object? v) => v is string || v is bool || v is double || v is ObjectValue || v is List<object?> || v is decimal || ((v is long || v is ulong || v is BigInteger) && V.Exact(v) != null);
 
         /// <param name="conversion">The converter of the member the value is for; null: that of the target type, if any.</param>
         private static bool Convert(RqlKernel kernel, object? v, Type target, bool probe, object? outer, out object? result, out string why, out int depth, JsonConversion? conversion = null)
@@ -1566,7 +1566,7 @@ namespace Rql.Execution
                 if (integral && Math.Floor(d) != d) { why = "expected an integer"; return false; }
                 try
                 {
-                    result = code == TypeCode.Single ? float.IsInfinity((float)d) && !double.IsInfinity(d) ? throw new OverflowException() : (float)d : System.Convert.ChangeType(d, target, CultureInfo.InvariantCulture);
+                    result = code == TypeCode.Decimal && v is decimal ? v : code == TypeCode.Single ? float.IsInfinity((float)d) && !double.IsInfinity(d) ? throw new OverflowException() : (float)d : System.Convert.ChangeType(d, target, CultureInfo.InvariantCulture);
                     return true;
                 }
                 catch (OverflowException) { why = "out of range for " + TypeModel.FriendlyName(target); return false; }

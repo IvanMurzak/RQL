@@ -411,6 +411,7 @@ namespace Rql.Execution
                 if (V.TextExample(keyType) != null) return V.TryText(s, keyType, out result);
                 if (keyType.IsEnum && convert && model.Info(keyType).EntriesByText is { } entries && entries.TryGetValue(s, out result)) return true;
                 if (keyType.IsEnum && EnumNames.Resolve(keyType, s, model.AliasesOf(keyType), out result, out _) == EnumNames.Outcome.Found) return true;
+                if (keyType == typeof(decimal) && decimal.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var money)) { result = money; return true; }
                 if (V.IsNumericType(keyType) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var dv))
                 {
                     try { result = Convert.ChangeType(dv, keyType, CultureInfo.InvariantCulture); return true; } catch { return false; }
@@ -1127,10 +1128,18 @@ namespace Rql.Execution
             char c => c.ToString(),
             bool b => b ? "true" : "false",
             _ when V.Exact(v) is BigInteger exact => exact.ToString(CultureInfo.InvariantCulture),
+            decimal m when V.TryNumber(v, out var d) && !IsDouble(m, d) => m.ToString("G29", CultureInfo.InvariantCulture),
             _ when V.TryNumber(v, out var d) => V.FormatNumber(d),
             _ when V.ScalarText(v) is string text => text,
             _ => Convert.ToString(v, CultureInfo.InvariantCulture) ?? "",
         };
+
+        // Whether a decimal has no more digits than the double it computes as shows.
+        private static bool IsDouble(decimal m, double d)
+        {
+            try { return new decimal(d) == m; }
+            catch (OverflowException) { return false; }
+        }
 
         // ------------------------------------------------------------ calls
 

@@ -77,6 +77,8 @@ namespace Rql
                 case double d: WriteNumber(w, d); break;
                 case long l: w.WriteNumberValue(l); break;
                 case ulong u: w.WriteNumberValue(u); break;
+                case decimal m: w.WriteNumberValue(m); break;
+                case BigInteger n: w.WriteRawValue(n.ToString(CultureInfo.InvariantCulture)); break;
                 default: throw new ArgumentException("Unsupported literal type " + v.GetType());
             }
         }
@@ -240,6 +242,8 @@ namespace Rql
             double d => d.ToString("R", CultureInfo.InvariantCulture),
             long l => l.ToString(CultureInfo.InvariantCulture),
             ulong u => u.ToString(CultureInfo.InvariantCulture),
+            decimal m => m.ToString(CultureInfo.InvariantCulture),
+            BigInteger n => n.ToString(CultureInfo.InvariantCulture),
             _ => "null",
         };
 
@@ -323,15 +327,45 @@ namespace Rql
         }
 
         /// <summary>
-        /// The value of an integer literal that its double <paramref name="d"/> does not represent exactly (beyond 2^53, spec §12),
-        /// as long or ulong; null for every other number, which stays a double.
+        /// The value of a number literal written with more digits than a double is sure to hold (spec §12): an integer from 2^53 on as
+        /// long, ulong or BigInteger, a fraction of more than 15 digits as decimal (where that computes as the same double); null for every
+        /// other number, which stays a double.
         /// </summary>
-        public static object? ExactInteger(string text, double d)
+        public static object? ExactNumber(string text, double d)
         {
-            if (!(Math.Abs(d) >= 9007199254740992d)) return null;
-            if (!BigInteger.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) || n == new BigInteger(d)) return null;
-            if (n >= long.MinValue && n <= long.MaxValue) return (long)n;
-            return n > long.MaxValue && n <= ulong.MaxValue ? (object)(ulong)n : null;
+            if (Math.Abs(d) >= 9007199254740992d && BigInteger.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n))
+            {
+                if (n >= long.MinValue && n <= long.MaxValue) return (long)n;
+                return n > long.MaxValue && n <= ulong.MaxValue ? (object)(ulong)n : n;
+            }
+            if (Digits(text) <= 15 || !decimal.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var m)) return null;
+            return ToDouble(m) == d ? m : (object?)null;
+        }
+
+        /// <summary>The significant digits of a number's text (leading zeros not counted).</summary>
+        private static int Digits(string text)
+        {
+            int count = 0;
+            foreach (var c in text)
+            {
+                if (c == 'e' || c == 'E') break;
+                if (c >= '0' && c <= '9' && (count > 0 || c != '0')) count++;
+            }
+            return count;
+        }
+
+        /// <summary>The nearest double of a decimal; the runtime's own conversion is not always the nearest.</summary>
+        public static double ToDouble(decimal m)
+        {
+            // The nearest while the digits have a double of their own: one division of exact numbers.
+#if NET6_0_OR_GREATER
+            Span<int> bits = stackalloc int[4];
+            decimal.GetBits(m, bits);
+#else
+            var bits = decimal.GetBits(m);
+#endif
+            if (bits[2] == 0 && (uint)bits[1] < 1 << 21 && ((bits[3] >> 16) & 0xFF) <= 22) return (double)m;
+            return double.Parse(m.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
         }
 
         private static object? ReadLiteral(JsonElement v, string ctx)
@@ -345,7 +379,7 @@ namespace Rql
                 {
                     var d = v.GetDouble();
                     if (double.IsInfinity(d) || double.IsNaN(d)) throw Invalid($"{ctx} number is out of range");
-                    return ExactInteger(v.GetRawText(), d) ?? d;
+                    return ExactNumber(v.GetRawText(), d) ?? d;
                 }
                 case JsonValueKind.String: return v.GetString();
                 default: throw Invalid($"{ctx} must be a scalar literal");

@@ -104,7 +104,7 @@ namespace Rql.Execution
                 case int x: d = x; return true;
                 case float x: d = x; single = true; return true;
                 case long x: d = x; return true;
-                case decimal x: d = (double)x; return true;
+                case decimal x: d = PlanCodec.ToDouble(x); return true;
                 case short x: d = x; return true;
                 case byte x: d = x; return true;
                 case uint x: d = x; return true;
@@ -120,7 +120,7 @@ namespace Rql.Execution
         {
             switch (v)
             {
-                case BigInteger x: d = (double)x; return true;
+                case BigInteger x: d = ToDouble(x); return true;
 #if NET7_0_OR_GREATER
                 // Like a float (Widen): the double of its shortest decimal.
                 case Half x: d = Half.IsFinite(x) ? double.Parse(x.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture) : (double)x; return true;
@@ -244,11 +244,15 @@ namespace Rql.Execution
                 case TypeCode.Int64: return (long)v;
                 case TypeCode.UInt64: return (ulong)v;
                 case TypeCode.Decimal: return (decimal)v;
-                case TypeCode.Double: return Finite((double)v);
-                case TypeCode.Single: return (float)Finite((float)(double)v);
+                case TypeCode.Double: return Finite(ToDouble(v));
+                case TypeCode.Single: return (float)Finite((float)ToDouble(v));
                 default: return Convert.ChangeType((long)v, t, CultureInfo.InvariantCulture);
             }
         }
+
+        /// <summary>The nearest double; the runtime's own conversion cuts digits off.</summary>
+        private static double ToDouble(BigInteger v) =>
+            v >= long.MinValue && v <= long.MaxValue ? (double)(long)v : double.Parse(v.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
 
         private static double Finite(double d) => double.IsInfinity(d) ? throw new OverflowException() : d;
 
