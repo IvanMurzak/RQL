@@ -616,7 +616,7 @@ namespace Rql.Execution
                     }
                     var more = rest > 0 ? rest.ToString(CultureInfo.InvariantCulture) : null;
                     if (more != null) obj["…"] = Charged(JsonValue.Create("+" + more));
-                    return cutMaps ? Long(obj, obj.Count, more) : obj;
+                    return cutMaps ? Long(obj, more != null ? obj.Count - 1 : obj.Count, more) : obj;
                 }
                 case JsonValueKind.Array:
                 {
@@ -698,8 +698,22 @@ namespace Rql.Execution
             if (info.IsContent && Content.TextOf(key, _x.MaxOutputBytes) is string text) return text;
             if (info.IsObject && !info.IsReflection)
                 return info.HasHostIdentity || info.IdMember != null || key.GetType().GetMethod("ToString", Type.EmptyTypes)?.DeclaringType == typeof(object) ? _x.Engine.RefOf(key) : Compiler.ToText(key);
-            if (info.IsStruct && info.ImplicitMembers.Count > 0) return Encode(key, 1)!.ToJsonString(KeyJson);
+            if (info.IsStruct && info.ImplicitMembers.Count > 0 && (_keys ??= new Encoder(_x, RqlEngine.MaxPresentLevels)).WholeKey(key) is string json) return json;
             return Compiler.ToText(key);
+        }
+
+        /// <summary>Encodes keys: each whole, whatever the result around it has room for, so a key always has the same text.</summary>
+        private Encoder? _keys;
+
+        // Null: longer than a whole result.
+        private string? WholeKey(object key)
+        {
+            _size = _itemStart = _json = 0;
+            _values = _whole = 0;
+            _full = true;
+            _cuts.Clear();
+            var json = Encode(key, 1);
+            return _full ? json!.ToJsonString(KeyJson) : null;
         }
 
         // Keys are read, not embedded in HTML.

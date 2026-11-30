@@ -132,12 +132,15 @@ namespace Rql.Execution
             return double.Parse(m.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
         }
 
+        private static double ToDouble(BigInteger v) =>
+            v >= long.MinValue && v <= long.MaxValue ? (double)(long)v : double.Parse(v.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
+
         /// <summary>The numeric types without a type code of their own.</summary>
         private static bool TryWide(object? v, out double d)
         {
             switch (v)
             {
-                case BigInteger x: d = (double)x; return true;
+                case BigInteger x: d = ToDouble(x); return true;
 #if NET7_0_OR_GREATER
                 // Like a float (Widen): the double of its shortest decimal.
                 case Half x: d = Half.IsFinite(x) ? double.Parse(x.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture) : (double)x; return true;
@@ -161,7 +164,7 @@ namespace Rql.Execution
                 case ulong x when x > max: return x;
                 case decimal x when (x > max || x < -max) && decimal.Truncate(x) == x: return new BigInteger(x);
                 case BigInteger x when BigInteger.Abs(x) > max: return x;
-                case double x when Math.Abs(x) >= MaxExactInteger && PlanCodec.DigitsOf(v) is string digits && BigInteger.TryParse(digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var n): return n;
+                case double x when Math.Abs(x) >= MaxExactInteger && PlanCodec.DigitsOf(v) is string digits && BigInteger.TryParse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n): return n; // not "1.5E+20", a double's own text
 #if NET7_0_OR_GREATER
                 case Int128 x when x > max || x < -max: return x;
                 case UInt128 x when x > max: return x;
@@ -272,8 +275,8 @@ namespace Rql.Execution
                 case TypeCode.Int64: return (long)v;
                 case TypeCode.UInt64: return (ulong)v;
                 case TypeCode.Decimal: return (decimal)v;
-                case TypeCode.Double: return Finite((double)v);
-                case TypeCode.Single: return (float)Finite((float)(double)v);
+                case TypeCode.Double: return Finite(ToDouble(v));
+                case TypeCode.Single: return (float)Finite((float)ToDouble(v));
                 default: return Convert.ChangeType((long)v, t, CultureInfo.InvariantCulture);
             }
         }
@@ -282,6 +285,19 @@ namespace Rql.Execution
 
         /// <summary>Equality of two values of one scalar type: URIs by their text, since theirs ignores the fragment.</summary>
         public static bool ScalarEquals(object a, object b) => a is Uri u ? b is Uri w && u.OriginalString == w.OriginalString : a.Equals(b);
+
+        /// <summary>The type's own equality, which is host code; false when it throws.</summary>
+        public static bool OwnEquals(object a, object b)
+        {
+            try { return a.Equals(b); }
+            catch (Exception ex) when (Host(ex)) { return false; }
+        }
+
+        public static int OwnHash(object v)
+        {
+            try { return v.GetHashCode(); }
+            catch (Exception ex) when (Host(ex)) { return 7; }
+        }
 
         public static int ScalarHash(object v) => v is Uri u ? u.OriginalString.GetHashCode() : v.GetHashCode();
 

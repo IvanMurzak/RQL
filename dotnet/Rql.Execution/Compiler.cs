@@ -645,7 +645,8 @@ namespace Rql.Execution
         private static bool? Equal(TypeModel? model, RqlKernel? kernel, object? a, object? b, int depth = 0)
         {
             var r = EqualCore(model, kernel, a, b, depth);
-            return r == null && (Content.IsJsonValue(a) || Content.IsJsonValue(b)) ? JsonEqual(model, kernel, a, b, depth) : r;
+            // Also against null: JSON has one of its own.
+            return (r == null || a == null || b == null) && (Content.IsJsonValue(a) || Content.IsJsonValue(b)) ? JsonEqual(model, kernel, a, b, depth) : r;
         }
 
         // JSON by its content (spec §6): a text, number or bool as that, objects and lists as JSON.
@@ -690,7 +691,7 @@ namespace Rql.Execution
                 return info != null && info.IsStruct ? StructEqual(model!, kernel, info, a, b, depth) : null;
             }
             if (la || lb || TypeModel.Get(ta).IsMap || TypeModel.Get(tb).IsMap) return null;
-            return ReferenceEquals(a, b) || (ta == tb && model?.Info(ta).WriteConversion != null && a.Equals(b)); // its members say nothing (§13)
+            return ReferenceEquals(a, b) || (ta == tb && model?.Info(ta).WriteConversion != null && V.OwnEquals(a, b)); // its members say nothing (§13)
         }
 
         /// <summary>A text scalar equals the text that stands for its value (spec §4.1); unknown for other values.</summary>

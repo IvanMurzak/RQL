@@ -240,7 +240,7 @@ namespace Rql.Execution
                         throw new RqlException("coercion-failed", $"value for '{label}' on {itemRef} is missing");
                     if (nv is RqlError err)
                         throw new RqlException(err.Code == "stale-ref" ? "stale-ref" : "coercion-failed", $"value for '{label}' on {itemRef} failed: {err.Detail ?? err.Code}");
-                    var slot = Resolve(root, segments, out var container, out var owner, out var owners);
+                    var slot = Resolve(root, segments, out var container, out var owner, out var owners, out var bound);
                     if (holder != null)
                     {
                         if (ReferenceEquals(owner, root)) owner = holder;
@@ -255,7 +255,7 @@ namespace Rql.Execution
                     var stored = slot.CanRead ? SafeGet(slot, container, label, stored: true) : null;
                     writes.Add(new PlannedWrite
                     {
-                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = segments, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced,
+                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = bound, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced,
                         Owner = owner, Owners = owners,
                     });
                 }
@@ -425,6 +425,7 @@ namespace Rql.Execution
             private readonly object _key;
             private readonly Type _value;
             public MapSlot(object key, Type value) { _key = key; _value = value; }
+            public object Key => _key;
             public override Type Type => _value;
             public override object? Get(object container) => ((IDictionary)container).Contains(_key) ? ((IDictionary)container)[_key] : Missing.Value;
             // Virtual maps only take writes to existing entries: a new key could not be removed again on rollback.
@@ -496,7 +497,7 @@ namespace Rql.Execution
             return new MemberSlot(container.GetType(), m);
         }
 
-        private Slot Resolve(object root, IReadOnlyList<Segment> segs, out object container, out object owner, out IReadOnlyList<object> owners)
+        private Slot Resolve(object root, IReadOnlyList<Segment> segs, out object container, out object owner, out IReadOnlyList<object> owners, out IReadOnlyList<Segment> bound)
         {
             string label = Label(segs);
             object cur = root;
@@ -532,6 +533,8 @@ namespace Rql.Execution
                     enclosing.Add(root);
                     owner = enclosing[0];
                     owners = enclosing;
+                    // A key that had to be made is made once: writing, reading back and restoring mean the same one.
+                    bound = segs.Select((s, k) => (k < chain.Count ? chain[k].slot : slot) is MapSlot m ? Segment.ForKey(m.Key) : s).ToList();
                     return slot;
                 }
                 if (!slot.CanRead)
@@ -1414,7 +1417,7 @@ namespace Rql.Execution
             if (Compiler.TryCoerceKey(key, info.KeyType, out result, x.Types))
             {
                 // A time given with its offset is the same instant as a key in UTC.
-                if (result is DateTime { Kind: DateTimeKind.Local } local && map is IDictionary d && !d.Contains(local)) result = local.ToUniversalTime();
+                if (result is DateTime { Kind: DateTimeKind.Local } local && !Holds(map, info, local)) result = local.ToUniversalTime();
                 return true;
             }
             result = null;
@@ -1422,9 +1425,10 @@ namespace Rql.Execution
             var type = Nullable.GetUnderlyingType(info.KeyType!) ?? info.KeyType!;
             var ki = x.Types.Info(type);
             if (ki.ReadConversion != null) return false; // its converter decided
-            if (TryReference(x, text, ki, out result)) return true;
-            if (ki.CoerceAdapters.Length > 0 && Convert(x.Types.ReadKernel, text, type, probe: false, null, out result, out _, out _)) return true;
-            result = null;
+            // What the text means, if the map has it; else the key that is shown as it (a shortened display); else a new key.
+            bool meant = TryReference(x, text, ki, out result)
+                || (ki.CoerceAdapters.Length > 0 && Convert(x.Types.ReadKernel, text, type, probe: false, null, out result, out _, out _) && result != null);
+            if (meant && Holds(map, info, result!)) return true;
             var encoder = new Encoder(x);
             foreach (MapEntry e in V.EnumerateMap(map, info)!)
             {
@@ -1433,8 +1437,12 @@ namespace Rql.Execution
                 result = e.Key;
                 return true;
             }
-            return false;
+            if (!meant) result = null;
+            return meant;
         }
+
+        private static bool Holds(object map, TypeInfo info, object key) =>
+            map is IDictionary d ? d.Contains(key) : V.EnumerateMap(map, info).Any(e => key.Equals(((MapEntry)e!).Key));
 
         private static bool TryReference(Exec x, string text, TypeInfo type, out object? result)
         {
@@ -1504,8 +1512,10 @@ namespace Rql.Execution
                 result = m;
                 return true;
             }
-            if (target == typeof(double) || target == typeof(float) || V.IsHalf(target) || !BigInteger.TryParse(digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var n)) return null;
-            return Integer(n, target, out result, out why);
+            if (target == typeof(double) || target == typeof(float) || V.IsHalf(target)) return null;
+            if (BigInteger.TryParse(digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var n)) return Integer(n, target, out result, out why);
+            why = "expected an integer";
+            return false;
         }
 
         /// <summary>Stands for the object a probed literal would build (nothing is constructed), so its nested values have an outer.</summary>

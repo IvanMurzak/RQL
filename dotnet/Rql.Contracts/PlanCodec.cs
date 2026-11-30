@@ -337,8 +337,16 @@ namespace Rql
                 if (n >= long.MinValue && n <= long.MaxValue) return (long)n;
                 if (n > long.MaxValue && n <= ulong.MaxValue) return (ulong)n;
             }
-            Written.Add(value, digits);
+            Written.Add(value, Plain(digits));
             return value;
+        }
+
+        // "-00.5" as JSON writes it: "-0.5".
+        private static string Plain(string digits)
+        {
+            int start = digits[0] == '-' ? 1 : 0, zeros = 0;
+            while (start + zeros + 1 < digits.Length && digits[start + zeros] == '0' && char.IsDigit(digits[start + zeros + 1])) zeros++;
+            return zeros == 0 ? digits : digits.Remove(start, zeros);
         }
 
         // By the boxed literal itself: wherever it is handed on, to a list, an argument or a member, it is the same object.

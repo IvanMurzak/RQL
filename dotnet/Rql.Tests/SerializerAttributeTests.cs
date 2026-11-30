@@ -409,6 +409,12 @@ namespace Rql.Tests
             public override Coded Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => reader.TokenType == JsonTokenType.Number && reader.GetInt32() is var n && n % 20 == 0 ? (Coded)(n / 20) : throw new JsonException("?");
             public override void Write(Utf8JsonWriter writer, Coded value, JsonSerializerOptions options) => writer.WriteNumberValue((int)value * 20);
         }
+        [JsonConverter(typeof(ThrowerConverter))] public class Thrower { public override bool Equals(object? o) => throw new InvalidOperationException(); public override int GetHashCode() => throw new InvalidOperationException(); }
+        public class ThrowerConverter : JsonConverter<Thrower>
+        {
+            public override Thrower Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => new Thrower();
+            public override void Write(Utf8JsonWriter writer, Thrower value, JsonSerializerOptions options) => writer.WriteStringValue("t");
+        }
         public class OptInt : JsonConverter<int?>
         {
             public override int? Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => reader.TokenType == JsonTokenType.String ? null : reader.GetInt32();
@@ -430,6 +436,8 @@ namespace Rql.Tests
             public Rec R2 { get; } = new Rec(1);
             public JsonElement JA { get; } = JsonDocument.Parse("[1,2,2]").RootElement;
             public List<JsonElement> Js { get; } = JsonDocument.Parse("[2,1,2]").RootElement.EnumerateArray().ToList();
+            public List<JsonElement> Mixed { get; } = JsonDocument.Parse("[10,9,null,\"1x\",2]").RootElement.EnumerateArray().ToList();
+            public List<Thrower> Throwing { get; } = new List<Thrower> { new Thrower(), new Thrower() };
             public JsonElement JO { get; } = JsonDocument.Parse("{\"a\":1,\"t\":\"x\"}").RootElement;
             public JsonElement JP { get; } = JsonDocument.Parse("{\"t\": \"x\", \"a\": 1}").RootElement;
             public Dictionary<DateTime, int> At { get; } = new Dictionary<DateTime, int> { [new DateTime(2020, 1, 1, 22, 0, 0, DateTimeKind.Utc)] = 9 };
@@ -451,6 +459,11 @@ namespace Rql.Tests
             Assert.Equal("2 1", string.Join(" ", e.Execute("o | get Js | distinct").Items!.Select(Shown.Json)));
             Assert.Equal("2", Shown.Json(e.Execute("o | get Js | where $ == 2 and $ > 1 | count").Value));
             Assert.Equal("1 2 2", string.Join(" ", e.Execute("o | get Js | sort $").Items!.Select(Shown.Json)));
+            Assert.Equal("10 9 null \"1x\" 2", string.Join(" ", e.Execute("o | get Mixed | distinct").Items!.Select(Shown.Json)));
+            Assert.Equal("2 9 10 \"1x\" null", string.Join(" ", e.Execute("o | get Mixed | sort $").Items!.Select(Shown.Json)));
+            Assert.Equal("1", Shown.Json(e.Execute("o | get Mixed | where $ == null | count").Value));
+            foreach (var q in new[] { "o | get Throwing | distinct", "o | where Throwing[0] == Throwing[1]", "o | get Throwing | group-by $" }) Assert.True(e.Execute(q).Ok, q);
+            Assert.Equal("{\"J\":{" + string.Join(",", Enumerable.Range(0, 20).Select(i => $"\"k{i}\":{i}")) + ",\"…\":\"+2980\"}}", Shown.Json(e.Present(new { J = JsonSerializer.SerializeToElement(Enumerable.Range(0, 3000).ToDictionary(i => "k" + i)) }).Items![0]));
             Assert.Equal("{\"A\":null}", Read("{A: \"\"}", typeof(Opt)).value);
         }
 

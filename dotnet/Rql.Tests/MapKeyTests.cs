@@ -21,7 +21,7 @@ namespace Rql.Tests
         public class Node { public string Guid = ""; public string Name { get; set; } = ""; }
         public class Plain { public int N { get; set; } }
         public record Named(string Text) { public override string ToString() => "named " + Text; }
-        public class Owner { public IDictionary? M { get; set; } public int Hits { get; set; } }
+        public class Owner { public IDictionary? M { get; set; } public int Hits { get; set; } public int Fails { get => 0; set => throw new InvalidOperationException("no"); } }
 
         private sealed class NodeAdapter : RqlTypeAdapter<Node>
         {
@@ -107,6 +107,37 @@ namespace Rql.Tests
 
         public class Built { public static int Made; public Built() { Made++; } public string? N { get; set; } }
         private sealed class Listed : RqlTypeAdapter<HostText> { protected override JsonNode? Encode(HostText v, EncodeContext c) => new JsonArray(v.N, v.N); }
+
+        public struct Deep { public Nested B { get; set; } public Inner C { get; set; } }
+        public struct Inner { public Innermost D { get; set; } }
+        public struct Innermost { public int X { get; set; } public int[]? Many { get; set; } }
+
+        // A key has the same text in any result and for a path: whole, however deep, long or far down the map; a displayed text finds the
+        // key it displays; a key made for a path is one key.
+        [Fact]
+        public void KeysAreWhole()
+        {
+            var o = new Owner();
+            var e = Engine(o);
+            QueryResult Set(string q) => e.Execute("o | set " + q, options: new QueryOptions { AllowMutation = true });
+            string Text(object key) => JsonValue.Create(e.Present(new Dictionary<object, int> { [key] = 1 }).Items![0]!.AsObject().Single().Key)!.ToJsonString();
+            var deep = Enumerable.Range(0, 3).Select(i => new Deep { C = new Inner { D = new Innermost { X = i, Many = Enumerable.Range(0, 30).ToArray() } } }).ToList();
+            o.M = deep.ToDictionary(k => k, k => k.C.D.X);
+            foreach (var k in deep) Assert.Equal(k.C.D.X.ToString(), Json(e.Execute($"o | select M[{Text(k)}]").Rows![0][0]));
+            Assert.Equal("null", Json(e.Execute("o | select M[\"{\\\"B\\\":{\\\"At\\\":\\\"…\\\"}}\"]").Rows![0][0]));
+            o.M = Enumerable.Range(0, 101_000).ToDictionary(i => new Cell { X = i }, i => i);
+            Assert.Equal("100500", Json(e.Execute($"o | select M[{Text(new Cell { X = 100_500 })}]").Rows![0][0]));
+            o.M = new Dictionary<Vector3, int> { [new Vector3(1 / 3f, 0, 0)] = 5 };
+            Assert.Equal("5", Json(e.Execute("o | select M[\"(0.333333, 0, 0)\"]").Rows![0][0]));
+            Assert.True(Set("M[\"(0.333333, 0, 0)\"] = 9").Ok);
+            Assert.Single(o.M);
+            o.M = new Dictionary<Built, int>();
+            Assert.False(Set("M[\"{\\\"N\\\":\\\"a\\\"}\"] = 5, Hits = null").Ok);
+            Assert.True(Set("M[\"{\\\"N\\\":\\\"a\\\"}\"] = 5").Ok);
+            Assert.Equal((1, 5), (o.M.Count, o.M.Values.Cast<int>().Single()));
+            Assert.Contains("rolled back", Set("M[\"{\\\"N\\\":\\\"b\\\"}\"] = 5, Fails = 1").Diagnostics[0].Message);
+            Assert.Single(o.M);
+        }
 
         // A path builds nothing and asks no policy; keys an adapter encodes as a list stay apart; $path is the path.
         [Fact]

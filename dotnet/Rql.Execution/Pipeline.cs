@@ -1162,6 +1162,9 @@ namespace Rql.Execution
 
         private int CompareOne(object? a, object? b, bool desc)
         {
+            // JSON by its content (spec §6).
+            if (Content.TryPlain(a, out var pa)) a = pa;
+            if (Content.TryPlain(b, out var pb)) b = pb;
             int ra = Rank(a), rb = Rank(b);
             if (ra == 9 || rb == 9) return ra.CompareTo(rb); // nulls last in both directions
             if (ra != rb) return desc ? rb.CompareTo(ra) : ra.CompareTo(rb);
@@ -1187,13 +1190,13 @@ namespace Rql.Execution
 
         private bool Equals(object? a, object? b, int depth)
         {
-            if (a == null || b == null) return a == null && b == null;
             if (Content.IsJsonValue(a) || Content.IsJsonValue(b))
             {
                 bool pa = Content.TryPlain(a, out var x), pb = Content.TryPlain(b, out var y);
                 if (pa || pb) return Equals(pa ? x : a, pb ? y : b, depth);
-                return Content.IsJsonValue(a) && Content.IsJsonValue(b) && Content.Same(a, b) == true;
+                return Content.IsJsonValue(a) && Content.IsJsonValue(b) && Content.Same(a!, b!) == true;
             }
+            if (a == null || b == null) return a == null && b == null;
             if (V.TryNumber(a, out var da) && V.TryNumber(b, out var db)) return da.Equals(db) && V.ExactOrder(a, b, da) == 0; // NaN groups with NaN
             if (a is Enum && b is Enum) return a.Equals(b);
             if (V.IsString(a) && V.IsString(b)) return V.AsString(a) == V.AsString(b);
@@ -1222,7 +1225,7 @@ namespace Rql.Execution
             }
             if (ReferenceEquals(a, b)) return true;
             if (a.GetType() != b.GetType()) return false;
-            return TypeModel.IsScalarType(a.GetType()) ? V.ScalarEquals(a, b) : _model.Info(a.GetType()).WriteConversion != null && a.Equals(b); // Uri, Version
+            return TypeModel.IsScalarType(a.GetType()) ? V.ScalarEquals(a, b) : _model.Info(a.GetType()).WriteConversion != null && V.OwnEquals(a, b); // Uri, Version
         }
 
         /// <summary>Struct levels a key looks into: the struct and two nested levels (spec §5 "Struct keys"), like encoding.</summary>
@@ -1321,7 +1324,7 @@ namespace Rql.Execution
                 return h;
             }
             return TypeModel.IsScalarType(o.GetType()) ? V.ScalarHash(o)
-                : _model.Info(o.GetType()).WriteConversion != null ? o.GetHashCode() : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
+                : _model.Info(o.GetType()).WriteConversion != null ? V.OwnHash(o) : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
         }
     }
 

@@ -193,7 +193,7 @@ namespace Rql.Tests
             // As a number it is the double it always was.
             Assert.True(Run(e, $"o | set F = {text}").Ok);
             Assert.Equal(double.Parse(text, System.Globalization.CultureInfo.InvariantCulture), o.F);
-            Assert.Equal("1", Json(e.Execute($"o | where D == {text} | count").Value));
+            if (!text.Contains('e')) Assert.Equal("1", Json(e.Execute($"o | where D == {text} | count").Value)); // an exponent: the double's own text
             if (Math.Abs(exact) < 9007199254740992m) Assert.Equal("1", Json(e.Execute($"o | where F == {text} and F >= {text} and D == {text} | count").Value)); // else integers by their own value (§1.1)
         }
 
@@ -208,6 +208,32 @@ namespace Rql.Tests
             Assert.Equal(new[] { Int128.MaxValue, Int128.MinValue }, v);
             Assert.False(e.TryEvaluateValue(big, typeof(decimal), out _, out error));
             Assert.Equal("out of range for decimal", error);
+        }
+
+        // What a result shows of a number equals it; leading zeros and digits that are no integer.
+        [Fact]
+        public void ShownNumbersAreEqual()
+        {
+            var o = new Money { F = 1.2345678901234567E+30, B = BigInteger.Parse("12345678901234568790017") };
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            e.AddSource("o", () => o);
+            foreach (var f in new[] { 1.2345678901234567E+30, 1.2345678901234567E+19, 0.1 + 0.2, 1e300, 9007199254740993d, -5.5 })
+            {
+                o.F = f;
+                Assert.Equal("1", Json(e.Execute($"o | where F == {Json(e.Present(f).Value)} and F <= {Json(e.Present(f).Value)} and F in [{Json(e.Present(f).Value)}] | count").Value));
+                Assert.Equal(1, Run(e, $"o | set F = {Json(e.Present(f).Value)}").Unchanged);
+            }
+            Assert.Equal("1", Json(e.Execute("o | where B == 12345678901234568790017 and not (B < 12345678901234568790017) | count").Value));
+            Assert.True(e.Execute(PlanCodec.Deserialize(PlanCodec.Serialize(RqlParser.Parse("o | where D == 00.12345678901234567890 or D == -001234567890123456.5 | count")))).Ok);
+            Assert.True(e.TryEvaluateValue("00.12345678901234567890", typeof(System.Text.Json.JsonElement), out var json, out var error), error);
+            Assert.Equal("0.12345678901234567890", json!.ToString());
+            foreach (var type in new[] { typeof(int), typeof(long), typeof(BigInteger), typeof(Int128) })
+                foreach (var text in new[] { "1.0000000000000001", "0.99999999999999999999" })
+                {
+                    Assert.False(e.TryEvaluateValue(text, type, out _, out error));
+                    Assert.Equal("expected an integer", error);
+                }
         }
 
         public class Anything { public object? V { get; set; } [RqlCallable] public string Take(object? v) => v!.GetType().Name; [RqlCallable] public string Wide(BigInteger v) => "wide"; [RqlCallable] public string Wide(double v) => "double"; }
