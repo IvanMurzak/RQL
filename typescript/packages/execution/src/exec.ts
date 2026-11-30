@@ -47,6 +47,8 @@ export class MemberSite {
   rowColumns: readonly string[] | undefined;
   /** The rows that lacked the member were group-by rows (hint: aggregate their items). */
   groupRows = false;
+  /** A write-only member was named (spec §3): its reads are errors. */
+  writeOnly = false;
   cachedInfo: TypeInfo | undefined;
   cachedMember: MemberAccessor | undefined;
 
@@ -176,12 +178,12 @@ export class Exec {
   private warned: Set<string> | undefined;
 
   /** Adds a warning once per `key` (default: code + message), however often it recurs. */
-  warnOnce(code: Diagnostic['code'], message: string, key?: string): void {
+  warnOnce(code: Diagnostic['code'], message: string, key?: string, at?: TextSpan): void {
     this.warned ??= new Set<string>();
     const k = key ?? code + '\n' + message;
     if (this.warned.has(k)) return;
     this.warned.add(k);
-    this.warn(code, message);
+    this.diagnostics.push(diagnostic('warning', code, message, undefined, at));
   }
 
   visit(): void {
@@ -197,10 +199,33 @@ export class Exec {
     if ((this.visited & 1023) === 0) this.checkTime();
   }
 
+  private readDeadline: number | undefined;
+
+  /** Output is not evaluation: what is read for it gets a time allowance of its own, once. */
+  beginOutput(): void {
+    this.readDeadline ??= this.elapsedMs + this.timeoutMs;
+  }
+
+  /** Whether the time for reading collections is up (the query's, or the output's once it began). */
+  get readTimeUp(): boolean {
+    return this.elapsedMs > (this.readDeadline ?? this.timeoutMs);
+  }
+
+  checkReadTime(): void {
+    if (this.readTimeUp) throw this.timedOut();
+  }
+
+  private timedOut(): RqlError {
+    return new RqlError('timeout', `query exceeded ${this.timeoutMs} ms`, undefined, 'narrow the query' + (this.budgetsAdjustable ? ' or raise budgets.timeoutMs' : ''));
+  }
+
+  /** A collection that was read without being named failed: counted like a getter that threw. */
+  readThrew(e: RqlError): void {
+    if (this.getterErrors++ === 0) this.firstGetterError = e.message;
+  }
+
   checkTime(): void {
-    if (this.elapsedMs > this.timeoutMs) {
-      throw new RqlError('timeout', `query exceeded ${this.timeoutMs} ms`, undefined, 'narrow the query' + (this.budgetsAdjustable ? ' or raise budgets.timeoutMs' : ''));
-    }
+    if (this.elapsedMs > this.timeoutMs) throw this.timedOut();
   }
 
   get budgetsAdjustable(): boolean {

@@ -325,6 +325,23 @@ namespace Rql.Execution
         public MemberTable Add(string name, Type type, Func<object, object?> get, Action<object, object?>? set = null,
             Func<object, object?, string?>? validate = null, string? description = null, bool owning = false)
         {
+            if (get == null) throw new ArgumentNullException(nameof(get));
+            return AddMember(name, type, get, set, validate, description, owning);
+        }
+
+        /// <summary>
+        /// Add (or replace) a virtual member that can be set and is never read (spec §3 "Write-only members"), e.g. a password or a
+        /// command slot. A failed change cannot restore it: it is written after every readable member (spec §8).
+        /// </summary>
+        public MemberTable AddWriteOnly(string name, Type type, Action<object, object?> set, Func<object, object?, string?>? validate = null, string? description = null)
+        {
+            if (set == null) throw new ArgumentNullException(nameof(set));
+            return AddMember(name, type, null, set, validate, description, owning: false);
+        }
+
+        private MemberTable AddMember(string name, Type type, Func<object, object?>? get, Action<object, object?>? set,
+            Func<object, object?, string?>? validate, string? description, bool owning)
+        {
             if (string.IsNullOrEmpty(name)) throw new ArgumentException("member name required", nameof(name));
             if (set != null && _type.IsValueType && !IsWritesThrough)
                 throw new ArgumentException($"virtual setters on value type {_type.Name} would write to a copy; expose a writable field or property instead (or mark the type WritesThrough if it is a handle)");
@@ -452,6 +469,15 @@ namespace Rql.Execution
             Action<object, object?>? s = set == null ? null : (o, v) => set((T)o, (TValue)v!);
             Func<object, object?, string?>? val = validate == null ? null : (o, v) => validate((T)o, (TValue)v!);
             Untyped.Add(name, typeof(TValue), o => get((T)o), s, val, description, owning);
+            return this;
+        }
+
+        /// <summary>A virtual member that can be set and is never read (<see cref="MemberTable.AddWriteOnly"/>).</summary>
+        public MemberTable<T> AddWriteOnly<TValue>(string name, Action<T, TValue> set, Func<T, TValue, string?>? validate = null, string? description = null)
+        {
+            if (set == null) throw new ArgumentNullException(nameof(set));
+            Untyped.AddWriteOnly(name, typeof(TValue), (o, v) => set((T)o, (TValue)v!),
+                validate == null ? null : (o, v) => validate((T)o, (TValue)v!), description);
             return this;
         }
 

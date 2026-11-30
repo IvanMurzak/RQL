@@ -71,7 +71,7 @@ namespace Rql.Execution
             for (var t = owner.Type; t != null && t != typeof(object); t = t.BaseType)
                 foreach (var m in t.GetMember(name, MemberTypes.Field | MemberTypes.Property, flags))
                 {
-                    bool shown = m is FieldInfo f ? f.IsPublic : ((PropertyInfo)m).GetMethod is MethodInfo get && get.IsPublic;
+                    bool shown = m is FieldInfo f ? f.IsPublic : ((PropertyInfo)m).GetAccessors().Length > 0;
                     if (shown ? !owner.ByName.ContainsKey(m.Name) : m.IsDefined(typeof(RqlIgnoreAttribute)) || m.IsDefined(typeof(RqlReadOnlyAttribute))) return true;
                 }
             return false;

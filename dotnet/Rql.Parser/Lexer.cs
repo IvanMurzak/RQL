@@ -116,7 +116,7 @@ namespace Rql.Parsing
             return i;
         }
 
-        private static int ReadNumber(string text, int i, out double value)
+        private static int ReadNumber(string text, int i, out object value)
         {
             int start = i, n = text.Length;
             while (i < n && IsDigit(text[i])) i++;
@@ -137,8 +137,10 @@ namespace Rql.Parsing
             }
             if (i < n && IsIdentStart(text[i]))
                 throw Error($"invalid number '{text.Substring(start, i - start + 1)}'", start, i + 1);
-            value = double.Parse(text.Substring(start, i - start), NumberStyles.Float, CultureInfo.InvariantCulture);
-            if (double.IsInfinity(value)) throw Error($"number '{text.Substring(start, i - start)}' is out of range", start, i);
+            var digits = text.Substring(start, i - start);
+            var d = double.Parse(digits, NumberStyles.Float, CultureInfo.InvariantCulture);
+            if (double.IsInfinity(d)) throw Error($"number '{digits}' is out of range", start, i);
+            value = PlanCodec.ExactInteger(digits, d) ?? d; // an integer no double holds stays exact (spec §12)
             return i;
         }
 

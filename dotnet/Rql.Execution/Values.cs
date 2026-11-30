@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Numerics;
 using System.Text;
 
 namespace Rql.Execution
@@ -29,6 +30,13 @@ namespace Rql.Execution
         public string Code { get; }
         public string? Detail { get; }
         public override string ToString() => "error(" + Code + ")";
+    }
+
+    /// <summary>Stands for the old value of a write-only member in a planned change (spec §8): there is none.</summary>
+    internal sealed class WriteOnlyOld
+    {
+        public static readonly WriteOnlyOld Value = new WriteOnlyOld();
+        private WriteOnlyOld() { }
     }
 
     /// <summary>A key/value pair yielded when iterating a map (spec §4.4).</summary>
@@ -66,7 +74,7 @@ namespace Rql.Execution
 
         public static bool IsAbsent(object? v) => v is Missing || v is RqlError || v is Unknown;
 
-        public static bool IsNumber(object? v) => v != null && IsNumericType(v.GetType());
+        public static bool IsNumber(object? v) => v != null && (IsNumericType(v.GetType()) || IsWideNumber(v.GetType()));
 
         public static bool IsNumericType(Type t)
         {
@@ -96,6 +104,7 @@ namespace Rql.Execution
         public static bool TryNumber(object? v, out double d, out bool single)
         {
             single = false;
+            if (v is string) { d = 0; return false; } // the usual other operand, before every numeric type
             switch (v)
             {
                 case double x: d = x; return true;
@@ -109,8 +118,60 @@ namespace Rql.Execution
                 case ulong x: d = x; return true;
                 case ushort x: d = x; return true;
                 case sbyte x: d = x; return true;
+                default: return TryWide(v, out d);
+            }
+        }
+
+        /// <summary>The numeric types without a type code of their own.</summary>
+        private static bool TryWide(object? v, out double d)
+        {
+            switch (v)
+            {
+                case BigInteger x: d = (double)x; return true;
+#if NET7_0_OR_GREATER
+                case Half x: d = (double)x; return true;
+                case Int128 x: d = (double)x; return true;
+                case UInt128 x: d = (double)x; return true;
+#endif
                 default: d = 0; return false;
             }
+        }
+
+        /// <summary>
+        /// An integer beyond 2^53, where its double may be a neighbour's: compared and written by its own value (spec §1.1);
+        /// null for every other value.
+        /// </summary>
+        public static BigInteger? Exact(object? v)
+        {
+            const long max = 1L << 53;
+            switch (v)
+            {
+                case long x when x > max || x < -max: return x;
+                case ulong x when x > max: return x;
+                case BigInteger x when BigInteger.Abs(x) > max: return x;
+#if NET7_0_OR_GREATER
+                case Int128 x when x > max || x < -max: return x;
+                case UInt128 x when x > max: return x;
+#endif
+                default: return null;
+            }
+        }
+
+        /// <summary>The order of two numbers when at least one is an <see cref="Exact"/> integer and the other an integer too; null: compare as doubles.</summary>
+        public static int? CompareExact(object? a, object? b)
+        {
+            var ea = Exact(a);
+            var eb = Exact(b);
+            if (ea == null && eb == null) return null;
+            if ((ea ?? Integer(a)) is BigInteger ia && (eb ?? Integer(b)) is BigInteger ib) return ia.CompareTo(ib);
+            return null;
+        }
+
+        /// <summary>The value of any integral number (a double within 2^53 included, which is exactly an integer); null otherwise.</summary>
+        public static BigInteger? Integer(object? v)
+        {
+            if (Exact(v) is BigInteger e) return e;
+            return TryNumber(v, out var d, out _) && Math.Floor(d) == d && !double.IsInfinity(d) ? new BigInteger(d) : (BigInteger?)null;
         }
 
         /// <summary>Numeric value as computations see it: a float is widened to its shortest decimal (<see cref="Widen"/>).</summary>
@@ -150,6 +211,73 @@ namespace Rql.Execution
             return double.Parse(FormatNumber(f), NumberStyles.Float, CultureInfo.InvariantCulture);
         }
 
+        /// <summary>The numeric types without a type code of their own (<see cref="TryWide"/>).</summary>
+        public static bool IsWideNumber(Type t) =>
+            t == typeof(BigInteger)
+#if NET7_0_OR_GREATER
+            || t == typeof(Half) || t == typeof(Int128) || t == typeof(UInt128)
+#endif
+            ;
+
+        public static bool IsHalf(Type t) =>
+#if NET7_0_OR_GREATER
+            t == typeof(Half);
+#else
+            false;
+#endif
+
+        public static object ToHalf(double d) =>
+#if NET7_0_OR_GREATER
+            (Half)d;
+#else
+            d;
+#endif
+
+        /// <summary>An integer as a numeric type; <see cref="OverflowException"/> when it is out of its range.</summary>
+        public static object FromInteger(BigInteger v, Type t)
+        {
+            if (t == typeof(BigInteger)) return v;
+#if NET7_0_OR_GREATER
+            if (t == typeof(Int128)) return (Int128)v;
+            if (t == typeof(UInt128)) return (UInt128)v;
+#endif
+            switch (Type.GetTypeCode(t))
+            {
+                case TypeCode.Int64: return (long)v;
+                case TypeCode.UInt64: return (ulong)v;
+                case TypeCode.Decimal: return (decimal)v;
+                case TypeCode.Double: return (double)v;
+                case TypeCode.Single: return (float)(double)v;
+                default: return Convert.ChangeType((long)v, t, CultureInfo.InvariantCulture);
+            }
+        }
+
+        /// <summary>An example of the text form of a scalar that is written as it is shown (spec §8); null for other types.</summary>
+        public static string? TextExample(Type t) =>
+            t == typeof(DateTime) ? "2026-01-31T12:30:00Z"
+            : t == typeof(DateTimeOffset) ? "2026-01-31T12:30:00+02:00"
+            : t == typeof(TimeSpan) ? "1.02:30:00"
+            : t == typeof(Guid) ? "00000000-0000-0000-0000-000000000000"
+            : t == typeof(Uri) ? "https://example.com/"
+            : null;
+
+        // ISO 8601 only: a culture's date order would silently swap day and month.
+        private static readonly string[] DateFormats = { "yyyy-MM-dd", "yyyy-MM-dd'T'HH:mmK", "yyyy-MM-dd'T'HH:mm:ssK", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK" };
+
+        public static bool TryText(string s, Type t, out object? value)
+        {
+            var culture = CultureInfo.InvariantCulture;
+            value = null;
+            if (t == typeof(DateTime) && DateTime.TryParseExact(s, DateFormats, culture, DateTimeStyles.RoundtripKind, out var dt)) value = dt;
+            // A DateTimeOffset without an offset would mean this machine's: it must be given.
+            else if (t == typeof(DateTimeOffset) && DateTime.TryParseExact(s, DateFormats, culture, DateTimeStyles.RoundtripKind, out var kind) && kind.Kind != DateTimeKind.Unspecified
+                     && DateTimeOffset.TryParseExact(s, DateFormats, culture, DateTimeStyles.None, out var dto)) value = dto;
+            else if (t == typeof(TimeSpan) && TimeSpan.TryParseExact(s, "c", culture, out var ts)) value = ts;
+            else if (t == typeof(Guid) && Guid.TryParse(s, out var g)) value = g;
+            else if (t == typeof(Uri) && s.Length > 0 && Uri.TryCreate(s, UriKind.RelativeOrAbsolute, out var uri)) value = uri;
+            return value != null;
+        }
+
         public static bool IsString(object? v) => v is string || v is char;
         public static string AsString(object v) => v is char c ? c.ToString() : (string)v;
 
@@ -158,60 +286,225 @@ namespace Rql.Execution
         /// <summary>A list-like collection (not string, not map).</summary>
         public static bool IsList(object? v) => v != null && !(v is string) && TypeModel.Get(v.GetType()).IsList;
 
+        /// <summary>Elements of a list, entries of a map; bounded like <see cref="Iterate"/>.</summary>
         public static IEnumerable<object?> Enumerate(object v)
         {
             var info = TypeModel.Get(v.GetType());
-            if (info.IsMap) return EnumerateMap(v, info);
-            return Cast((IEnumerable)v);
+            return info.IsMap ? EnumerateMap(v, info) : Iterate(v);
         }
 
-        /// <summary>Elements of a list value; index-based for IList (no boxed enumerator, no LINQ).</summary>
+        /// <summary>
+        /// Elements of a list value. Arrays, <c>List&lt;T&gt;</c> and <c>HashSet&lt;T&gt;</c> are read directly (lists index-based: no
+        /// boxed enumerator, no LINQ); anything else may be endless or throw, so it is read through <see cref="Guard"/> (spec §10 "Reading collections").
+        /// </summary>
         public static IEnumerable<object?> Iterate(object list) =>
+            list is Array a && a.Rank > 1 ? Rows(a)
+            : !TypeModel.Get(list.GetType()).IsStored ? Guard(list, ((IEnumerable)list).GetEnumerator)
             // Reference-type lists are covariantly IEnumerable<object>: no wrapper allocation at all.
-            list as IEnumerable<object?> ?? IterateSlow(list);
+            : list as IEnumerable<object?> ?? IterateStored(list);
 
-        private static IEnumerable<object?> IterateSlow(object list)
+        /// <summary>A multi-dimensional array as a list of its rows (arrays of one rank less), which are copies (spec §1.1).</summary>
+        private static IEnumerable<object?> Rows(Array a)
         {
-            if (list is IList l)
+            for (int i = 0; i < a.GetLength(0); i++) yield return Row(a, i);
+        }
+
+        public static Array Row(Array a, int index)
+        {
+            var lengths = new int[a.Rank - 1];
+            for (int k = 0; k < lengths.Length; k++) lengths[k] = a.GetLength(k + 1);
+            var row = Array.CreateInstance(a.GetType().GetElementType()!, lengths);
+            var from = new int[a.Rank];
+            from[0] = a.GetLowerBound(0) + index;
+            foreach (var at in Indices(lengths))
             {
-                for (int i = 0; i < l.Count; i++) yield return l[i];
+                for (int k = 0; k < at.Length; k++) from[k + 1] = a.GetLowerBound(k + 1) + at[k];
+                row.SetValue(a.GetValue(from), at);
+            }
+            return row;
+        }
+
+        /// <summary>Every index of an array with the given lengths, in row order; the same buffer each time.</summary>
+        private static IEnumerable<int[]> Indices(int[] lengths)
+        {
+            foreach (var l in lengths) if (l == 0) yield break;
+            var at = new int[lengths.Length];
+            while (true)
+            {
+                yield return at;
+                int k = at.Length - 1;
+                while (k >= 0 && ++at[k] == lengths[k]) at[k--] = 0;
+                if (k < 0) yield break;
+            }
+        }
+
+        /// <summary>An array of <paramref name="type"/> (rank above 1) with the given rows, or null when they differ in size.</summary>
+        public static Array? FromRows(Type type, IReadOnlyList<object?> rows)
+        {
+            int rank = type.GetArrayRank();
+            var lengths = new int[rank];
+            lengths[0] = rows.Count;
+            for (int i = 0; i < rows.Count; i++)
+            {
+                if (!(rows[i] is Array row)) return null;
+                for (int k = 1; k < rank; k++)
+                {
+                    if (i == 0) lengths[k] = row.GetLength(k - 1);
+                    else if (row.GetLength(k - 1) != lengths[k]) return null;
+                }
+            }
+            var made = Array.CreateInstance(type.GetElementType()!, lengths);
+            var inner = new int[rank - 1];
+            Array.Copy(lengths, 1, inner, 0, inner.Length);
+            foreach (var at in Indices(lengths))
+            {
+                Array.Copy(at, 1, inner, 0, inner.Length);
+                made.SetValue(((Array)rows[at[0]]!).GetValue(inner), at);
+            }
+            return made;
+        }
+
+        private static IEnumerable<object?> IterateStored(object items)
+        {
+            if (items is IList list)
+            {
+                for (int i = 0; i < list.Count; i++) yield return list[i];
                 yield break;
             }
-            foreach (var x in (IEnumerable)list) yield return x;
+            foreach (var e in (IEnumerable)items) yield return e;
         }
 
-        private static IEnumerable<object?> Cast(IEnumerable e)
+        /// <summary>
+        /// Reads a collection of the host's within the limits of the running query: the elements of one collection and the time
+        /// are bounded (<c>budget-exceeded</c>, <c>timeout</c>), and an enumerator that throws is <c>getter-threw</c>.
+        /// </summary>
+        public static IEnumerable<object?> Guard(object source, Func<IEnumerator> open)
         {
-            foreach (var x in e) yield return x;
+            var limit = new ReadLimit(source);
+            IEnumerator e;
+            try { e = open(); }
+            catch (Exception ex) when (Host(ex)) { throw ReadFailed(source, ex); }
+            try
+            {
+                while (true)
+                {
+                    object? current;
+                    try
+                    {
+                        if (!e.MoveNext()) yield break;
+                        current = e.Current;
+                    }
+                    catch (Exception ex) when (Host(ex)) { throw ReadFailed(source, ex); }
+                    limit.Tick();
+                    yield return current;
+                }
+            }
+            finally { (e as IDisposable)?.Dispose(); }
+        }
+
+        /// <summary>Two lists element by element, read only as far as needed; a last pair that is none marks different lengths.</summary>
+        public static IEnumerable<(object? a, object? b, bool pair)> Zip(object a, object b)
+        {
+            using var ea = Iterate(a).GetEnumerator();
+            using var eb = Iterate(b).GetEnumerator();
+            while (true)
+            {
+                bool ma = ea.MoveNext(), mb = eb.MoveNext();
+                if (ma && mb) { yield return (ea.Current, eb.Current, true); continue; }
+                if (ma || mb) yield return (null, null, false);
+                yield break;
+            }
+        }
+
+        /// <summary>An exception of host code, as opposed to RQL's own verdict.</summary>
+        private static bool Host(Exception ex) => !(ex is OutOfMemoryException) && !(ex is RqlException);
+
+        public static RqlException ReadFailed(object source, Exception ex) =>
+            new RqlException("getter-threw", $"reading the elements of {TypeModel.FriendlyName(source.GetType())} failed: {ex.GetType().Name}: {ex.Message}");
+
+        /// <summary>The bound of one collection being read: <c>maxVisited</c> elements and the query's time (spec §10).</summary>
+        private sealed class ReadLimit
+        {
+            private readonly object _source;
+            private readonly Exec? _x = Exec.Running;
+            private readonly long _max;
+            private long _read;
+
+            public ReadLimit(object source)
+            {
+                _source = source;
+                _max = _x?.MaxVisited ?? DefaultMax;
+            }
+
+            /// <summary>Outside a query (a host's own kernel call) the default of maxVisited applies.</summary>
+            private const long DefaultMax = 1_000_000;
+
+            public void Tick()
+            {
+                // One more than maxVisited: a stream, which counts its items too, reports that budget itself.
+                if (++_read > _max + 1)
+                    throw new RqlException("budget-exceeded", $"read more than {_max} elements of one {TypeModel.FriendlyName(_source.GetType())}; it may be endless", null,
+                        "read a bounded part of it: stream it (… | get <path> | first 10) or index it ([0])" + (_x?.BudgetsAdjustable == false ? "" : ", or raise budgets.maxVisited"));
+                // A slow enumerator spends the time, not the count: look at the clock often.
+                if ((_read & 15) == 0) _x?.CheckReadTime();
+            }
         }
 
         public static IEnumerable<object?> EnumerateMap(object v, TypeInfo info)
         {
             if (v is IDictionary d)
             {
-                foreach (DictionaryEntry e in d) yield return new MapEntry(e.Key, e.Value);
+                if (info.IsStored)
+                {
+                    foreach (DictionaryEntry e in d) yield return new MapEntry(e.Key, e.Value);
+                    yield break;
+                }
+                foreach (var e in Entries(d)) yield return new MapEntry(e.Key, e.Value);
                 yield break;
             }
-            foreach (var kv in (IEnumerable)v)
+            foreach (var kv in Guard(v, ((IEnumerable)v).GetEnumerator))
             {
-                var t = kv!.GetType();
-                yield return new MapEntry(t.GetProperty("Key")!.GetValue(kv), t.GetProperty("Value")!.GetValue(kv));
+                object? key, value;
+                try
+                {
+                    var t = kv!.GetType();
+                    key = t.GetProperty("Key")!.GetValue(kv);
+                    value = t.GetProperty("Value")!.GetValue(kv);
+                }
+                catch (Exception ex) when (Host(ex)) { throw ReadFailed(v, ex); }
+                yield return new MapEntry(key, value);
             }
         }
 
+        /// <summary>The entries of a non-generic dictionary, bounded like <see cref="Iterate"/>.</summary>
+        public static IEnumerable<DictionaryEntry> Entries(IDictionary d)
+        {
+            foreach (var e in Guard(d, d.GetEnumerator)) yield return (DictionaryEntry)e!;
+        }
+
+        /// <summary>The size of a list, map or string: its own count, else counted within the limits of <see cref="Guard"/>; null for other values.</summary>
         public static int? Count(object v)
         {
             if (v is string s) return s.Length;
-            if (v is ICollection c) return c.Count;
             var info = TypeModel.Get(v.GetType());
-            if (info.CountGetter != null) return info.CountGetter(v);
-            if (info.IsList || info.IsMap)
+            if (!info.IsList && !info.IsMap) return null;
+            try
             {
-                int n = 0;
-                foreach (var _ in (IEnumerable)v) n++;
-                return n;
+                if (OwnCount(v, info) is int own) return own;
             }
-            return null;
+            catch (Exception ex) when (Host(ex)) { throw ReadFailed(v, ex); }
+            int n = 0;
+            foreach (var _ in Iterate(v)) n++;
+            return n;
+        }
+
+        private static int? OwnCount(object v, TypeInfo info) => v is Array a && a.Rank > 1 ? a.GetLength(0) : v is ICollection c ? c.Count : info.CountGetter?.Invoke(v);
+
+        /// <summary>The size a collection states itself, without reading elements; null when it states none (or fails to).</summary>
+        public static int? KnownCount(object v)
+        {
+            try { return OwnCount(v, TypeModel.Get(v.GetType())); }
+            catch (Exception ex) when (Host(ex)) { return null; }
         }
 
         public static string Describe(object? v) => v switch

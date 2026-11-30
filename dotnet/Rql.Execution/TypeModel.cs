@@ -32,15 +32,16 @@ namespace Rql.Execution
         {
             Member = m.Member; Name = m.Name; Type = m.Type; Getter = getter ?? m.Getter; CanWrite = m.CanWrite; Owning = m.Owning; Order = m.Order;
             DeclaringType = m.DeclaringType; Description = m.Description; ExplicitOnly = m.ExplicitOnly; Setter = m.Setter; Validate = m.Validate;
-            CopyOnRead = m.CopyOnRead; WriteDenied = m.WriteDenied;
+            CopyOnRead = m.CopyOnRead; WriteDenied = m.WriteDenied; CanRead = m.CanRead;
         }
 
-        internal static MemberAccessor Virtual(string name, Type type, Type declaring, Func<object, object?> get, Action<object, object?>? set,
+        /// <param name="get">Null: a write-only member (spec §3).</param>
+        internal static MemberAccessor Virtual(string name, Type type, Type declaring, Func<object, object?>? get, Action<object, object?>? set,
             Func<object, object?, string?>? validate, string? description, bool owning, int order)
         {
-            var m = new MemberAccessor(name, type, declaring, get, order)
+            var m = new MemberAccessor(name, type, declaring, get ?? Unreadable(name), order)
             {
-                Setter = set, CanWrite = set != null, Validate = validate, Description = description, Owning = owning,
+                Setter = set, CanWrite = set != null, Validate = validate, Description = description, Owning = owning, CanRead = get != null,
             };
             return m;
         }
@@ -49,6 +50,10 @@ namespace Rql.Execution
         {
             Name = name; Type = type; DeclaringType = declaring; Getter = get; Order = order;
         }
+
+        /// <summary>The getter of a write-only member (a set-only property): reading one is always a caller's mistake.</summary>
+        internal static Func<object, object?> Unreadable(string name) =>
+            _ => throw new InvalidOperationException($"member '{name}' is write-only");
 
         internal MemberAccessor With(bool? canWrite = null, bool? owning = null, bool? explicitOnly = null, string? description = null,
             bool? copyOnRead = null, Func<object, object?>? getter = null, bool? writeDenied = null)
@@ -69,7 +74,13 @@ namespace Rql.Execution
         public MemberInfo? Member { get; }
         public Type DeclaringType { get; }
         public Type Type { get; }
+        /// <summary>Reads the member; throws <see cref="InvalidOperationException"/> when <see cref="CanRead"/> is false.</summary>
         public Func<object, object?> Getter { get; }
+        /// <summary>
+        /// False for a write-only member (a property with a public setter only, spec §3): it can be set and is never read,
+        /// so it is no <see cref="TypeInfo.ImplicitMembers">implicit member</see>.
+        /// </summary>
+        public bool CanRead { get; internal set; } = true;
         public bool CanWrite { get; private set; }
         /// <summary>
         /// Read-only by decision ([RqlReadOnly], an adapter), not by the type's shape (no public setter): such a member is not set
@@ -79,7 +90,7 @@ namespace Rql.Execution
         /// <summary>False for [RqlReference] members — not followed by generic recurse.</summary>
         public bool Owning { get; private set; }
         /// <summary>Read only when a path names it: skipped by generic recurse, inline encoding and snapshots (spec §13).</summary>
-        public bool ExplicitOnly { get; private set; }
+        public bool ExplicitOnly { get; internal set; }
         /// <summary>
         /// The getter returns a copy (e.g. Unity's Renderer.sharedMaterials): writes into the value are assigned back through
         /// the setter, like value types (spec §13).
@@ -125,7 +136,7 @@ namespace Rql.Execution
         /// <summary>JSON Schema of accepted literals, from the most specific adapter that provides one.</summary>
         public System.Text.Json.Nodes.JsonNode? LiteralSchema { get; internal set; }
         public IReadOnlyList<MemberAccessor> Members { get; internal set; } = Array.Empty<MemberAccessor>();
-        /// <summary>Members read implicitly (inline encoding, generic recurse, ref search, snapshots): all but explicit-only ones.</summary>
+        /// <summary>Members read implicitly (inline encoding, generic recurse, ref search, snapshots): all but explicit-only and write-only ones.</summary>
         public IReadOnlyList<MemberAccessor> ImplicitMembers { get; internal set; } = Array.Empty<MemberAccessor>();
         internal Dictionary<string, MemberAccessor> ByName { get; set; } = new Dictionary<string, MemberAccessor>();
         internal Dictionary<string, MemberAccessor?> ByNameCI { get; set; } = new Dictionary<string, MemberAccessor?>(StringComparer.OrdinalIgnoreCase);
@@ -135,6 +146,8 @@ namespace Rql.Execution
         public Type? ElementType { get; internal set; }
         public Type? KeyType { get; internal set; }
         internal Func<object, int>? CountGetter { get; set; }
+        /// <summary>An array, <c>List&lt;T&gt;</c>, <c>HashSet&lt;T&gt;</c> or <c>Dictionary&lt;K, V&gt;</c>: finite, and reading it runs no code of the host.</summary>
+        internal bool IsStored { get; set; }
         /// <summary>Methods the <c>call</c> stage may invoke: [RqlCallable] plus adapter-defined / exposed methods (spec §13).</summary>
         public IReadOnlyList<CallableMethod> Callable { get; internal set; } = Array.Empty<CallableMethod>();
         /// <summary>Applicable type adapters, most specific first (spec §13).</summary>
@@ -352,28 +365,52 @@ namespace Rql.Execution
 
         public static TypeInfo Get(Type t) => Shared.Info(t);
 
-        private static readonly ConcurrentDictionary<Type, bool> ObjectKinds = new ConcurrentDictionary<Type, bool>();
+        // Declared kinds of enumerable types: true = an object, false = a list.
+        private static readonly ConcurrentDictionary<Type, bool> DeclaredKinds = new ConcurrentDictionary<Type, bool>();
 
         /// <summary>
-        /// Declare that an enumerable type (and its subclasses) is an object with members, not a collection — e.g. Unity's
-        /// <c>Transform</c>, which enumerates its children. Process-wide, because a value's kind must be the same for every
-        /// engine; register at startup, before queries run (spec §13).
+        /// Declare that an enumerable type (and its subclasses) is an object with members, not a collection, where the rule of
+        /// <see cref="IsObjectKind"/> decides otherwise. Process-wide, because a value's kind must be the same for every
+        /// engine; register at startup, before queries run (spec §13). The last declaration for a type wins; the one for the
+        /// most derived type applies.
         /// </summary>
-        public static void TreatAsObject(Type type)
+        public static void TreatAsObject(Type type) => DeclareKind(type, true);
+
+        /// <summary>Declare that an enumerable type (and its subclasses) is a list: the opposite of <see cref="TreatAsObject"/>.</summary>
+        public static void TreatAsList(Type type) => DeclareKind(type, false);
+
+        private static void DeclareKind(Type type, bool asObject)
         {
             if (type == null) throw new ArgumentNullException(nameof(type));
-            if (!ObjectKinds.TryAdd(type, true)) return;
+            if (DeclaredKinds.TryGetValue(type, out var known) && known == asObject) return;
+            DeclaredKinds[type] = asObject;
             lock (Models)
                 foreach (var w in Models)
                     if (w.TryGetTarget(out var model)) model._cache.Clear();
         }
 
-        private static bool IsTreatedAsObject(Type t)
+        /// <summary>
+        /// Whether an enumerable type is an object with members (spec §1.1 "Enumerable objects"): what the host declared
+        /// (<see cref="TreatAsObject"/> / <see cref="TreatAsList"/>) or the type's author (<see cref="RqlKindAttribute"/>) for
+        /// the type or its nearest base; else, for a type that is no collection by any of the usual signs, whether it has a
+        /// public writable member of its own (Unity's Transform).
+        /// </summary>
+        private static bool IsObjectKind(Type t)
         {
-            if (ObjectKinds.IsEmpty) return false;
-            for (var b = t; b != null; b = b.BaseType)
-                if (ObjectKinds.ContainsKey(b)) return true;
-            return false;
+            for (var b = t; b != null && b != typeof(object); b = b.BaseType)
+            {
+                if (DeclaredKinds.TryGetValue(b, out var declared)) return declared;
+                var kind = b.GetCustomAttribute<RqlKindAttribute>(inherit: false);
+                if (kind != null) return kind.IsObject;
+            }
+            if (t.IsArray || typeof(ICollection).IsAssignableFrom(t) || typeof(IEnumerator).IsAssignableFrom(t)
+                || typeof(IDictionary).IsAssignableFrom(t)) return false;
+            foreach (var g in new[] { typeof(ICollection<>), typeof(IReadOnlyCollection<>), typeof(IDictionary<,>), typeof(IReadOnlyDictionary<,>) })
+                if (FindGeneric(t, g) != null) return false;
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance;
+            if (t.GetMember("Add", MemberTypes.Method, flags).Length > 0) return false;
+            if (t.GetProperties(flags).Any(p => p.GetIndexParameters() is ParameterInfo[] ps && ps.Length == 1 && ps[0].ParameterType == typeof(int))) return false;
+            return DeclaredMembers(t).Any(m => Writable(m));
         }
 
         // Cached delegate: a method-group argument would allocate a new delegate on every lookup.
@@ -382,8 +419,33 @@ namespace Rql.Execution
         private static readonly HashSet<Type> ScalarTypes = new HashSet<Type>
         {
             typeof(string), typeof(char), typeof(bool), typeof(decimal), typeof(DateTime), typeof(DateTimeOffset),
-            typeof(TimeSpan), typeof(Guid), typeof(Uri),
+            typeof(TimeSpan), typeof(Guid), typeof(Uri), typeof(System.Numerics.BigInteger),
+#if NET7_0_OR_GREATER
+            typeof(Half), typeof(Int128), typeof(UInt128),
+#endif
         };
+
+        /// <summary>
+        /// Getters of the base library that run code, wait or allocate (a Lazy's factory, a Task that never ends): read only when
+        /// named (spec §3).
+        /// </summary>
+        private static bool HasEffect(MemberInfo m)
+        {
+            var d = m.DeclaringType!;
+            if (d.Assembly != typeof(object).Assembly && d.Namespace != "System.Threading") return false;
+            if (m.Name == "WaitHandle") return d == typeof(System.Threading.CancellationToken);
+            if (!d.IsGenericType) return false;
+            var g = d.GetGenericTypeDefinition();
+            return m.Name == "Value" ? g == typeof(Lazy<>) || g == typeof(System.Threading.ThreadLocal<>)
+                : m.Name == "Result" && (g == typeof(System.Threading.Tasks.Task<>) || g == typeof(System.Threading.Tasks.ValueTask<>));
+        }
+
+        /// <summary>
+        /// Reflection's own objects (types, methods, assemblies): shown as text and never walked, since through them everything
+        /// loaded is reachable (spec §6). Their members can still be named.
+        /// </summary>
+        internal static bool IsReflection(Type t) =>
+            typeof(MemberInfo).IsAssignableFrom(t) || typeof(Assembly).IsAssignableFrom(t) || typeof(Module).IsAssignableFrom(t) || typeof(ParameterInfo).IsAssignableFrom(t);
 
         public static bool IsScalarType(Type t)
         {
@@ -421,8 +483,8 @@ namespace Rql.Execution
             if (t.IsEnum) { info.Kind = TypeKind.Enum; return info; }
             if (IsScalarType(t)) { info.Kind = TypeKind.Scalar; return info; }
 
-            // Hosts may declare an enumerable type to be an object (Unity's Transform enumerates its children).
-            bool asObject = !typeof(IEnumerable).IsAssignableFrom(t) || IsTreatedAsObject(t);
+            // An enumerable type may still be an object (Unity's Transform enumerates its children).
+            bool asObject = !typeof(IEnumerable).IsAssignableFrom(t) || IsObjectKind(t);
             var dict = asObject ? null : FindGeneric(t, typeof(IDictionary<,>)) ?? FindGeneric(t, typeof(IReadOnlyDictionary<,>));
             if (asObject)
             {
@@ -437,7 +499,7 @@ namespace Rql.Execution
             else
             {
                 info.Kind = TypeKind.List;
-                info.ElementType = t.IsArray ? t.GetElementType() : FindGeneric(t, typeof(IEnumerable<>))?.GetGenericArguments()[0];
+                info.ElementType = t.IsArray ? ElementOf(t) : FindGeneric(t, typeof(IEnumerable<>))?.GetGenericArguments()[0];
             }
 
             if (info.Kind == TypeKind.List || info.Kind == TypeKind.Map)
@@ -450,12 +512,21 @@ namespace Rql.Execution
                     var g = MakeGetter(countProp);
                     info.CountGetter = o => (int)g(o)!;
                 }
+                info.IsStored = (t.IsArray && t.GetArrayRank() == 1) || (t.IsGenericType && t.GetGenericTypeDefinition() is Type def && (def == typeof(List<>) || def == typeof(HashSet<>) || def == typeof(Dictionary<,>)));
                 // Collections expose no members: .Count/.Length are handled by the evaluator (spec §3).
                 return info;
             }
 
             BuildMembers(info, t, adapters);
             return info;
+        }
+
+        /// <summary>The element type of an array; of a multi-dimensional one its rows' type (spec §1.1).</summary>
+        private static Type ElementOf(Type array)
+        {
+            var element = array.GetElementType()!;
+            int rank = array.GetArrayRank();
+            return rank == 1 ? element : rank == 2 ? element.MakeArrayType() : element.MakeArrayType(rank - 1);
         }
 
         private static RqlTypeAdapter[] With(RqlTypeAdapter[] adapters, AdapterCaps cap)
@@ -474,49 +545,121 @@ namespace Rql.Execution
             return chain;
         }
 
-        /// <summary>Field members of one declaring type (public, or non-public when <paramref name="include"/> is set).</summary>
-        private void AddFields(Type decl, List<MemberAccessor> members, HashSet<string> seen, Func<FieldInfo, bool>? include, ref int order)
+        /// <summary>Field members of one declaring type: non-public ones an adapter includes.</summary>
+        private void AddFields(Type decl, List<MemberAccessor> members, HashSet<string> seen, Func<FieldInfo, bool> include, ref int order)
         {
-            var flags = (include == null ? BindingFlags.Public : BindingFlags.NonPublic) | BindingFlags.Instance | BindingFlags.DeclaredOnly;
-            foreach (var f in decl.GetFields(flags).OrderBy(f => f.MetadataToken))
+            foreach (var f in decl.GetFields(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly).OrderBy(f => f.MetadataToken))
             {
-                if (f.IsDefined(typeof(RqlIgnoreAttribute)) || Construction.IsByRefLike(f.FieldType) || IsDelegate(f.FieldType)) continue;
-                // Compiler-generated backing fields ("<Name>k__BackingField") are never members.
-                if (include != null && (f.Name.IndexOf('<') >= 0 || !include(f))) continue;
+                // Compiler-generated backing fields ("<Name>k__BackingField") are no value members.
+                if (!IsValueMember(f) || !include(f)) continue;
                 if (!seen.Add(f.Name)) continue;
-                bool canWrite = !f.IsInitOnly && !f.IsLiteral && !f.IsDefined(typeof(RqlReadOnlyAttribute));
-                members.Add(new MemberAccessor(f, f.FieldType, MakeGetter(f), canWrite, !f.IsDefined(typeof(RqlReferenceAttribute)), order++));
+                members.Add(Accessor(f, order++));
             }
         }
 
-        private void BuildMembers(TypeInfo info, Type t, RqlTypeAdapter[] adapters)
+        private MemberAccessor Accessor(MemberInfo m, int order)
         {
-            var chain = Chain(t);
-            var members = new List<MemberAccessor>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            int order = 0;
-            const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
-            static bool Readable(PropertyInfo p) => p.GetIndexParameters().Length == 0 && p.GetMethod != null && p.GetMethod.IsPublic;
-            // Overridden/new properties: keep the most derived accessor, but the base declaration order. Not Type.GetProperty:
-            // it throws AmbiguousMatchException when a `new` property hides one of another type (Unity's PlayerInput.camera
-            // over the obsolete Component.camera).
-            var mostDerived = new Dictionary<string, PropertyInfo>(StringComparer.Ordinal);
-            foreach (var decl in chain)
-                foreach (var p in decl.GetProperties(flags))
-                    if (Readable(p)) mostDerived[p.Name] = p;
-            foreach (var decl in chain)
+            bool owning = !m.IsDefined(typeof(RqlReferenceAttribute));
+            bool readable = !(m is PropertyInfo p) || HasPublicGetter(p);
+            return new MemberAccessor(m, TypeOf(m), readable ? MakeGetter(m) : MemberAccessor.Unreadable(m.Name), Writable(m), owning, order) 
             {
-                AddFields(decl, members, seen, null, ref order);
-                foreach (var p in decl.GetProperties(flags).OrderBy(p => p.MetadataToken))
+                CanRead = readable,
+                ExplicitOnly = IsReflection(m.ReflectedType!) || HasEffect(m),
+            };
+        }
+
+        private static Type TypeOf(MemberInfo m) => m is PropertyInfo p ? p.PropertyType : ((FieldInfo)m).FieldType;
+
+        private static bool HasPublicGetter(PropertyInfo p) => p.GetMethod != null && p.GetMethod.IsPublic;
+
+        private static bool HasPublicSetter(PropertyInfo p) => p.SetMethod != null && p.SetMethod.IsPublic;
+
+        private static bool Writable(MemberInfo m) => !m.IsDefined(typeof(RqlReadOnlyAttribute))
+            && (m is PropertyInfo p ? HasPublicSetter(p) : !((FieldInfo)m).IsInitOnly && !((FieldInfo)m).IsLiteral);
+
+        /// <summary>
+        /// The public fields and properties of a type that RQL can show: the most derived declaration of each name (C# lookup,
+        /// so a <c>new</c> member hides the base's whatever its kind), in declaration order from the root base down. An override
+        /// of one accessor keeps the other one of the property it overrides.
+        /// </summary>
+        private static List<MemberInfo> DeclaredMembers(Type t)
+        {
+            var names = new List<string>();
+            var byName = new Dictionary<string, MemberInfo>(StringComparer.Ordinal);
+            // Values of these types cannot be boxed, so they have no members.
+            if (Construction.IsByRefLike(t) || t.IsPointer || t.IsByRef) return new List<MemberInfo>();
+            const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly;
+            foreach (var decl in Chain(t))
+            {
+                FieldInfo[] fields;
+                PropertyInfo[] properties;
+                // A level whose signatures do not load (a missing assembly) has no members; the others keep theirs.
+                try { (fields, properties) = (decl.GetFields(flags), decl.GetProperties(flags)); }
+                catch (Exception ex) when (!(ex is OutOfMemoryException)) { continue; }
+                foreach (var f in fields.OrderBy(f => f.MetadataToken)) Put(f);
+                foreach (var p in properties.OrderBy(p => p.MetadataToken))
                 {
-                    if (!Readable(p)) continue;
-                    if (p.IsDefined(typeof(RqlIgnoreAttribute)) || Construction.IsByRefLike(p.PropertyType) || IsDelegate(p.PropertyType)) continue;
-                    var most = mostDerived[p.Name];
-                    if (!seen.Add(p.Name)) continue;
-                    bool canWrite = most.SetMethod != null && most.SetMethod.IsPublic && !most.IsDefined(typeof(RqlReadOnlyAttribute));
-                    members.Add(new MemberAccessor(most, most.PropertyType, MakeGetter(most), canWrite, !most.IsDefined(typeof(RqlReferenceAttribute)), order++));
+                    if (!IsProperty(p)) continue;
+                    if (byName.TryGetValue(p.Name, out var b) && b is PropertyInfo overridden && Keeps(overridden, p)) continue;
+                    Put(p);
                 }
             }
+            return names.Select(n => byName[n]).Where(IsValueMember).ToList();
+
+            void Put(MemberInfo m)
+            {
+                if (!byName.ContainsKey(m.Name)) names.Add(m.Name);
+                byName[m.Name] = m;
+            }
+        }
+
+        private static bool IsProperty(PropertyInfo p) => (HasPublicGetter(p) || HasPublicSetter(p)) && p.GetIndexParameters().Length == 0;
+
+        /// <summary>
+        /// Whether <paramref name="p"/> overrides one accessor only of <paramref name="baseProperty"/>, which has both: the base
+        /// property then reads and writes through both (the accessors are virtual).
+        /// </summary>
+        private static bool Keeps(PropertyInfo baseProperty, PropertyInfo p)
+        {
+            var accessor = p.GetMethod ?? p.SetMethod!;
+            bool overrides = accessor.IsVirtual && (accessor.Attributes & MethodAttributes.NewSlot) == 0;
+            return overrides && baseProperty.PropertyType == p.PropertyType && !p.IsDefined(typeof(RqlIgnoreAttribute)) && !p.IsDefined(typeof(RqlReadOnlyAttribute))
+                && (HasPublicGetter(baseProperty) && !HasPublicGetter(p) || HasPublicSetter(baseProperty) && !HasPublicSetter(p));
+        }
+
+        /// <summary>
+        /// Whether a member is not hidden and of a type RQL has values of: no by-reference (ref-returning property), pointer, by-ref-like
+        /// (Span), or delegate, and no fixed-size buffer. Such members are never read, whatever the accessor mode.
+        /// </summary>
+        private static bool IsValueMember(MemberInfo m)
+        {
+            // A compiler-generated public field (an iterator's parameter copy) is no member; one whose type does not load neither.
+            if (m.Name.IndexOf('<') >= 0) return false;
+            try
+            {
+                var type = TypeOf(m);
+                return !m.IsDefined(typeof(RqlIgnoreAttribute)) && !type.IsByRef && !type.IsPointer && !IsFunctionPointer(type) && !Construction.IsByRefLike(type) && !IsDelegate(type)
+                    && !UnboxableNames.Contains(type.FullName ?? "") && !m.IsDefined(typeof(System.Runtime.CompilerServices.FixedBufferAttribute));
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; }
+        }
+
+        // By-ref-like on every runtime, not marked so on some.
+        private static readonly HashSet<string> UnboxableNames = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "System.TypedReference", "System.ArgIterator", "System.RuntimeArgumentHandle", "System.Void",
+        };
+
+        // Type.IsFunctionPointer (.NET 8); older runtimes show the type as IntPtr.
+        private static readonly Func<Type, bool> IsFunctionPointer =
+            typeof(Type).GetProperty("IsFunctionPointer")?.GetMethod is MethodInfo get
+                ? (Func<Type, bool>)get.CreateDelegate(typeof(Func<Type, bool>))
+                : _ => false;
+
+        private void BuildMembers(TypeInfo info, Type t, RqlTypeAdapter[] adapters)
+        {
+            var members = new List<MemberAccessor>();
+            foreach (var m in DeclaredMembers(t)) members.Add(Accessor(m, members.Count));
 
             string? identityName = null, displayName = null;
             var methods = t.GetMethods(BindingFlags.Public | BindingFlags.Instance)
@@ -544,6 +687,7 @@ namespace Rql.Execution
                 for (int i = 0; i < members.Count; i++)
                 {
                     var m = members[i];
+                    if (!m.CanRead) continue;
                     if (TypeModel.IsScalarType(m.Type) || (m.Type.IsValueType && Nullable.GetUnderlyingType(m.Type) == null)) continue;
                     var get = m.Getter;
                     members[i] = m.With(getter: o => Live(get(o)));
@@ -551,17 +695,18 @@ namespace Rql.Execution
             }
 
             info.Members = members;
-            info.ImplicitMembers = members.Any(m => m.ExplicitOnly) ? members.Where(m => !m.ExplicitOnly).ToArray() : (IReadOnlyList<MemberAccessor>)members;
+            static bool Implicit(MemberAccessor m) => m.CanRead && !m.ExplicitOnly;
+            info.ImplicitMembers = members.All(Implicit) ? (IReadOnlyList<MemberAccessor>)members : members.Where(Implicit).ToArray();
             info.ByName = members.ToDictionary(m => m.Name, StringComparer.Ordinal);
             var ci = new Dictionary<string, MemberAccessor?>(StringComparer.OrdinalIgnoreCase);
             foreach (var m in members) ci[m.Name] = ci.ContainsKey(m.Name) ? null : m;
             info.ByNameCI = ci;
 
-            // Identity and display are read implicitly (every $ref and summary), so never explicit-only members (spec §13).
+            // Identity and display are read implicitly (every $ref and summary), so never explicit-only or write-only members (spec §13).
             info.IdMember = identityName != null
-                ? members.FirstOrDefault(m => !m.ExplicitOnly && m.Name == identityName)
-                : members.FirstOrDefault(m => !m.ExplicitOnly && m.IsDefined(typeof(RqlIdAttribute)))
-                  ?? members.FirstOrDefault(m => !m.ExplicitOnly && m.Name == "Id" && IsIdType(m.Type));
+                ? members.FirstOrDefault(m => Implicit(m) && m.Name == identityName)
+                : members.FirstOrDefault(m => Implicit(m) && m.IsDefined(typeof(RqlIdAttribute)))
+                  ?? members.FirstOrDefault(m => Implicit(m) && m.Name == "Id" && IsIdType(m.Type));
             // Stable identities never change through RQL (refs would silently break).
             if (info.IdMember != null && info.IdMember.CanWrite)
             {
@@ -575,9 +720,9 @@ namespace Rql.Execution
                 info.IdMember = ro;
             }
             info.DisplayMember = displayName != null
-                ? members.FirstOrDefault(m => !m.ExplicitOnly && m.Name == displayName)
-                : members.FirstOrDefault(m => !m.ExplicitOnly && m.IsDefined(typeof(RqlDisplayAttribute)))
-                  ?? members.FirstOrDefault(m => !m.ExplicitOnly && m.Name == "Name" && m.Type == typeof(string));
+                ? members.FirstOrDefault(m => Implicit(m) && m.Name == displayName)
+                : members.FirstOrDefault(m => Implicit(m) && m.IsDefined(typeof(RqlDisplayAttribute)))
+                  ?? members.FirstOrDefault(m => Implicit(m) && m.Name == "Name" && m.Type == typeof(string));
             info.Callable = methods.OrderBy(m => m.Name, StringComparer.Ordinal).ThenBy(m => m.Parameters.Count).ToArray();
         }
 
@@ -620,11 +765,26 @@ namespace Rql.Execution
 
         private Func<object, object?> MakeGetter(MemberInfo m)
         {
-            if (Mode == AccessorMode.Compiled) return CompiledGetters.GetOrAdd(m, Compile);
+            if (Mode == AccessorMode.Compiled && IsCompilable(m)) return CompiledGetters.GetOrAdd(m, CompileOnFirstRead);
             return ReflectionGetter(m);
         }
 
-        private static Func<object, object?> Compile(MemberInfo m)
+        /// <summary>
+        /// Whether a getter may be an expression-tree delegate: the member, its declaring type and its type are visible and the
+        /// declaring type is closed. Everything else is read by reflection, which needs no access-check bypass (Mono has crashed
+        /// compiling getters of internal engine types, ADR-0016).
+        /// </summary>
+        internal static bool IsCompilable(MemberInfo m) =>
+            m.DeclaringType is Type d && d.IsVisible && TypeOf(m).IsVisible && !d.ContainsGenericParameters && !d.IsPointer && !d.IsByRef && !Construction.IsByRefLike(d);
+
+        /// <summary>Compiles only when a value is read: describing or enumerating types never runs the expression compiler.</summary>
+        private static Func<object, object?> CompileOnFirstRead(MemberInfo m)
+        {
+            Func<object, object?>? compiled = null;
+            return o => (compiled ??= Compile(m))(o);
+        }
+
+        internal static Func<object, object?> Compile(MemberInfo m)
         {
             try
             {
@@ -635,10 +795,8 @@ namespace Rql.Execution
                 var body = Expression.Convert(access, typeof(object));
                 return Expression.Lambda<Func<object, object?>>(body, obj).Compile();
             }
-            catch (PlatformNotSupportedException) { }
-            catch (NotSupportedException) { }
-            catch (InvalidOperationException) { }
-            return ReflectionGetter(m);
+            // A shape the compiler refuses (the exception type differs per runtime): reflection reads it or reports why not.
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return ReflectionGetter(m); }
         }
 
         private static Func<object, object?> ReflectionGetter(MemberInfo m)
@@ -665,9 +823,11 @@ namespace Rql.Execution
             return null;
         }
 
+        private static string Brackets(Type array) => "[" + new string(',', array.GetArrayRank() - 1) + "]";
+
         public static string ShortName(Type t)
         {
-            if (t.IsArray) return ShortName(t.GetElementType()!) + "[]";
+            if (t.IsArray) return ShortName(t.GetElementType()!) + Brackets(t);
             var n = t.Name;
             int tick = n.IndexOf('`');
             return tick >= 0 ? n.Substring(0, tick) : n;
@@ -690,7 +850,7 @@ namespace Rql.Execution
             if (Aliases.TryGetValue(t, out var a)) return a;
             var u = Nullable.GetUnderlyingType(t);
             if (u != null) return Friendly(u, leaf) + "?";
-            if (t.IsArray) return Friendly(t.GetElementType()!, leaf) + "[]";
+            if (t.IsArray) return Friendly(t.GetElementType()!, leaf) + Brackets(t);
             // Virtual maps read like any other string-keyed map in schemas (spec §13).
             if (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(VirtualMap<>))
                 return "Dictionary<string, " + Friendly(t.GetGenericArguments()[0], leaf) + ">";

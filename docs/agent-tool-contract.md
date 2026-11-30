@@ -7,12 +7,12 @@ recommended for MCP integrations.
 |---|---|---|
 | `rql_query` | `query: string` | Read-only execution. A plan containing `set`/`call` fails with `permission-denied`. Several statements separated by `;` all run (spec §14). |
 | `rql_mutate` | `query: string`, `dry_run?: bool` | Only offered when the task/host allows changes. Last stage must be `set` or `call` (or `where` / `sort` / `first` / `skip` / `select` after a `call` of read-only methods, spec §8 "Reading call results"). All-or-nothing; returns a receipt. Several statements separated by `;`: each must end with `set` / `call` (or read stages after a `call`) and is its own all-or-nothing change; nothing runs unless all parse and end with `set` / `call`, the first failure stops the rest (spec §14). |
-| `rql_schema` | `type?: string` | Sources plus every reachable type with members (`name type`, `ro` when read-only under mutation, descriptions), methods, enum values. Derived types list only their added members. |
+| `rql_schema` | `type?: string` | Sources plus every reachable type with members (`name type`, `ro` when read-only under mutation, `wo` when write-only (set, never read), descriptions), methods, enum values. Derived types list only their added members. |
 
 ## Result rendering
 
 * **table** (default for agents): optional diagnostic lines (`error|warning <code>: <message> — hint: <hint>`),
-  a header line (`N results` or `N of M (truncated; …)`, `DRY RUN — nothing changed;` for dry runs),
+  a header line (`N results`, `N of M (truncated; …)` or, for a sequence too long or endless to count, `N of an unknown total (truncated)`, `DRY RUN — nothing changed;` for dry runs),
   then `col|col|…` and one row per line. Objects render as `Type#id(Name)`, structs/maps as
   `{k:v,…}`, lists as `[a,b]`, strings unquoted unless ambiguous (quoted strings escape only `"`, `\` and control
   characters; other Unicode, emoji included, stays raw). Fractional numbers show at most 15 significant digits

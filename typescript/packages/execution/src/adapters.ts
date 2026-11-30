@@ -26,7 +26,8 @@ export interface EncodeContext {
 export interface VirtualMemberSpec<T extends object, V = unknown> {
   /** Declared type (describe, coercion of written values). Default `any`. */
   type?: TypeRef;
-  get(target: T): V;
+  /** Absent: a write-only member (spec §3), which can be set and is never read. */
+  get?(target: T): V;
   /** Optional setter; MUST round-trip the getter (`set(get())` restores the state) for rollbacks. */
   set?(target: T, value: V): void;
   /** Runs while a mutation is planned (before any write); returns a rejection reason, or undefined to accept. */

@@ -171,6 +171,8 @@ struct Slot {
         return static_cast<size_t>(index < 0 ? n + index : index);
     }
 
+    bool can_read() const { return kind != Member || member->can_read(); }
+
     Value get(const Value& c) const {
         switch (kind) {
             case Member: return member->getter(c.ptr());
@@ -338,6 +340,10 @@ Slot resolve(Exec& x, const Value& root, const std::vector<Segment>& segs, Value
             return slot;
         }
         // A destroyed intermediate object reads as null: the path cannot be written (nothing changes).
+        if (!slot.can_read())
+            throw RqlException("writeonly-member",
+                               "cannot set '" + label + "' on " + x.ref_of(root) + ": '" + segs[i].to_string() + "' is write-only, so its value cannot be changed in part",
+                               "set the whole value: set " + raw_label(std::vector<Segment>(segs.begin(), segs.begin() + static_cast<std::ptrdiff_t>(i) + 1)) + " = \xE2\x80\xA6");
         Value next = x.live(read_through(slot, safe_get(slot, cur, label)));
         if (next.is_null() || next.is_missing())
             throw RqlException("coercion-failed", "cannot set '" + label + "': '" + segs[i].to_string() + "' is null on " + x.ref_of(root));
@@ -378,6 +384,7 @@ struct PlannedWrite {
     std::string ref;     // the receipt's $ref: the target's, or for an entry the owner of the change (spec §8)
     std::shared_ptr<const std::vector<Segment>> owned;  // rewritten entry segments (`segments` points into it)
     Value planned;  // the coerced value the query asked for (new_value becomes the read-back after the write)
+    bool write_only = false;  // there is no old value (spec §8)
 };
 
 /// Where a set target writes (spec §8): for a map entry streamed from a map, `Value.p` (or `p`, which reads through to
@@ -442,6 +449,7 @@ Value read_back(Exec& x, const PlannedWrite& w) {
         const std::vector<Segment>& segs = *w.segments;
         for (size_t i = 0;; ++i) {
             Slot slot = slot_of(x, cur, segs[i], w.label);
+            if (!slot.can_read()) return w.new_value;
             Value v = slot.get(cur);
             if (i + 1 == segs.size()) return snapshot(v);
             if (v.is_null() || v.is_missing()) return w.new_value;
@@ -929,13 +937,14 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
                 rejected = slot.validate(container, *coerced);
             if (!rejected.empty())
                 throw RqlException("invalid-value", "invalid value " + value_text(nv) + " for '" + label + "' on " + item_ref + ": " + rejected);
-            writes.push_back({root, &segs, label, snapshot(safe_get(slot, container, label)), *coerced, owner, item, origin ? x.ref_of(owner) : item_ref, owned, *coerced});
+            writes.push_back({root, &segs, label, slot.can_read() ? snapshot(safe_get(slot, container, label)) : Value::null(), *coerced, owner, item,
+                              origin ? x.ref_of(owner) : item_ref, owned, *coerced, !slot.can_read()});
         }
     }
 
     auto to_records = [&] {
         std::vector<MutationRecord> out;
-        for (auto& w : writes) out.push_back({w.target, w.owner, w.label, w.old_value, w.new_value, nullptr, {}});
+        for (auto& w : writes) out.push_back({w.target, w.owner, w.label, w.old_value, w.new_value, nullptr, {}, !w.write_only});
         return out;
     };
     std::vector<MutationRecord> records;  // built once, shared by the batch validator and both hooks
@@ -944,23 +953,40 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
     if (!has_hooks(x)) records.clear();
     before_write(x, records);
     if (!x.options.dry_run) {
+        // Write-only members last: they cannot be restored, so everything that can fail before them does (spec §8).
+        std::vector<PlannedWrite*> order;
+        for (bool write_only : {false, true})
+            for (auto& w : writes)
+                if (w.write_only == write_only) order.push_back(&w);
         size_t applied = 0;
+        auto restore = [&](PlannedWrite& w) { return !capture_failure([&] { assign(x, w.item, *w.segments, w.old_value); }); };
         std::optional<std::string> failure = capture_failure([&] {
-            for (; applied < writes.size(); ++applied) assign(x, writes[applied].item, *writes[applied].segments, writes[applied].new_value);
+            for (; applied < order.size(); ++applied) assign(x, order[applied]->item, *order[applied]->segments, order[applied]->new_value);
         });
         if (failure) {
             // The failed write itself is restored too: adapter setters may change state before throwing.
-            const bool self_restored =
-                !capture_failure([&] { assign(x, writes[applied].item, *writes[applied].segments, writes[applied].old_value); });
-            size_t rollback_failures = 0;
+            PlannedWrite& failed = *order[applied];
+            const bool self_restored = !failed.write_only && restore(failed);
+            size_t rollback_failures = 0, lost = 0;
+            std::vector<std::string> lost_labels;  // write-only ones that were written
+            for (size_t k = 0; k < applied; ++k)
+                if (order[k]->write_only) {
+                    ++lost;
+                    if (std::find(lost_labels.begin(), lost_labels.end(), order[k]->label) == lost_labels.end()) lost_labels.push_back(order[k]->label);
+                }
             for (size_t k = applied; k-- > 0;)
-                if (capture_failure([&] { assign(x, writes[k].item, *writes[k].segments, writes[k].old_value); })) ++rollback_failures;
+                if (!order[k]->write_only && !restore(*order[k])) ++rollback_failures;
+            const std::string restorable = std::to_string(applied - lost);
             std::string rolled = rollback_failures == 0
-                                     ? std::to_string(applied) + " earlier write(s) were rolled back"
-                                     : "rolling back " + std::to_string(applied) + " earlier write(s) FAILED for " +
+                                     ? restorable + " earlier write(s) were rolled back"
+                                     : "rolling back " + restorable + " earlier write(s) FAILED for " +
                                            std::to_string(rollback_failures) + " of them - state may be partially modified";
-            if (!self_restored) rolled += "; restoring '" + writes[applied].label + "' itself also failed, so it may be partially modified";
-            throw RqlException("coercion-failed", "write '" + writes[applied].label + "' failed (" + *failure + "); " + rolled);
+            if (lost > 0)
+                rolled += "; " + std::to_string(lost) + " earlier write(s) to write-only members (" + join(lost_labels, ", ") +
+                          ") could NOT be restored: they have no readable old value";
+            if (failed.write_only) rolled += "; '" + failed.label + "' is write-only, so what it changed before it failed could not be restored";
+            else if (!self_restored) rolled += "; restoring '" + failed.label + "' itself also failed, so it may be partially modified";
+            throw RqlException("coercion-failed", "write '" + failed.label + "' failed (" + *failure + "); " + rolled);
         }
         // The receipt (and the committed hook) report what the host stored, which a setter may have clamped (spec §8).
         for (size_t k = 0; k < writes.size(); ++k) {
@@ -975,11 +1001,11 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
     int64_t unchanged = 0;
     for (auto& w : writes) {
         // A write the host refused or clamped back to the old value stays listed.
-        if (rql_equal(x, w.old_value, w.planned) == std::optional<bool>(true) && rql_equal(x, w.old_value, w.new_value) == std::optional<bool>(true)) {
+        if (!w.write_only && rql_equal(x, w.old_value, w.planned) == std::optional<bool>(true) && rql_equal(x, w.old_value, w.new_value) == std::optional<bool>(true)) {
             ++unchanged;
             continue;
         }
-        rows.push_back({Value::string(w.ref), Value::string(w.label), w.old_value, w.new_value});
+        rows.push_back({Value::string(w.ref), Value::string(w.label), w.write_only ? Value::string("(write-only)") : w.old_value, w.new_value});
     }
     QueryResult r = enc.rows({"$ref", "member", "old", "new"}, rows, "changes");
     r.dry_run = x.options.dry_run;

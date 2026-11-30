@@ -120,7 +120,7 @@ public:
     bool contains(const std::string& name) const;
 
     /// Add (or replace) a virtual member. `self` passed to get/set/validate is a pointer to the
-    /// ADAPTER's target type (upcast from the configured type). set empty = read-only. Virtual
+    /// ADAPTER's target type (upcast from the configured type). set empty = read-only; get empty = write-only (spec §3). Virtual
     /// members are non-owning by default (computed values are not structural children).
     MemberTable& add(std::string name, const TypeDescriptor* type, Getter get, Setter set = {}, Validator validate = {},
                      std::string description = {}, bool owning = false, bool nullable = false);
@@ -134,6 +134,28 @@ public:
             R tmp = get(*static_cast<T*>(self));
             return snapshot(Traits<R>::get(*r, tmp));
         }, {}, {}, std::move(description), false, Traits<R>::nullable);
+    }
+
+    /// Typed write-only virtual member (spec §3): set(T&, R), validate as for property (nullptr for none). Nothing reads it.
+    template <class T, class R, class S, class V>
+    MemberTable& write_only(std::string name, S set, V validate, std::string description = {}) {
+        TypeRegistry* r = &registry_;
+        Validator val;
+        if constexpr (!std::is_same_v<V, std::nullptr_t>) {
+            val = [r, validate](void* self, const Value& v) -> std::string {
+                R tmp{};
+                Traits<R>::set(*r, tmp, v);
+                return validate(*static_cast<T*>(self), tmp);
+            };
+        }
+        return add(
+            std::move(name), Traits<R>::type(*r), {},
+            [r, set](void* self, const Value& v) {
+                R tmp{};
+                Traits<R>::set(*r, tmp, v);
+                set(*static_cast<T*>(self), std::move(tmp));
+            },
+            std::move(val), std::move(description), false, Traits<R>::nullable);
     }
 
     /// Typed writable virtual member: get(T&) -> R, set(T&, R) (may throw → rollback),

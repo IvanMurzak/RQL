@@ -1,0 +1,259 @@
+using System;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.Collections.ObjectModel;
+using System.Dynamic;
+using System.IO;
+using System.Linq;
+using System.Numerics;
+using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+using Rql.Execution;
+using Xunit;
+
+namespace Rql.Tests
+{
+    /// <summary>
+    /// Values of unusual types as results and as arguments: nothing hangs, crashes, runs a getter nobody asked for or silently
+    /// shows or writes a wrong value. One table per direction; both accessor modes.
+    /// </summary>
+    public class ExoticTypesTests
+    {
+        public class Box { public object? V { get; set; } }
+        public class Of<T> { public T V { get; set; } = default!; public List<T>? L { get; set; } }
+        public record Rec(int A, string? B = "b");
+        public record struct RecStruct(int X, int Y);
+        public readonly record struct Frozen(int X);
+        public class Self { public Self? Me { get; set; } public int N { get; set; } = 1; }
+        public class Throwing { public int Get => throw new InvalidOperationException("get"); public int Set { get => 1; set => throw new InvalidOperationException("set"); } }
+        public class ThrowingCtor { public ThrowingCtor() { throw new InvalidOperationException("ctor"); } }
+        public class ThrowingArgs { public ThrowingArgs(int a) { throw new InvalidOperationException("args"); } }
+        public class ReadOnly { public int A { get; } = 1; public readonly int B = 2; public int C { get; private set; } = 3; }
+        public class BadKey { public override string ToString() => throw new InvalidOperationException("key"); }
+        [Flags] public enum Bits { None = 0, A = 1, B = 2 }
+        public enum Small : byte { X = 200 }
+        public interface IHas { int X { get; } int Computed => 9; }
+        public abstract class Abstract : IHas { public int X { get; set; } public abstract int Y { get; set; } }
+        public class Concrete : Abstract { public override int Y { get; set; } = 2; }
+        public class Explicit : IHas { int IHas.X => 4; public int N { get; set; } = 1; }
+        public class Nullables { public int? A = 1; public int? B; public RecStruct? S = new RecStruct(1, 2); public Bits? E = Bits.A; public DateTime? D; public (int, int)? T = (1, 2); public BigInteger? I; }
+        public class Old { [Obsolete] public int O = 1; [Obsolete("x", true)] public int P => 2; }
+
+        /// <summary>Counts every read: none happens unasked (describing, references, schemas, refused literals).</summary>
+        public class Watched
+        {
+            public static int Reads;
+            public int Id { get { Reads++; return 1; } }
+            public int Value { get { Reads++; return 2; } set { } }
+            public Watched? Next { get { Reads++; return null; } set { } }
+        }
+
+        private static string Json(System.Text.Json.Nodes.JsonNode? n) => n == null ? "null"
+            : n.ToJsonString(new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
+
+        private static T InTime<T>(string what, Func<T> f)
+        {
+            var t = Task.Run(f);
+            Assert.True(t.Wait(TimeSpan.FromSeconds(30)), what + " hung");
+            return t.Result;
+        }
+
+        private static readonly Type Opened = typeof(Of<>);
+        private static dynamic Expando() { dynamic d = new ExpandoObject(); d.a = 1; d.b = "x"; return d; }
+        private static object Cyclic(Func<object> make, Action<object> close) { var o = make(); close(o); return o; }
+        private static Exception Thrown() { try { throw new InvalidOperationException("x"); } catch (Exception e) { return e; } }
+        private static unsafe object Pointer() { int x = 1; return System.Reflection.Pointer.Box(&x, typeof(int*)); }
+
+        /// <summary>Values and how they are shown as a member of an object (Present).</summary>
+        private static readonly (string name, Func<object?> make, string json)[] Results =
+        {
+            ("char", () => 'c', "\"c\""), ("decimal", () => 1.5m, "1.5"), ("decimal max", () => decimal.MaxValue, "79228162514264337593543950335"),
+            ("DateTime", () => new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc), "\"2020-01-02T03:04:05.0000000Z\""),
+            ("DateTimeOffset", () => new DateTimeOffset(2020, 1, 2, 3, 4, 5, TimeSpan.FromHours(2)), "\"2020-01-02T03:04:05.0000000+02:00\""),
+            ("TimeSpan", () => TimeSpan.FromSeconds(61), "\"00:01:01\""), ("Guid", () => Guid.Empty, "\"00000000-0000-0000-0000-000000000000\""), ("Uri", () => new Uri("http://a/b"), "\"http://a/b\""),
+            ("BigInteger", () => BigInteger.Pow(10, 30), "1" + new string('0', 30)), ("small BigInteger", () => new BigInteger(5), "5"),
+            ("Half", () => (Half)1.5, "1.5"), ("Half NaN", () => Half.NaN, "\"NaN\""), ("Int128", () => Int128.MaxValue, Int128.MaxValue.ToString()), ("UInt128", () => UInt128.MaxValue, UInt128.MaxValue.ToString()),
+            ("long", () => long.MinValue, "-9223372036854775808"), ("ulong", () => ulong.MaxValue, "18446744073709551615"), ("long past 2^53", () => 9007199254740993L, "9007199254740993"),
+            ("NaN", () => double.NaN, "\"NaN\""), ("-0", () => -0.0, "0"), ("IntPtr", () => (IntPtr)7, "\"7\""), ("UIntPtr", () => (UIntPtr)7, "\"7\""),
+            ("flags", () => Bits.A | Bits.B, "\"A, B\""), ("undefined enum", () => (Bits)64, "\"64\""), ("byte enum", () => Small.X, "\"X\""),
+            ("jagged", () => new[] { new[] { 1, 2 }, new[] { 3 } }, "[[1,2],[3]]"), ("2-d", () => new[,] { { 1, 2 }, { 3, 4 } }, "[[1,2],[3,4]]"),
+            ("3-d", () => new[,,] { { { 1 }, { 2 } } }, "[[[1],[2]]]"), ("empty 2-d", () => new int[2, 0], "[[],[]]"), ("non-zero based", () => Array.CreateInstance(typeof(int), new[] { 1, 2 }, new[] { 5, 5 }), "[[0,0]]"),
+            ("struct keys", () => new Dictionary<RecStruct, int> { [new RecStruct(1, 2)] = 3 }, "{\"RecStruct { X = 1, Y = 2 }\":3}"), ("enum keys", () => new Dictionary<Bits, int> { [Bits.A] = 3 }, "{\"A\":3}"),
+            ("object keys", () => new Dictionary<object, int> { [1] = 4, [new BadKey()] = 5 }, "{\"1\":4,\"BadKey\":5}"),
+            ("HashSet", () => new HashSet<int> { 1, 2 }, "[1,2]"), ("Queue", () => new Queue<int>(new[] { 1, 2 }), "[1,2]"), ("LinkedList", () => new LinkedList<int>(new[] { 1 }), "[1]"),
+            ("ImmutableArray", () => ImmutableArray.Create(1, 2), "[1,2]"), ("default ImmutableArray", () => default(ImmutableArray<int>), "{\"$error\":\"getter-threw\"}"),
+            ("ReadOnlyCollection", () => new ReadOnlyCollection<int>(new[] { 1 }), "[1]"), ("ArraySegment", () => new ArraySegment<int>(new[] { 1, 2, 3 }, 1, 2), "[2,3]"), ("default ArraySegment", () => default(ArraySegment<int>), "{\"$error\":\"getter-threw\"}"),
+            ("Memory", () => new Memory<int>(new[] { 1 }), "{\"Length\":1,\"IsEmpty\":false}"), ("lookup", () => new[] { 1, 2, 3 }.ToLookup(x => x % 2), "[[1,3],[2]]"), ("BitArray", () => new BitArray(2), "[false,false]"),
+            ("Expando", () => Expando(), "{\"a\":1,\"b\":\"x\"}"), ("anonymous", () => new { a = 1, b = new { c = 2 } }, "{\"a\":1,\"b\":{\"c\":2}}"),
+            ("record", () => new Rec(1), "{\"A\":1,\"B\":\"b\"}"), ("record struct", () => new RecStruct(1, 2), "{\"X\":1,\"Y\":2}"), ("Tuple", () => Tuple.Create(1, "a"), "{\"Item1\":1,\"Item2\":\"a\"}"), ("ValueTuple", () => (1, (2, "x")), "{\"Item1\":1,\"Item2\":{\"Item1\":2,\"Item2\":\"x\"}}"),
+            ("nullables", () => new Nullables(), "{\"A\":1,\"B\":null,\"S\":{\"X\":1,\"Y\":2},\"E\":\"A\",\"D\":null,\"T\":{\"Item1\":1,\"Item2\":2},\"I\":null}"),
+            ("nested generics", () => new Of<Of<int>> { V = new Of<int> { V = 3, L = new List<int> { 1 } } }, "{\"V\":{\"V\":3,\"L\":[1]},\"L\":null}"),
+            ("interface and base", () => new Concrete { X = 1 }, "{\"X\":1,\"Y\":2}"), ("explicit interface", () => new Explicit(), "{\"N\":1}"), ("obsolete", () => new Old(), "{\"O\":1,\"P\":2}"),
+            ("throwing getter", () => new Throwing(), "{\"Get\":{\"$error\":\"getter-threw\"},\"Set\":1}"), ("read-only", () => new ReadOnly(), "{\"B\":2,\"A\":1,\"C\":3}"),
+            ("cyclic list", () => Cyclic(() => new List<object>(), o => ((List<object>)o).Add(o)), "[\"…\"]"), ("cyclic map", () => Cyclic(() => new Dictionary<string, object>(), o => ((Dictionary<string, object>)o).Add("a", o)), "{\"a\":\"…\"}"),
+            // Getters of the base library that run code, wait or allocate are read only when named; reflection is shown as text.
+            ("Lazy", () => new Lazy<int>(() => throw new InvalidOperationException("ran")), "{\"IsValueCreated\":false}"), ("ThreadLocal", () => new ThreadLocal<int>(() => throw new InvalidOperationException("ran")), "{\"Values\":{\"$error\":\"getter-threw\"},\"IsValueCreated\":false}"),
+            ("ValueTask", () => new ValueTask<int>(new TaskCompletionSource<int>().Task), "{\"IsCompleted\":false,\"IsCompletedSuccessfully\":false,\"IsFaulted\":false,\"IsCanceled\":false}"),
+            ("CancellationToken", () => CancellationToken.None, "{\"IsCancellationRequested\":false,\"CanBeCanceled\":false}"), ("WeakReference", () => new WeakReference("x"), "{\"TrackResurrection\":false,\"IsAlive\":true,\"Target\":\"x\"}"),
+            ("Type", () => typeof(string), "\"System.String\""), ("open type", () => Opened, "\"Rql.Tests.ExoticTypesTests+Of`1\""), ("MethodInfo", () => typeof(object).GetMethod("ToString"), "\"System.String ToString()\""), ("Assembly", () => typeof(Enumerable).Assembly, "\"" + typeof(Enumerable).Assembly.FullName + "\""),
+            ("Exception", () => new Exception("m"), "{\"TargetSite\":null,\"Message\":\"m\",\"Data\":{},\"InnerException\":null,\"HelpLink\":null,\"Source\":null,\"HResult\":-2146233088,\"StackTrace\":null}"),
+            ("SafeHandle", () => new SafeFileHandle(), "{\"IsClosed\":false,\"IsInvalid\":true,\"IsAsync\":false}"), ("pointer", () => Pointer(), "{}"),
+            ("closed stream", () => Cyclic(() => new MemoryStream(), o => ((IDisposable)o).Dispose()), "{\"CanRead\":false,\"CanWrite\":false,\"CanSeek\":false,\"CanTimeout\":false,\"Length\":{\"$error\":\"getter-threw\"},\"Position\":{\"$error\":\"getter-threw\"},\"ReadTimeout\":{\"$error\":\"getter-threw\"},\"WriteTimeout\":{\"$error\":\"getter-threw\"},\"Capacity\":{\"$error\":\"getter-threw\"}}"),
+            ("4 wrappers", () => new Of<Of<Of<int>>> { V = new Of<Of<int>> { V = new Of<int> { V = 1 } } }, "{\"V\":{\"V\":{\"V\":1,\"L\":null},\"L\":null},\"L\":null}"),
+        };
+
+        [Fact]
+        public void AsResults()
+        {
+            foreach (var mode in new[] { AccessorMode.Compiled, AccessorMode.Reflection })
+                foreach (var (name, make, json) in Results)
+                {
+                    var e = new RqlEngine(mode);
+                    Assert.Equal((name, $"{{\"V\":{json}}}"), (name, InTime(name, () => Json(e.Present(new Box { V = make() }, 5).Items![0]))));
+                    // As a query result, streamed, as a key, described and compared: no crash, whatever the answer.
+                    e.AddSource("b", () => new Box { V = make() });
+                    foreach (var query in new[] { "b | select V", "b | get V", "b | distinct V", "b | group-by V", "b | describe", "b | get V | describe", "b | where V == V", "b | sort V", "b | recurse", "b | select V.Count V[0] len(V)", "b | where V > 1" })
+                    {
+                        var r = InTime(name + ": " + query, () => e.Execute(query));
+                        Assert.True(r.Ok || r.Diagnostics[0].Code == "getter-threw", $"{name}: {query}: {r.Diagnostics.FirstOrDefault()?.Message}");
+                    }
+                }
+        }
+
+        /// <summary>
+        /// Text given for a type and the value it makes as Present shows it, or "!" and the start of the refusal.
+        /// </summary>
+        private static readonly (Type type, string text, string expected)[] Arguments =
+        {
+            (typeof(long), "9007199254740993", "9007199254740993"), (typeof(long), "-9223372036854775808", "-9223372036854775808"), (typeof(long), "9223372036854775808", "!out of range for long"), (typeof(long), "1e18", "1000000000000000000"),
+            (typeof(ulong), "18446744073709551615", "18446744073709551615"), (typeof(ulong), "-1", "!out of range for ulong"), (typeof(int), "1.5", "!expected an integer"), (typeof(int), "3000000000", "!out of range for int"), (typeof(int), "9007199254740993", "!out of range for int"), (typeof(byte), "256", "!out of range"),
+            (typeof(BigInteger), "9007199254740993", "9007199254740993"), (typeof(BigInteger), "\"100000000000000000000000\"", "100000000000000000000000"), (typeof(BigInteger), "1.5", "!expected an integer"), (typeof(BigInteger), "\"x\"", "!expected an integer (or its digits as text)"),
+            (typeof(Int128), "\"170141183460469231731687303715884105727\"", "170141183460469231731687303715884105727"), (typeof(Int128), "\"170141183460469231731687303715884105728\"", "!out of range for Int128"), (typeof(UInt128), "-1", "!out of range"), (typeof(Half), "1.5", "1.5"), (typeof(Half), "\"1\"", "!expected a number"),
+            (typeof(char), "\"a\"", "\"a\""), (typeof(char), "\"ab\"", "!expected char"), (typeof(decimal), "0.1", "0.1"),
+            (typeof(DateTime), "\"2020-01-02T03:04:05Z\"", "\"2020-01-02T03:04:05.0000000Z\""), (typeof(DateTime), "\"2020-01-02T03:04:05.5\"", "\"2020-01-02T03:04:05.5000000\""), (typeof(DateTime), "\"2020-01-02\"", "\"2020-01-02T00:00:00.0000000\""), (typeof(DateTime), "\"01/02/2020\"", "!expected DateTime as text, e.g. "), (typeof(DateTime?), "null", "null"),
+            (typeof(DateTimeOffset), "\"2020-01-02T03:04:05+02:00\"", "\"2020-01-02T03:04:05.0000000+02:00\""), (typeof(DateTimeOffset), "\"2020-01-02T03:04:05Z\"", "\"2020-01-02T03:04:05.0000000+00:00\""), (typeof(DateTimeOffset), "\"2020-01-02T03:04:05\"", "!expected DateTimeOffset"),
+            (typeof(TimeSpan), "\"1.00:01:01.5\"", "\"1.00:01:01.5000000\""), (typeof(TimeSpan), "61", "!expected TimeSpan"), (typeof(Guid), "\"00000000-0000-0000-0000-000000000001\"", "\"00000000-0000-0000-0000-000000000001\""), (typeof(Guid), "\"x\"", "!expected Guid"), (typeof(Uri), "\"http://a/b\"", "\"http://a/b\""), (typeof(Uri), "\"\"", "!expected Uri"),
+            (typeof(int[,]), "[[1, 2], [3, 4]]", "[[1,2],[3,4]]"), (typeof(int[,]), "[[1], [2, 3]]", "!the rows differ in length"), (typeof(int[,]), "[1]", "![0]: expected int[]"), (typeof(int[,]), "[]", "[]"), (typeof(int[,,]), "[[[1], [2]]]", "[[[1],[2]]]"), (typeof(int[][]), "[[1], [2, 3]]", "[[1],[2,3]]"),
+            (typeof(HashSet<int>), "[1, 1]", "[1]"), (typeof(IReadOnlyList<int>), "[1]", "[1]"), (typeof(Collection<int>), "[1]", "[1]"), (typeof(Queue<int>), "[1]", "!collection has no Add"), (typeof(ISet<int>), "[1]", "!unsupported collection type"), (typeof(ImmutableArray<int>), "[1]", "!adding to ImmutableArray<int> failed"), (typeof(ImmutableList<int>), "[1]", "!cannot construct ImmutableList<int>"),
+            (typeof(ReadOnlyCollection<int>), "[1]", "!cannot construct"), (typeof(ArraySegment<int>), "[1]", "!collection has no Add"), (typeof(Memory<int>), "[1]", "!expected Memory"), (typeof(ConcurrentBag<int>), "[1]", "[1]"), (typeof(List<List<List<List<int>>>>), "[[[[1]]]]", "[[[[1]]]]"),
+            (typeof(Dictionary<RecStruct, int>), "{a: 1}", "!invalid key 'a'"), (typeof(Dictionary<Bits, int>), "{A: 1}", "{\"A\":1}"), (typeof(Dictionary<Bits, int>), "{Z: 1}", "!invalid key 'Z'"), (typeof(Dictionary<int, int>), "{\"1\": 2}", "{\"1\":2}"), (typeof(SortedDictionary<object, int>), "{a: 1, b: 2}", "{\"a\":1,\"b\":2}"), (typeof(ExpandoObject), "{a: 1}", "!unsupported map type"), (typeof(ImmutableDictionary<string, int>), "{a: 1}", "!cannot construct"),
+            (typeof(Bits), "\"A, B\"", "\"A, B\""), (typeof(Bits), "64", "!expected one of"), (typeof(Small), "200", "\"X\""), (typeof(Small), "1", "!expected one of"),
+            (typeof(Rec), "{A: 1}", "{\"A\":1,\"B\":\"b\"}"), (typeof(RecStruct?), "{X: 1}", "{\"X\":1,\"Y\":0}"), (typeof(Frozen), "{X: 1}", "{\"X\":1}"), (typeof((int, string)), "{Item2: \"a\"}", "{\"Item1\":0,\"Item2\":\"a\"}"), (typeof(Tuple<int, string>), "{Item1: 1, Item2: \"a\"}", "{\"Item1\":1,\"Item2\":\"a\"}"), (typeof(Of<Of<Of<int>>>), "{V: {V: {V: 1}}}", "{\"V\":{\"V\":{\"V\":1,\"L\":null},\"L\":null},\"L\":null}"),
+            (typeof(Nullables), "{A: null, S: {X: 1}, E: \"B\", D: \"2020-01-01\", T: {Item1: 5}, I: 3}", "{\"A\":null,\"B\":null,\"S\":{\"X\":1,\"Y\":0},\"E\":\"B\",\"D\":\"2020-01-01T00:00:00.0000000\",\"T\":{\"Item1\":5,\"Item2\":0},\"I\":3}"),
+            (typeof(Self), "{Me: {Me: {N: 5}}}", "{\"Me\":{\"Me\":{\"Me\":null,\"N\":5},\"N\":1},\"N\":1}"), (typeof(IHas), "{}", "!IHas is abstract; add \"$type\""), (typeof(IHas), "{\"$type\": \"Concrete\", X: 3, Y: 4}", "{\"X\":3,\"Y\":4}"), (typeof(Abstract), "{X: 1}", "!Abstract is abstract"), (typeof(Explicit), "{X: 1}", "!no member 'X'"),
+            (typeof(Throwing), "{Set: 1}", "!'Set': set"), (typeof(Throwing), "{Get: 1}", "!member 'Get' of Throwing is read-only"), (typeof(ThrowingCtor), "{}", "!the constructor of ThrowingCtor failed: ctor"), (typeof(ThrowingArgs), "{a: 1}", "!the constructor ThrowingArgs(int a) failed: args"), (typeof(ReadOnly), "{A: 1}", "!member 'A' of ReadOnly is read-only"), (typeof(ReadOnly), "{B: 1}", "!member 'B' of ReadOnly is read-only"), (typeof(ReadOnly), "{C: 1}", "!member 'C' of ReadOnly is read-only"),
+            (typeof(IntPtr), "5", "!expected IntPtr"), (typeof(SafeHandle), "{}", "!SafeHandle is abstract"), (typeof(Action), "{}", "!cannot construct Action"), (typeof(Action), "1", "!expected Action"), (typeof(Type), "\"System.String\"", "!expected Type"), (typeof(MethodInfo), "{}", "!MethodInfo is abstract"), (typeof(Stream), "{}", "!Stream is abstract"), (typeof(Task<int>), "{}", "!cannot construct Task<int>"), (typeof(Lazy<int>), "{Value: 1}", "!member 'Value' of Lazy is read-only"),
+            (typeof(WeakReference), "{target: 1}", "!cannot construct"), (typeof(CancellationToken), "{canceled: true}", "!no member 'canceled'"), (typeof(Old), "{O: 3}", "{\"O\":3,\"P\":2}"), (typeof(Self), "[1]", "!expected Self"), (typeof(List<int>), "{a: 1}", "!an object literal cannot become List<int>"),
+        };
+
+        private abstract class SafeHandle : System.Runtime.InteropServices.SafeHandle { private SafeHandle() : base(IntPtr.Zero, true) { } }
+
+        [Fact]
+        public void AsArguments()
+        {
+            foreach (var mode in new[] { AccessorMode.Compiled, AccessorMode.Reflection })
+                foreach (var (type, text, expected) in Arguments)
+                {
+                    var e = new RqlEngine(mode);
+                    e.Mutations.Enabled = true;
+                    string what = $"{TypeModel.FriendlyName(type)} {text}";
+                    var actual = InTime(what, () => e.TryEvaluateValue(text, type, out var v, out var error) ? Json(e.Present(new Box { V = v }, 5).Items![0]).Substring(5).TrimEnd('}') : "!" + error);
+                    if (expected[0] == '!') Assert.True(actual.StartsWith(expected, StringComparison.Ordinal), what + " => " + actual);
+                    else Assert.Equal((what, expected.TrimEnd('}')), (what, actual));
+                    // The same through a member write: what was refused stays refused and changes nothing.
+                    var of = Activator.CreateInstance(typeof(Of<>).MakeGenericType(type))!;
+                    e.AddSource("of", () => of);
+                    var before = of.GetType().GetProperty("V")!.GetValue(of);
+                    var set = InTime(what, () => e.Execute("of | set V = " + text, options: new QueryOptions { AllowMutation = true }));
+                    Assert.Equal((what, expected[0] != '!'), (what, set.Ok));
+                    if (!set.Ok) Assert.True(Equals(before, of.GetType().GetProperty("V")!.GetValue(of)), what + " changed the member");
+                }
+        }
+
+        // Integers share doubles past 2^53: never matched, ordered, grouped or copied as their neighbour.
+        [Fact]
+        public void LargeIntegersAreExact()
+        {
+            const long a = 9007199254740992, b = 9007199254740993;
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            var items = new[] { new Of<long> { V = b }, new Of<long> { V = a } };
+            e.AddSource("i", () => items);
+            string Values(string query) => string.Join(" ", e.Execute(query).Rows!.Select(r => Json(r[0])));
+            Assert.Equal("9007199254740993", Values("i | where V == 9007199254740993 | select V"));
+            Assert.Equal("9007199254740993", Values("i | where V > 9007199254740992 | select V"));
+            Assert.Equal("9007199254740992 9007199254740993", Values("i | sort V | select V"));
+            Assert.Equal("9007199254740993 9007199254740992", Values("i | distinct V | select V"));
+            Assert.True(e.Execute("i | first 1 | set V = 9007199254740995", options: new QueryOptions { AllowMutation = true }).Ok);
+            Assert.Equal(9007199254740995, items[0].V);
+            var wide = new Of<ulong>();
+            e.AddSource("w", () => wide);
+            e.AddSource("n", () => items[0]);
+            e.AddFunction("t.big", _ => b);
+            Assert.True(e.Execute("w | set V = t.big()", options: new QueryOptions { AllowMutation = true }).Ok); // another integer type
+            Assert.Equal((ulong)b, wide.V);
+            // The plan carries it exactly.
+            var plan = RqlParser.Parse("i | where V == 18446744073709551615 and V != -9007199254740993");
+            var back = PlanCodec.Deserialize(PlanCodec.Serialize(plan));
+            Assert.Equal(PlanCodec.Serialize(plan), PlanCodec.Serialize(back));
+            Assert.Contains("18446744073709551615", PlanCodec.Serialize(back));
+            Assert.Contains("-9007199254740993", PlanCodec.Serialize(back));
+        }
+
+        [Fact]
+        public void GridsAreReadByRowAndWrittenWhole()
+        {
+            var grid = new Of<int[,]> { V = new[,] { { 1, 2 }, { 3, 4 } } };
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            e.AddSource("g", () => grid);
+            QueryResult Set(string q) => e.Execute(q, options: new QueryOptions { AllowMutation = true });
+            Assert.Equal("[[3,4],[3,4],3,2,[1,2,3,4],\"!\"]", "[" + string.Join(",", e.Execute("g | select V[1] V[-1] V[1][0] V.Count all = [V[0][0], V[0][1], V[1][0], V[1][1]]").Rows![0].Select(Json)) + ",\"!\"]");
+            Assert.Equal("readonly-member", Set("g | set V[0][1] = 5").Diagnostics[0].Code);
+            Assert.Equal("readonly-member", Set("g | set V[0] = [5, 6]").Diagnostics[0].Code);
+            Assert.Equal(2, grid.V[0, 1]);
+            Assert.True(Set("g | set V = [[7]]").Ok);
+            Assert.Equal(7, grid.V[0, 0]);
+            Assert.Equal("int[,]", TypeModel.FriendlyName(typeof(int[,])));
+        }
+
+        [Fact]
+        public void NoUnaskedGetters()
+        {
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            var w = new Watched();
+            e.AddSource("w", () => w);
+            Watched.Reads = 0;
+            e.DescribeTypes();
+            AgentFormat.Schema(e);
+            e.LiteralShapes(typeof(Watched));
+            Assert.True(e.Execute("w | describe").Ok);
+            Assert.True(e.Execute("w | count").Ok);
+            Assert.False(e.TryEvaluateValue("{Nope: 1}", typeof(Watched), out _, out _));
+            Assert.True(e.TryEvaluateValue("{Value: 1}", typeof(Watched), out _, out _));
+            Assert.Equal(0, Watched.Reads);
+            e.Execute("w | select Value");
+            Assert.Equal(1, Watched.Reads);
+        }
+
+        // Named, the getters that are never read by themselves are read.
+        [Fact]
+        public void NamedOnlyGetters()
+        {
+            var e = new RqlEngine();
+            e.AddSource("b", () => new Box { V = new Lazy<int>(() => 3) });
+            e.AddSource("t", () => new Box { V = typeof(string) });
+            e.AddSource("k", () => new Box { V = Task.FromResult(new Self()) });
+            Assert.Equal("3", Json(e.Execute("b | select V.Value").Rows![0][0]));
+            Assert.Equal("\"String\"", Json(e.Execute("t | select V.Name").Rows![0][0]));
+            Assert.Equal("1", Json(e.Execute("k | select V.Result.N").Rows![0][0]));
+            e.AddSource("p", () => new Box { V = new TaskCompletionSource<Self>().Task });
+            Assert.True(InTime("pending task", () => e.Execute("p | recurse")).Ok);
+        }
+    }
+}

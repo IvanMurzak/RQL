@@ -67,7 +67,7 @@ struct MemberDescriptor {
     bool nullable = false;   // optional<T>, pointers, smart pointers
     bool owning = true;      // false: non-owning reference (not followed by generic recurse)
     bool readonly = false;   // never writable through RQL
-    Getter getter;
+    Getter getter;           // empty: write-only (can be set, never read; spec §3)
     Setter setter;           // empty: not writable
     std::function<bool()> assignable;  // optional runtime check (e.g. owning pointers are never assignable)
     std::string description;
@@ -76,6 +76,9 @@ struct MemberDescriptor {
     /// Adapter validation before any write: returns a rejection reason, empty = accept.
     Validator validate;
 
+    bool can_read() const { return static_cast<bool>(getter); }
+    /// Read implicitly (results, recursion, ref search, identity): neither explicit-only nor write-only.
+    bool implicit() const { return can_read() && !explicit_only; }
     bool has_setter() const { return setter && !readonly && (!assignable || assignable()); }
 };
 
@@ -655,8 +658,10 @@ public:
         auto up = d_->to_base;
         for (const MemberDescriptor& m : b->members) {
             MemberDescriptor c = m;
-            Getter g = m.getter;
-            c.getter = [g, up](void* self) { return g(up(self)); };
+            if (m.getter) {
+                Getter g = m.getter;
+                c.getter = [g, up](void* self) { return g(up(self)); };
+            }
             if (m.setter) {
                 Setter s = m.setter;
                 c.setter = [s, up](void* self, const Value& v) { s(up(self), v); };
@@ -732,6 +737,24 @@ public:
             s(*static_cast<T*>(self), std::move(tmp));
         };
         m.assignable = [r]() { return Traits<R>::assignable(*r); };
+        return *this;
+    }
+
+    /// Write-only property (spec §3): s(T&, R) sets it, nothing reads it.
+    template <class R, class S>
+    ClassBuilder& write_only(std::string name, S s) {
+        TypeRegistry* r = r_;
+        MemberDescriptor m;
+        m.name = std::move(name);
+        m.type = Traits<R>::type(*r);
+        m.nullable = Traits<R>::nullable;
+        m.setter = [r, s](void* self, const Value& v) {
+            R tmp{};
+            Traits<R>::set(*r, tmp, v);
+            s(*static_cast<T*>(self), std::move(tmp));
+        };
+        m.assignable = [r]() { return Traits<R>::assignable(*r); };
+        add(std::move(m));
         return *this;
     }
 

@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Numerics;
 using System.Text.Json.Nodes;
 
 namespace Rql.Execution
@@ -61,17 +62,119 @@ namespace Rql.Execution
             long bytes = 0;
             foreach (var it in items)
             {
-                var n = Encode(it);
-                bytes += n?.ToJsonString().Length ?? 4;
-                if (bytes > _x.MaxOutputBytes && r.Items.Count > 0)
-                {
-                    r.Truncated = true;
-                    r.Diagnostics.Add(Diagnostic.Warning("output-truncated", $"output limited to {_x.MaxOutputBytes} bytes; {r.Items.Count} of {items.Count} items returned", "use select to project fewer members"));
-                    break;
-                }
-                r.Items.Add(n);
+                if (Fits(r, it, ref bytes)) continue;
+                ItemsTruncated(r, items.Count.ToString(CultureInfo.InvariantCulture));
+                break;
             }
             return r;
+        }
+
+        /// <summary>Encodes an item into the result unless it passes the byte budget (the first one always fits).</summary>
+        private bool Fits(QueryResult r, object? item, ref long bytes)
+        {
+            var n = Encode(item);
+            bytes += n?.ToJsonString().Length ?? 4;
+            if (bytes > _x.MaxOutputBytes && r.Items!.Count > 0) return false;
+            r.Items!.Add(n);
+            return true;
+        }
+
+        private void ItemsTruncated(QueryResult r, string total)
+        {
+            r.Truncated = true;
+            r.Diagnostics.Add(Diagnostic.Warning("output-truncated", $"output limited to {_x.MaxOutputBytes} bytes; {r.Items!.Count} of {total} items returned", "use select to project fewer members"));
+        }
+
+        /// <summary>
+        /// The elements of a list as items, up to the byte budget. The total is the list's own count or, for a sequence without
+        /// one, counted within the budgets; when it cannot be (endless, too slow, it throws) the result has none and is truncated.
+        /// </summary>
+        public QueryResult Sequence(object list)
+        {
+            var r = new QueryResult { Ok = true, Kind = ResultKind.Items, Items = new List<JsonNode?>() };
+            _x.BeginOutput();
+            long bytes = 0, read = 0;
+            bool cut = false;
+            int? known = V.KnownCount(list);
+            try
+            {
+                foreach (var it in V.Iterate(list))
+                {
+                    read++;
+                    if (cut || Fits(r, it, ref bytes)) continue;
+                    cut = true;
+                    if (known > read) { read = known.Value; break; }
+                }
+                r.Total = read;
+                if (cut) ItemsTruncated(r, read.ToString(CultureInfo.InvariantCulture));
+            }
+            catch (RqlException ex)
+            {
+                r.Truncated = true;
+                if (cut) ItemsTruncated(r, "an unknown number of");
+                r.Diagnostics.Add(Diagnostic.Warning(ex.Code == "getter-threw" ? ex.Code : "output-truncated",
+                    ex.Code == "getter-threw" ? $"{ex.Message}; {r.Items.Count} item(s) returned" : $"the sequence was not read to its end ({ex.Message}); {r.Items.Count} item(s) returned"));
+            }
+            return r;
+        }
+
+        /// <summary>The size of a collection as text: its own count or counted within the budgets, "?" when neither gives one.</summary>
+        internal static string CountText(object v)
+        {
+            try { return (V.Count(v) ?? 0).ToString(CultureInfo.InvariantCulture); }
+            catch (RqlException) { return "?"; }
+        }
+
+        /// <summary>
+        /// Elements of sequences without a count that this result may still read only to count them: one endless sequence uses it
+        /// up, so many of them do not add up.
+        /// </summary>
+        private long _counting;
+
+        /// <summary>Whether one more element may be read only to count it.</summary>
+        private bool Countable() => ++_counting <= _x.MaxVisited && ((_counting & 15) != 0 || !_x.ReadTimeUp);
+
+        /// <summary>
+        /// Collections, structs and objects written out for one item. Nested lists of fresh lists multiply per level (the byte
+        /// budget only drops whole items), so past this the rest of the item is "…".
+        /// </summary>
+        private const int MaxValues = 100_000;
+
+        private int _values;
+
+        /// <summary>
+        /// Reads a nested collection for the output: <paramref name="add"/> takes each element while there is room and says whether
+        /// it took it. Returns the number of elements it did not take as text, null: none; "?": not known (spec §6).
+        /// </summary>
+        private string? Read(object v, IEnumerable<object?> elements, Func<object?, bool> add, out RqlException? failed)
+        {
+            failed = null;
+            int? known = V.KnownCount(v);
+            long total = 0;
+            int taken = 0;
+            var e = elements.GetEnumerator();
+            try
+            {
+                while (true)
+                {
+                    try { if (!e.MoveNext()) break; }
+                    catch (RqlException ex)
+                    {
+                        if (ex.Code == "getter-threw") failed = ex;
+                        return failed != null ? null : "?";
+                    }
+                    total++;
+                    if (taken < _x.MaxListItems)
+                    {
+                        if (add(e.Current)) taken++;
+                        else if (!Countable()) return "?";
+                    }
+                    else if (known >= total) { total = known.Value; break; }
+                    else if (!Countable()) return "?";
+                }
+            }
+            finally { e.Dispose(); }
+            return total > taken ? (total - taken).ToString(CultureInfo.InvariantCulture) : null;
         }
 
         /// <summary>The lists and maps being encoded (by identity): one nested in itself, or nested deeper than
@@ -82,6 +185,11 @@ namespace Rql.Execution
 
         public JsonNode? Encode(object? v, int depth = 0)
         {
+            if (depth == 0)
+            {
+                _x.BeginOutput();
+                _values = 0;
+            }
             if (v != null && _x.Types.IsDead(v)) return null; // final guard: destroyed objects encode as null
             if (v != null && (_x.Types.Caps & AdapterCaps.Encode) != 0)
             {
@@ -140,8 +248,11 @@ namespace Rql.Execution
                 case MapEntry me:
                     return new JsonObject { ["key"] = Encode(me.Key, depth + 1), ["value"] = Encode(me.Value, depth + 1) };
             }
+            if (V.Exact(v) is BigInteger exact) return JsonNode.Parse(exact.ToString(CultureInfo.InvariantCulture))!;
             if (V.TryNumber(v, out var num)) return Number(num);
+            if (TypeModel.IsReflection(v.GetType())) return JsonValue.Create(v is Type type ? type.FullName ?? type.Name : v.ToString());
             var info = _x.Types.Info(v.GetType());
+            if (info.Kind != TypeKind.Scalar && info.Kind != TypeKind.Enum && ++_values > MaxValues) return JsonValue.Create("…");
             switch (info.Kind)
             {
                 case TypeKind.List:
@@ -150,13 +261,14 @@ namespace Rql.Execution
                     try
                     {
                         var arr = new JsonArray();
-                        int n = 0, total = 0;
-                        foreach (var el in (IEnumerable)v)
+                        var rest = Read(v, V.Iterate(v), el => { arr.Add(Encode(el, depth + 1)); return true; }, out var failed);
+                        if (failed != null)
                         {
-                            total++;
-                            if (n < _x.MaxListItems) { arr.Add(Encode(el, depth + 1)); n++; }
+                            var error = Encode(new RqlError(failed.Code, failed.Message), depth + 1);
+                            if (arr.Count == 0) return error;
+                            arr.Add(error);
                         }
-                        if (total > n) arr.Add(JsonValue.Create("…+" + (total - n).ToString(CultureInfo.InvariantCulture)));
+                        else if (rest != null) arr.Add(JsonValue.Create("…+" + rest));
                         return arr;
                     }
                     finally { _open.Remove(v); }
@@ -167,18 +279,21 @@ namespace Rql.Execution
                     try
                     {
                         var obj = new JsonObject();
-                        int n = 0, total = 0;
-                        foreach (var e in V.EnumerateMap(v, info))
+                        var rest = Read(v, V.EnumerateMap(v, info), e =>
                         {
-                            total++;
-                            if (n >= _x.MaxListItems) continue;
                             var me = (MapEntry)e!;
-                            var key = Compiler.ToText(me.Key);
-                            if (obj.ContainsKey(key)) continue;
+                            var key = KeyText(me.Key);
+                            if (obj.ContainsKey(key)) return false;
                             obj[key] = Encode(me.Value, depth + 1);
-                            n++;
+                            return true;
+                        }, out var failed);
+                        if (failed != null)
+                        {
+                            var error = Encode(new RqlError(failed.Code, failed.Message), depth + 1);
+                            if (obj.Count == 0) return error;
+                            obj["…"] = error;
                         }
-                        if (total > n) obj["…"] = JsonValue.Create("+" + (total - n).ToString(CultureInfo.InvariantCulture));
+                        else if (rest != null) obj["…"] = JsonValue.Create("+" + rest);
                         return obj;
                     }
                     finally { _open.Remove(v); }
@@ -225,14 +340,37 @@ namespace Rql.Execution
                     }
                     if (mi.IsList || mi.IsMap)
                     {
-                        obj[m.Name] = JsonValue.Create(TypeModel.FriendlyName(mv.GetType()) + "[" + (V.Count(mv) ?? 0).ToString(CultureInfo.InvariantCulture) + "]");
+                        obj[m.Name] = JsonValue.Create(TypeModel.FriendlyName(mv.GetType()) + "[" + SizeText(mv) + "]");
                         continue;
                     }
-                    if (mi.IsObject) { obj[m.Name] = mi.IdMember == null && (mi.DisplayMember == null || _expand > 0) && depth < Math.Max(1, _expand) ? Inline(mv, mi, depth + 1) : Summary(mv, mi); continue; }
+                    if (mi.IsObject && !TypeModel.IsReflection(mi.Type)) { obj[m.Name] = mi.IdMember == null && (mi.DisplayMember == null || _expand > 0) && depth < Math.Max(1, _expand) ? Inline(mv, mi, depth + 1) : Summary(mv, mi); continue; }
                 }
                 obj[m.Name] = Encode(mv, depth + 1);
             }
             return obj;
+        }
+
+        /// <summary>The size of a collection that is not written out: its own count, else counted as far as this result may.</summary>
+        private string SizeText(object v)
+        {
+            if (V.KnownCount(v) is int known) return known.ToString(CultureInfo.InvariantCulture);
+            long n = 0;
+            try
+            {
+                foreach (var _ in V.Iterate(v))
+                {
+                    if (!Countable()) return "?";
+                    n++;
+                }
+            }
+            catch (RqlException) { return "?"; }
+            return n.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static string KeyText(object? key)
+        {
+            try { return Compiler.ToText(key); }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return TypeModel.FriendlyName(key!.GetType()); }
         }
 
         public JsonObject Summary(object o, TypeInfo info)

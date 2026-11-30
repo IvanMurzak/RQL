@@ -735,6 +735,12 @@ export function member(x: Exec, v: unknown, site: MemberSite): unknown {
       site.cachedMember = m;
     }
   }
+  if (!m.canRead) {
+    site.writeOnly = true;
+    const refused = `member '${m.name}' of ${info.shortName} is write-only: it can be set, never read`;
+    if (!site.guarded) x.warnOnce('writeonly-member', refused, undefined, site.span);
+    return new ErrorValue('writeonly-member', refused);
+  }
   site.hits++;
   x.membersRead++;
   try {
@@ -878,19 +884,27 @@ export function equal(x: Exec, a: unknown, b: unknown): Truth {
 function listEqual(x: Exec, a: object, ia: TypeInfo, b: object, ib: TypeInfo): Truth {
   if (a === b) return true;
   if (compareDepth >= MAX_COMPARE_DEPTH) return undefined; // a list nested this deep (or containing itself) is not compared
-  const ea = [...elements(a, ia)];
-  const eb = [...elements(b, ib)];
-  if (ea.length !== eb.length) return false;
+  const eb = elements(b, ib)[Symbol.iterator]();
   let unknown = false;
+  let ended = false;
   compareDepth++;
   try {
-    for (let i = 0; i < ea.length; i++) {
-      const r = equal(x, x.live(ea[i] ?? null), x.live(eb[i] ?? null));
+    // Read only as far as needed: up to the first difference, a length included.
+    for (const el of elements(a, ia)) {
+      const other = eb.next();
+      if (other.done === true) {
+        ended = true;
+        return false;
+      }
+      const r = equal(x, x.live(el ?? null), x.live(other.value ?? null));
       if (r === false) return false;
       if (r === undefined) unknown = true;
     }
+    if (eb.next().done !== true) return false;
+    ended = true;
   } finally {
     compareDepth--;
+    if (!ended) eb.return?.();
   }
   return unknown ? undefined : true;
 }

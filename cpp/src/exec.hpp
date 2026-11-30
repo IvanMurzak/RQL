@@ -69,6 +69,7 @@ public:
     const AdaptedType* adapted() const { return a_; }
     const std::vector<MemberDescriptor>& members() const { return a_ && a_->owns_members ? a_->members : t_->members; }
     /// Members read implicitly (generic recurse, inline/struct encoding, ref search, distinct): no explicit-only.
+    /// Skip those that are not can_read() (write-only members).
     const std::vector<MemberDescriptor>& implicit_members() const { return a_ && a_->has_explicit_only ? a_->implicit : members(); }
     const MemberDescriptor* find(const std::string& name) const { return find_member_in(members(), name); }
     const MemberDescriptor* id() const { return a_ && a_->owns_members ? a_->id : t_->id_member(); }
@@ -124,6 +125,8 @@ struct MemberSite {
     std::vector<std::string> row_columns;  // columns of a multi-column row that lacked the member
     bool group_rows = false;               // those rows were group-by rows (hint: aggregate their items)
     bool bare = false;                     // first segment of a relative path (no `on`)
+    bool write_only = false;               // a write-only member was named (spec §3): its reads are errors
+    std::string refused;                   // that error's text
     bool guarded = false;                  // read inside has(): never the cause of an empty mutation (spec §8)
     const TypeDescriptor* cached_type = nullptr;
     const MemberDescriptor* cached_member = nullptr;

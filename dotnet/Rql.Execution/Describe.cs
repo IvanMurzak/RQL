@@ -52,6 +52,7 @@ namespace Rql.Execution
             {
                 var mo = new JsonObject { ["name"] = m.Name, ["type"] = model.FriendlyNameOf(m.Type) };
                 if (showWritable && m.CanWrite) mo["writable"] = true;
+                if (!m.CanRead) mo["writeOnly"] = true;
                 if (m.ExplicitOnly) mo["explicitOnly"] = true;
                 if (m.Description != null) mo["description"] = m.Description;
                 members.Add(mo);
@@ -68,10 +69,10 @@ namespace Rql.Execution
 
         /// <summary>
         /// All types statically reachable from the given roots through member types, element types and
-        /// concrete subclasses defined in the same assembly (polymorphic collections); with <paramref name="parameters"/> the
-        /// parameters of the constructors literals bind too.
+        /// concrete subclasses defined in the same assembly (polymorphic collections); and the parameters of the constructors
+        /// literals bind, for the types <paramref name="byConstructor"/> says are built by one (null: none).
         /// </summary>
-        public static List<Type> Reachable(TypeModel model, IEnumerable<Type> roots, int max = 200, bool parameters = false)
+        public static List<Type> Reachable(TypeModel model, IEnumerable<Type> roots, int max = 200, Func<TypeInfo, bool>? byConstructor = null)
         {
             var result = new List<Type>();
             var seen = new HashSet<Type>();
@@ -91,7 +92,7 @@ namespace Rql.Execution
                 if (info.Kind == TypeKind.Scalar || t == typeof(object)) continue;
                 result.Add(t);
                 foreach (var m in info.Members) queue.Enqueue(m.Type);
-                if (parameters && info.Construction.ByConstructor)
+                if (byConstructor != null && byConstructor(info))
                     foreach (var p in info.Construction.Candidates.SelectMany(c => c.Parameters).Where(p => p.Nameable)) queue.Enqueue(p.Type);
                 if (info.Kind == TypeKind.Object)
                 {

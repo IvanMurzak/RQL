@@ -3006,6 +3006,81 @@ void call_read_tests() {
     check(first_code(typo) == "unknown-member" && hill.raises == 7, "call read: a plan ending with the call keeps the typo rule");
 }
 
+// ------------------------------------------------------------------ write-only members and failing lists (ADR-0016)
+
+struct Door {
+    int Id = 7;
+    int Level = 1;
+    int opened = 0;
+    std::string code;
+};
+struct Gate : Door {};
+
+/// Two elements, then it throws.
+class FailingList final : public rql::IListAdapter {
+public:
+    explicit FailingList(size_t after) : after_(after) {}
+    size_t size() const override { return 5; }
+    rql::Value at(size_t i) const override {
+        if (i >= after_) throw std::runtime_error("boom");
+        return rql::Value::number(static_cast<double>(i));
+    }
+    const rql::TypeDescriptor* type() const override { return nullptr; }
+
+private:
+    size_t after_;
+};
+
+void write_only_tests() {
+    rql::TypeRegistry reg;
+    reg.object<Door>("Door")
+        .member("Id", &Door::Id)
+        .member("Level", &Door::Level)
+        .write_only<std::string>("Code",
+                                 [](Door& d, std::string v) {
+                                     d.code = v;
+                                     if (v == "broken") throw std::runtime_error("lock is broken");
+                                     ++d.opened;
+                                 })
+        .write_only<std::string>("Hidden", [](Door&, std::string) {});
+    reg.object<Gate>("Gate").base<Door>();
+    Gate gate;
+    rql::Engine e(reg);
+    e.add_object_source("d", &gate);
+    e.mutations().enabled = true;
+    std::vector<rql::MutationRecord> seen;
+    e.mutations().committed = [&](const std::vector<rql::MutationRecord>& records) { seen = records; };
+    auto set = [&](const std::string& assigns) { return run(e, R"J({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"set","assign":[)J" + assigns + "]}]}", true); };
+    const std::string code = R"J({"target":{"path":["Code"]},"value":{"lit":"1234"}})J";
+    for (int i = 1; i <= 2; ++i) {
+        auto r = set(code);
+        check(r.ok && r.rows && r.rows->size() == 1 && (*r.rows)[0][2].as_string() == "(write-only)" && (*r.rows)[0][3].as_string() == "1234" && gate.opened == i,
+              "write-only: set (an inherited one), listed every time");
+    }
+    check(seen.size() == 1 && !seen[0].old_known && seen[0].old_value.is_null(), "write-only: records know that there is no old value");
+    auto read = run(e, R"J({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"select","fields":[{"name":"c","expr":{"path":["Code"]}},{"name":"h","expr":{"call":"has","args":[{"path":["Code"]}]}}]}]})J");
+    check(read.ok && read.rows && (*read.rows)[0][0].contains("$error") && (*read.rows)[0][1].as_bool() && read.diagnostics.size() == 1 &&
+              read.diagnostics[0].message == "member 'Code' of Gate is write-only: it can be set, never read",
+          "write-only: naming it is an error value and a warning");
+    auto failed = set(R"J({"target":{"path":["Hidden"]},"value":{"lit":"x"}},{"target":{"path":["Code"]},"value":{"lit":"broken"}},{"target":{"path":["Level"]},"value":{"lit":9}})J");
+    check(first_code(failed) == "coercion-failed" && gate.Level == 1 && gate.code == "broken" &&
+              failed.diagnostics[0].message ==
+                  "write 'Code' failed (lock is broken); 1 earlier write(s) were rolled back; 1 earlier write(s) to write-only members (Hidden) could NOT be restored: "
+                  "they have no readable old value; 'Code' is write-only, so what it changed before it failed could not be restored",
+          "write-only: written last, what cannot be restored is said");
+    auto described = run(e, R"J({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"describe"}]})J", false);
+    check(described.ok && described.types && described.types->dump().find(R"J({"name":"Code","type":"string","writable":true,"writeOnly":true})J") != std::string::npos, "write-only: describe");
+
+    for (size_t after : {size_t(0), size_t(2)}) {
+        rql::Value list = rql::Value::list(std::make_shared<FailingList>(after));
+        e.add_function("t.failing", [list](const std::vector<rql::Value>&) { return list; });
+        auto shown = run(e, R"J({"rql":"0.1","source":{"list":[{"lit":1}]},"stages":[{"op":"select","fields":[{"name":"v","expr":{"call":"t.failing","args":[]}}]}]})J");
+        const rql::Json* cell = shown.ok && shown.rows ? &(*shown.rows)[0][0] : nullptr;
+        check(cell && (after == 0 ? cell->contains("$error") : cell->is_array() && cell->size() == 3 && cell->at(2).contains("$error")),
+              "failing list: shown up to the error");
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) repo_root = argv[1];
     try {
@@ -3026,6 +3101,7 @@ int main(int argc, char** argv) {
         hint_tests();
         dynamic_subtype_tests();
         call_read_tests();
+        write_only_tests();
     } catch (const std::exception& ex) {
         std::cout << "FATAL " << ex.what() << "\n";
         return 2;

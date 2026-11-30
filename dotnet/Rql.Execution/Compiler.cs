@@ -238,7 +238,7 @@ namespace Rql.Execution
         private static object MapMeta(object list, Func<object?, object?> f)
         {
             var r = new List<object?>();
-            foreach (var e in (IEnumerable)list)
+            foreach (var e in V.Iterate(list))
             {
                 var v = f(e);
                 if (!(v is Missing)) r.Add(v);
@@ -276,7 +276,7 @@ namespace Rql.Execution
                         if (r is Missing) continue;
                         if (r != null && !(r is string) && V.IsList(r))
                         {
-                            foreach (var inner in (IEnumerable)r) list.Add(inner);
+                            foreach (var inner in V.Iterate(r)) list.Add(inner);
                         }
                         else list.Add(r);
                     }
@@ -319,6 +319,13 @@ namespace Rql.Execution
                 site.CachedType = type;
                 site.CachedMember = m;
             }
+            if (!m!.CanRead)
+            {
+                site.WriteOnly = true;
+                var refused = WriteOnlyError(x.Types.NameOf(type), m);
+                if (!site.Guarded) x.WarnOnce("writeonly-member", refused.Detail!, site.Span);
+                return refused;
+            }
             site.Hits++;
             x.MembersRead++;
             try
@@ -331,6 +338,10 @@ namespace Rql.Execution
                 return new RqlError("getter-threw", ex.Message);
             }
         }
+
+        /// <summary>The value of a write-only member that is read by name (spec §3).</summary>
+        internal static RqlError WriteOnlyError(string typeName, MemberAccessor m) =>
+            new RqlError("writeonly-member", $"member '{m.Name}' of {typeName} is write-only: it can be set, never read");
 
         private static object? MapLookup(Exec x, object map, TypeInfo info, object? key, MemberSite? site) =>
             x.Types.Live(MapLookupRaw(x, map, info, key, site));
@@ -349,7 +360,7 @@ namespace Rql.Execution
                 // case-insensitive fallback for string keys
                 if (k is string ks)
                 {
-                    foreach (DictionaryEntry e in d)
+                    foreach (var e in V.Entries(d))
                     {
                         if (e.Key is string s && string.Equals(s, ks, StringComparison.OrdinalIgnoreCase)) { if (site != null) site.Hits++; return e.Value; }
                     }
@@ -405,12 +416,22 @@ namespace Rql.Execution
             if (!info.IsList) return Missing.Value;
             if (v is IList list)
             {
-                long i = idx < 0 ? list.Count + idx : idx;
-                return i >= 0 && i < list.Count ? list[(int)i] : Missing.Value;
+                try
+                {
+                    if (v is Array grid && grid.Rank > 1)
+                    {
+                        long row = idx < 0 ? grid.GetLength(0) + idx : idx;
+                        return row >= 0 && row < grid.GetLength(0) ? V.Row(grid, (int)row) : (object)Missing.Value;
+                    }
+                    long i = idx < 0 ? list.Count + idx : idx;
+                    return i >= 0 && i < list.Count ? list[(int)i] : Missing.Value;
+                }
+                catch (Exception ex) when (!(ex is OutOfMemoryException)) { throw V.ReadFailed(v, ex); }
             }
-            var all = ((IEnumerable)v).Cast<object?>().ToList();
-            long j = idx < 0 ? all.Count + idx : idx;
-            return j >= 0 && j < all.Count ? all[(int)j] : Missing.Value;
+            if (idx < 0) idx += V.Count(v)!.Value; // from the end: it has to be read to its end first
+            if (idx < 0) return Missing.Value;
+            foreach (var e in V.Iterate(v)) if (idx-- == 0) return e;
+            return Missing.Value;
         }
 
         private static object? KeyAt(Exec x, object? v, object? key, MemberSite site)
@@ -603,7 +624,7 @@ namespace Rql.Execution
                 if (V.TryNumber(b, out var db, out var sb))
                 {
                     if (sa || sb) return (float)da == (float)db;
-                    return da == db;
+                    return da == db && (Math.Abs(da) < Exactly || V.CompareExact(a, b) is null || V.CompareExact(a, b) == 0);
                 }
                 if (b is Enum eb) return Convert.ToDouble(eb, CultureInfo.InvariantCulture) == da;
                 return null;
@@ -675,13 +696,11 @@ namespace Rql.Execution
         {
             if (ReferenceEquals(a, b)) return true;
             if (depth >= MaxCompareDepth) return null; // a list nested this deep (or containing itself) is not compared
-            var ea = V.Iterate(a).ToList();
-            var eb = V.Iterate(b).ToList();
-            if (ea.Count != eb.Count) return false;
             bool unknown = false;
-            for (int i = 0; i < ea.Count; i++)
+            foreach (var (ea, eb, pair) in V.Zip(a, b))
             {
-                var r = Equal(model, kernel, model != null ? model.Live(ea[i]) : ea[i], model != null ? model.Live(eb[i]) : eb[i], depth + 1);
+                if (!pair) return false; // of different length
+                var r = Equal(model, kernel, model != null ? model.Live(ea) : ea, model != null ? model.Live(eb) : eb, depth + 1);
                 if (r == false) return false;
                 if (r == null) unknown = true;
             }
@@ -733,6 +752,9 @@ namespace Rql.Execution
             return null;
         }
 
+        /// <summary>From here on integers share doubles (2^53): equal doubles say nothing about them.</summary>
+        internal const double Exactly = 9007199254740992;
+
         /// <summary>Ordering comparison; null = incomparable.</summary>
         internal static int? Compare(TypeModel? model, object? a, object? b) => Compare(model, model?.ReadKernel, a, b);
 
@@ -747,7 +769,7 @@ namespace Rql.Execution
                 if (V.TryNumber(b, out var db, out var sb))
                 {
                     if (sa || sb) return ((float)da).CompareTo((float)db);
-                    return da.CompareTo(db);
+                    return da == db && Math.Abs(da) >= Exactly ? V.CompareExact(a, b) ?? 0 : da.CompareTo(db);
                 }
                 if (b is Enum eb) return da.CompareTo(Convert.ToDouble(eb, CultureInfo.InvariantCulture));
                 return null;
@@ -780,7 +802,7 @@ namespace Rql.Execution
             if (V.IsString(a)) return b != null && V.IsString(b) ? V.AsString(a).IndexOf(V.AsString(b), StringComparison.OrdinalIgnoreCase) >= 0 : (bool?)null;
             if (V.IsList(a))
             {
-                foreach (var el in (IEnumerable)a!) if (Equal(model, model.Live(el), b) == true) return true;
+                foreach (var el in V.Iterate(a!)) if (Equal(model, model.Live(el), b) == true) return true;
                 return false;
             }
             var info = TypeModel.Get(a.GetType());
@@ -842,7 +864,7 @@ namespace Rql.Execution
         {
             if (V.IsAbsent(a) || V.IsAbsent(b) || b == null) return null;
             if (!V.IsList(b)) return Equal(model, a, b);
-            foreach (var el in (IEnumerable)b) if (Equal(model, a, model.Live(el)) == true) return true;
+            foreach (var el in V.Iterate(b)) if (Equal(model, a, model.Live(el)) == true) return true;
             return false;
         }
 
@@ -1007,7 +1029,7 @@ namespace Rql.Execution
         internal static double[]? NumericList(object? v)
         {
             if (!V.IsList(v)) return null;
-            var parts = v is ICollection c ? new List<double>(c.Count) : new List<double>();
+            var parts = new List<double>();
             foreach (var e in V.Iterate(v!))
             {
                 if (!V.TryNumber(e, out var d)) return null;
@@ -1365,7 +1387,7 @@ namespace Rql.Execution
                         foreach (var a in args)
                         {
                             var v = a(x);
-                            var refs = V.IsList(v) ? ((IEnumerable)v!).Cast<object?>() : new[] { v };
+                            var refs = V.IsList(v) ? V.Iterate(v!) : new[] { v };
                             foreach (var r in refs)
                             {
                                 if (!(r is string s)) return new RqlError("type-mismatch", "ref() expects reference strings");
@@ -1787,7 +1809,7 @@ namespace Rql.Execution
         {
             if (v == null || V.IsAbsent(v) || !V.IsList(v)) return null;
             var copy = new List<object?>();
-            foreach (var e in (IEnumerable)v) copy.Add(x.Types.Live(e));
+            foreach (var e in V.Iterate(v)) copy.Add(x.Types.Live(e));
             return copy;
         }
 

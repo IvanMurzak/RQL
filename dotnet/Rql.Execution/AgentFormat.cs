@@ -141,6 +141,8 @@ namespace Rql.Execution
             sb.Append(prefix);
             // A receipt is shortened, never the change: paging a mutation would repeat it (spec §8 receipt).
             if (r.Truncated && r.Receipt) sb.Append(shown).Append(" of ").Append(total).Append(" receipt rows");
+            // A sequence too long (or endless) to count has no total (spec §6).
+            else if (r.Truncated && r.Total == null) sb.Append(shown).Append(" of an unknown total (truncated)");
             else if (r.Truncated) sb.Append(shown).Append(" of ").Append(total).Append(" (truncated; page with skip N | first M, or count)");
             else sb.Append(total).Append(total == 1 ? " result" : " results");
             sb.Append(suffix).Append('\n');
@@ -240,7 +242,7 @@ namespace Rql.Execution
                 }
                 foreach (var f in engine.Functions.Keys.OrderBy(k => k, StringComparer.Ordinal))
                     sb.Append("  ").Append(f).Append("(…)").Append(engine.FunctionDescriptions.TryGetValue(f, out var fd) ? " — " + fd : "").Append('\n');
-                sb.Append("types (members: name type; ").Append(engine.Mutations.Enabled ? "ro = read-only; " : "").Append("derived types list only added members):\n");
+                sb.Append("types (members: name type; ").Append(engine.Mutations.Enabled ? "ro = read-only; " : "").Append(types.Any(HasWriteOnly) ? "wo = write-only (set, never read); " : "").Append("derived types list only added members):\n");
             }
             // Short names are not unique across namespaces (two FilterMode enums): the first one wins for base lookups.
             var byName = new Dictionary<string, JsonObject>();
@@ -304,6 +306,7 @@ namespace Rql.Execution
                 if (baseType != null && inherited.Contains(mn)) continue;
                 var part = mn + " " + mo["type"]!.GetValue<string>();
                 if (markReadOnly && !(mo.TryGetPropertyValue("writable", out var w) && w != null && w.GetValue<bool>())) part += " ro";
+                if (mo.ContainsKey("writeOnly")) part += " wo";
                 if (markExplicitOnly && mo.ContainsKey("explicitOnly")) part += " explicit-only";
                 if (mo.TryGetPropertyValue("description", out var md) && md != null) part += " (" + md.GetValue<string>() + ")";
                 parts.Add(part);
@@ -321,6 +324,8 @@ namespace Rql.Execution
             if (t.TryGetPropertyValue("description", out var d) && d != null) sb.Append(" — ").Append(d.GetValue<string>());
             sb.Append('\n');
         }
+
+        private static bool HasWriteOnly(JsonObject t) => t["members"] is JsonArray members && members.Any(m => ((JsonObject)m!).ContainsKey("writeOnly"));
 
         private static IEnumerable<string> AllMemberNames(JsonObject t) =>
             ((JsonArray)t["members"]!).Select(m => ((JsonObject)m!)["name"]!.GetValue<string>());

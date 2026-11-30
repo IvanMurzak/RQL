@@ -1,0 +1,76 @@
+/** Bounded reading of a host's collections (spec §10 "Reading collections"): they may be endless, slow or throw. */
+import { RqlError } from '@rql/contracts';
+
+/** The limits of the execution that reads: its `maxVisited` per collection and its time. */
+export interface Reader {
+  readonly maxVisited: number;
+  readonly budgetsAdjustable: boolean;
+  checkReadTime(): void;
+}
+
+let running: Reader | undefined;
+
+/** Runs `f` with `x` as the execution whose limits bound every collection read, also where no execution is at hand. */
+export function reading<T>(x: Reader, f: () => T): T {
+  const outer = running;
+  running = x;
+  try {
+    return f();
+  } finally {
+    running = outer;
+  }
+}
+
+/** Outside a query the default of `maxVisited` applies. */
+const DEFAULT_MAX = 1_000_000;
+
+const typeName = (o: object): string => (o as { constructor?: { name?: string } }).constructor?.name || 'Iterable';
+
+/** The getter-threw error of a collection whose enumeration failed. */
+export function readFailed(source: object, e: unknown): RqlError {
+  const name = e instanceof Error ? e.name : typeof e;
+  return new RqlError('getter-threw', `reading the elements of ${typeName(source)} failed: ${name}: ${e instanceof Error ? e.message : String(e)}`);
+}
+
+/** The elements of a host iterable: bounded (`budget-exceeded`, `timeout`), a failing iterator is `getter-threw`. */
+export function* guard<T>(source: object, items: () => Iterable<T>): Generator<T> {
+  const x = running;
+  const max = x?.maxVisited ?? DEFAULT_MAX;
+  let it: Iterator<T>;
+  try {
+    it = items()[Symbol.iterator]();
+  } catch (e) {
+    throw e instanceof RqlError ? e : readFailed(source, e);
+  }
+  let done = false;
+  let read = 0;
+  try {
+    while (true) {
+      let r: IteratorResult<T>;
+      try {
+        r = it.next();
+      } catch (e) {
+        done = true; // a failed iterator is not closed
+        throw e instanceof RqlError ? e : readFailed(source, e);
+      }
+      if (r.done === true) {
+        done = true;
+        return;
+      }
+      // One more than maxVisited: a stream, which counts its items too, reports that budget itself.
+      if (++read > max + 1) {
+        throw new RqlError(
+          'budget-exceeded',
+          `read more than ${max} elements of one ${typeName(source)}; it may be endless`,
+          undefined,
+          'read a bounded part of it: stream it (… | get <path> | first 10) or index it ([0])' + (x?.budgetsAdjustable === false ? '' : ', or raise budgets.maxVisited'),
+        );
+      }
+      // A slow iterator spends the time, not the count: look at the clock often.
+      if ((read & 15) === 0) x?.checkReadTime();
+      yield r.value;
+    }
+  } finally {
+    if (!done) it.return?.();
+  }
+}

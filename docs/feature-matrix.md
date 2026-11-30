@@ -1,7 +1,7 @@
 # Feature matrix
 
-Conformance status (latest local run): **.NET 819/819** golden checks (compiled and reflection
-accessors) · **TypeScript 819/819** · **C++ 621 passed, 49 skipped** (text-only cases; no parser
+Conformance status (latest local run): **.NET 1027/1027** golden checks (compiled and reflection
+accessors) · **TypeScript 1027/1027** · **C++ 806 passed, 51 skipped** (text-only cases; no parser
 by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++](feature-matrix-cpp.md).
 
 | Feature | .NET | TS | C++ |
@@ -24,7 +24,11 @@ by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++]
 | Extension sources/functions/stages | ✅ (lazy) | ✅ | ✅ (stages materialize input) |
 | Host function as query source (`ns.fn(…) \| …`, spec §2) | ✅ | — pending | ✅ (0.2.0) |
 | Adapter kernel, `IRqlModule` modules, module guides (`AddGuide`) | ✅ | — pending | — pending |
-| `TreatAsObject` (enumerable types read as objects) | ✅ | — pending (no enumerable ambiguity in TS) | — pending |
+| Enumerable objects (§1.1, ADR-0016), `[RqlKind]`, `TypeModel.TreatAsObject` / `TreatAsList` | ✅ | n/a: a registered class is an object, an unregistered iterable a list | n/a: registered as an object or a list |
+| Bounded reading of collections (§6, §10, ADR-0016): endless, huge, slow and throwing ones; `…+?` | ✅ (also `Present`: no `total`) | ✅ | bounded by construction: lists and maps state their size and a list adapter that throws ends the list with an error when it is shown; a throwing adapter in evaluation, and a host `IMapAdapter::for_each` that never ends, are not guarded |
+| Write-only members (§3, §8, ADR-0016) | ✅ set-only properties, `MemberTable.AddWriteOnly`, `MemberAccessor.CanRead`, `MutationRecord.OldKnown` | ✅ setters without getters, `writeOnly`, virtual members without `get`, `oldKnown` | ✅ `ClassBuilder::write_only`, `MemberTable::write_only`, `MutationRecord::old_known` |
+| Integers beyond 2^53 exact, dates / time spans / ids / URIs as text, multi-dimensional arrays (§1.1, §8, §12, ADR-0016) | ✅ | — numbers are doubles (such literals round; `bigint` members encode as text when unsafe); no such types | — numbers are doubles; no such types |
+| Base-library getters with effects and reflection objects explicit-only (§3, §6) | ✅ | n/a | n/a (no reflection) |
 | `MutationRecord.Owners` (enclosing-object chain for host undo) | ✅ | — pending | — pending |
 | Copy-on-read write-back through objects inside the copy | ✅ | — pending | — pending |
 | Error-cell messages in the agent table format (`CellErrors`, not in JSON) | ✅ | — pending | — pending |

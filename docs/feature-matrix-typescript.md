@@ -13,6 +13,8 @@ Conformance: all golden vectors pass (`cd typescript && npm test`). Gaps vs the 
 | Object literals (§4.5) incl. literal kinds (engine / value / instanced, factories with an outer, ADR-0011), list functions (§4.3) | full | `"$type"` matches registered classes by short / constructor name (no namespaces in JS); no abstract classes in JS, so the engine-object-before-abstract ordering has no TS counterpart; no constructor-bound literals (ADR-0015: no reflected parameters); not needed: Expose, IncludeFields, adapter discovery, name-targeted adapters (.NET only) |
 | Mutations (`set` all-or-nothing, coercion, dry-run, `call`) | full | int/enum/struct coercion needs descriptors |
 | Reflection of undeclared objects | partial | dynamic fallback: no int/enum/struct typing (TS types are erased) |
+| Bounded reading (§6, §10), write-only members (§3) (ADR-0016) | full | arrays, typed arrays, `Set` and `Map` are read directly; any other iterable is guarded |
+| Integers beyond 2^53 (§12) | gap | literals are JS numbers: the nearest double, in text and plans |
 | Float precision | n/a | JS numbers are doubles; no single-precision `float` member type |
 | `describe` type names | full | C#-like spelling shared with the reference (`int`, `double`, `List<T>`, `Dictionary<K, V>`, `T?` for value types) |
 | Type adapters (§13), incl. methods, virtual / mixed maps, liveness, write-back, exclusion, literal schemas, host hooks | full | tiers: exact / base-class distance / `matches` predicate (no nominal generics or interfaces in JS); member shaping requires a registered descriptor; primitives not adaptable |

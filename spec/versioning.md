@@ -162,3 +162,13 @@
   structs, get-only members), by binding keys to the parameters of a public constructor (§4.5); parameters not named take their
   default, else the zero value. Such a literal was `coercion-failed` before; calls that resolved without constructors resolve the
   same way (§8). Type descriptors gain `constructors`.
+* Every value bounded, ADR-0016 (protocol stays `0.1`; one new error code, `writeonly-member`; no plan change): every
+  collection that is read is bounded, with `"…+?"` / `"+?"` / `[?]` where the number of elements is not known and no `total` for
+  a presented sequence without a reached end (§6, §10) — **behaviour change**: an endless sequence hung, and an enumerator that
+  threw was `internal-error`. Set-only properties are write-only members (§3, §8; they were unknown members); `describe` gains
+  `writeOnly`. Enumerable types with writable members and no sign of a collection are objects (§1.1; .NET) — **behaviour
+  change**: they were lists; `[RqlKind]` / `TypeModel.TreatAsList` restore that. Members: the most derived declaration of a
+  hidden name, an override of one accessor keeps the other, by-reference members are gone, base-library getters with effects
+  and reflection objects are explicit-only (§3, §6). Multi-dimensional arrays are lists of rows, dates / time spans / ids / URIs
+  are written as the text they are shown as, integers beyond 2^53 are exact (§1.1, §8, §12; .NET) — **behaviour change**: the
+  last were rounded to a double without a word.

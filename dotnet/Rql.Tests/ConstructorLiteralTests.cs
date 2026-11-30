@@ -339,6 +339,30 @@ namespace Rql.Tests
             Assert.Equal(1, Build<Loose>("{secret: 1}", deny("Kept")).Kept);
         }
 
+        public class Inner { public int A { get; set; } }
+        public class NeedsInner { public NeedsInner(Inner inner) { } public int N { get; set; } }
+        private sealed class NeedsInnerFactory : RqlTypeAdapter<NeedsInner>
+        {
+            public override object? CreateForLiteral(Type type, object? outer) => new NeedsInner(new Inner());
+        }
+
+        // The schema lists the parameter types of constructors that literals bind, not of any constructor there is.
+        [Fact]
+        public void SchemaListsParametersOfBoundConstructorsOnly()
+        {
+            bool Listed(Action<RqlEngine>? configure)
+            {
+                var e = Engine(configure: configure);
+                e.AddSource("n", () => new NeedsInner(new Inner()));
+                return e.DescribeTypes().Any(t => t["name"]!.GetValue<string>() == "Inner");
+            }
+            Assert.True(Listed(null));
+            Assert.False(Listed(e => e.Mutations.Enabled = false));
+            Assert.False(Listed(e => e.Mutations.CanConstructFromLiteral = t => t == typeof(NeedsInner) ? false : (bool?)null));
+            Assert.False(Listed(e => e.Mutations.LiteralKindOf = t => t == typeof(NeedsInner) ? LiteralKind.Instanced : (LiteralKind?)null));
+            Assert.False(Listed(e => e.AddAdapter(new NeedsInnerFactory())));
+        }
+
         [Fact]
         public void MemberValidatorsStillRun()
         {

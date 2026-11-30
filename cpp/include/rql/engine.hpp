@@ -52,6 +52,8 @@ struct MutationRecord {
     Value new_value;     // set only: planned value (before_write), read-back value (committed)
     const MethodDescriptor* method = nullptr;  // call only
     std::vector<Value> args;                   // call only: the coerced arguments (defaults filled in)
+    /// False when the written member is write-only (spec §3): old_value is null, and writing it back cannot undo the change.
+    bool old_known = true;
 };
 using MutationHook = std::function<void(const std::vector<MutationRecord>& records)>;
 /// Batch validation: a refusal reason, or "" to accept.

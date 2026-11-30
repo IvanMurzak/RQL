@@ -150,6 +150,12 @@ stand-in whose `Member` is null.
 Constructors are found by reflection: a player or app whose linker strips unused code (Unity managed stripping)
 must keep the types given as literals with their members, e.g. a `link.xml` with `preserve="all"` for their assembly.
 
+**Reading members (ADR-0016).** `TypeInfo.Members` contains write-only members (set-only properties): a host that walks
+`Members` with `Getter` must skip those with `CanRead == false` (`Getter` throws `InvalidOperationException`), or use
+`ImplicitMembers`, which has none. `MutationRecord.OldKnown` is false for them: an undo that writes old values back must skip
+such a record. Types that are enumerable without being collections are objects (spec §1.1); `TypeModel.TreatAsList(type)` /
+`TreatAsObject(type)` at startup, or `[RqlKind]` on the type, override that.
+
 Overload resolution checks every candidate without constructing anything (ADR-0010), so factories and constructors run
 only for an overload that passes the check (normally the chosen one; a value that only a member validator rejects is
 found during the real coercion). Construction happens while planning, so it runs on dry runs too.

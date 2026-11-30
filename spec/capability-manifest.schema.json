@@ -28,7 +28,7 @@
         "literal": { "description": "JSON Schema of the literals the type accepts (adapter-provided, spec §13)" },
         "constructors": { "type": "array", "items": { "type": "string" }, "description": "signatures of the constructors an object literal binds by parameter name (spec §4.5); only for types not built by assigning members alone, when mutations are enabled" },
         "values": { "type": "array", "items": { "type": "string" }, "description": "enum names" },
-        "members": { "type": "array", "items": { "type": "object", "required": ["name", "type"], "additionalProperties": false, "properties": { "name": { "type": "string" }, "type": { "type": "string" }, "writable": { "type": "boolean" }, "explicitOnly": { "type": "boolean", "description": "read only when a path names it (spec §13)" }, "description": { "type": "string" } } } },
+        "members": { "type": "array", "items": { "type": "object", "required": ["name", "type"], "additionalProperties": false, "properties": { "name": { "type": "string" }, "type": { "type": "string" }, "writable": { "type": "boolean" }, "writeOnly": { "type": "boolean", "description": "can be set and is never read (spec §3)" }, "explicitOnly": { "type": "boolean", "description": "read only when a path names it (spec §13)" }, "description": { "type": "string" } } } },
         "methods": { "type": "array", "items": { "type": "string" } }
       }
     }

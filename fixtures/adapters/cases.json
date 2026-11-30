@@ -13,7 +13,7 @@
       "arithmetic": "components [x, y]; fromComponents builds Vec2 { x: c[0], y: c[1] } from exactly two components (spec §4.2)"
     },
     "Node": {
-      "members": "virtual member `childCount` (int, read-only) = Children count; virtual writable member `title` (string): get = Name upper-cased (ASCII), set = Name := value lower-cased (ASCII); validation rejects an empty string with reason \"title must not be empty\" (before any write); the setter itself THROWS \"node 3 is locked\" when the node's Id is 3 (exercises rollback); member `Note` is HIDDEN; member `Children` is EXPLICIT-ONLY (generic recurse does not follow it); virtual map `stats` (map<string, number>): keys = Props keys in order, get = Props[key], set = Props[key] := value, validation rejects a key not in Props with reason \"unknown stat '<key>'\" and a negative value with \"stats must be non-negative\"; read-only virtual map `labels` (map<string, string>): keys \"name\", \"kind\" -> Name, Kind (enum name); virtual member `tagsCopy` (list<string>): get = a NEW copy of Tags, set = Tags := value, marked COPY-ON-READ; mixed-type virtual map `fields`: keys \"Name\", \"Value\", \"Enabled\" with entry types string / double / bool, get/set the corresponding member",
+      "members": "virtual member `childCount` (int, read-only) = Children count; virtual writable member `title` (string): get = Name upper-cased (ASCII), set = Name := value lower-cased (ASCII); validation rejects an empty string with reason \"title must not be empty\" (before any write); the setter itself THROWS \"node 3 is locked\" when the node's Id is 3 (exercises rollback); member `Note` is HIDDEN; member `Children` is EXPLICIT-ONLY (generic recurse does not follow it); virtual map `stats` (map<string, number>): keys = Props keys in order, get = Props[key], set = Props[key] := value, validation rejects a key not in Props with reason \"unknown stat '<key>'\" and a negative value with \"stats must be non-negative\"; read-only virtual map `labels` (map<string, string>): keys \"name\", \"kind\" -> Name, Kind (enum name); virtual member `tagsCopy` (list<string>): get = a NEW copy of Tags, set = Tags := value, marked COPY-ON-READ; mixed-type virtual map `fields`: keys \"Name\", \"Value\", \"Enabled\" with entry types string / double / bool, get/set the corresponding member; WRITE-ONLY virtual member `command` (string, spec §3): set = Value := the length of the text, THROWING \"command refused\" for \"refuse\" before anything changes; validation rejects an empty text with reason \"command must not be empty\"",
       "describe": "Node: a conformance graph node",
       "methods": "callable `bump(number by = 1)`: Value += by, returns the new Value; its VALIDATOR rejects by < 0 with reason \"by must be non-negative\" and the node with Id 5 with \"node 5 is frozen\"; callable `greet(string who)`: returns \"hi <who>, I am <Name>\", no state change; callable `fail(string why)`: always THROWS with message <why> (call-threw); callable `spawn(string name)`: appends a new Node to this node's Children and returns it — Id = this Id * 100 + Children count + 1 (counted before adding), Name = name, Kind Alpha, Value 0, Enabled true, Note null, Pos (0, 0), Tags [], Props {}, Children [], Parent = this node, Peer null; its VALIDATOR rejects an empty name with reason \"name must not be empty\"; overloads `probe(Node peer)` (returns peer.Id) and `probe(Vec2 at, number scale = 1)` (returns (at.x + at.y) * scale); callable `echo(Node node)`: returns node, no state change; `greet`, both `probe` overloads and `echo` are marked READ-ONLY (spec §8 \"Reading call results\": a call of them may be followed by read stages), every other method is not; callable `pin(Node peer)`: returns peer.Id (an object literal never builds a Node here: Node has a liveness adapter, so it is an engine object, spec §4.5); callable `place(string name, string side = \"left\", number weight = 1)`: returns \"<name>/<side>\", no state change; its VALIDATOR rejects weight < 0 with reason \"weight must be non-negative\"; overloads `scale(Vec2 by)` (returns by.x * by.y) and `scale(number x, number y)` (returns x + y). callable `adopt(Node child)`: returns the Name of child.Parent (null when it has none), no state change.",
       "liveness": "IsAlive = Tags does not contain \"destroyed\" (destroyed nodes read as null)"
@@ -1852,6 +1852,13 @@
                 "type": "string",
                 "writable": true,
                 "description": "upper-cased Name; assigning sets Name lower-cased"
+              },
+              {
+                "name": "command",
+                "type": "string",
+                "writable": true,
+                "writeOnly": true,
+                "description": "sets Value to the length of the text"
               },
               {
                 "name": "stats",
@@ -11090,6 +11097,718 @@
             "code": "invalid-plan"
           }
         ]
+      }
+    },
+    {
+      "name": "adapt-writeonly-set",
+      "rql": "ref(\"Node#5\") | set command = \"abcd\"",
+      "then": "ref(\"Node#5\") | select Value",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "command"
+                  ]
+                },
+                "value": {
+                  "lit": "abcd"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "$ref",
+          "member",
+          "old",
+          "new"
+        ],
+        "rows": [
+          [
+            "Node#5",
+            "command",
+            "(write-only)",
+            "abcd"
+          ]
+        ],
+        "total": 1
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Value",
+                "expr": {
+                  "path": [
+                    "Value"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Value"
+        ],
+        "rows": [
+          [
+            4
+          ]
+        ],
+        "total": 1
+      }
+    },
+    {
+      "name": "adapt-writeonly-set-dry-run",
+      "rql": "ref(\"Node#5\") | set command = \"abcd\"",
+      "then": "ref(\"Node#5\") | select Value",
+      "options": {
+        "allowMutation": true,
+        "dryRun": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "command"
+                  ]
+                },
+                "value": {
+                  "lit": "abcd"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "$ref",
+          "member",
+          "old",
+          "new"
+        ],
+        "rows": [
+          [
+            "Node#5",
+            "command",
+            "(write-only)",
+            "abcd"
+          ]
+        ],
+        "total": 1,
+        "dryRun": true
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Value",
+                "expr": {
+                  "path": [
+                    "Value"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Value"
+        ],
+        "rows": [
+          [
+            7
+          ]
+        ],
+        "total": 1
+      }
+    },
+    {
+      "name": "adapt-writeonly-read",
+      "rql": "g.Nodes | first 1 | select Id command has(command) coalesce(command, \"none\")",
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "path": [
+            "g",
+            "Nodes"
+          ]
+        },
+        "stages": [
+          {
+            "op": "first",
+            "n": 1
+          },
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Id",
+                "expr": {
+                  "path": [
+                    "Id"
+                  ]
+                }
+              },
+              {
+                "name": "command",
+                "expr": {
+                  "path": [
+                    "command"
+                  ]
+                }
+              },
+              {
+                "name": "has(command)",
+                "expr": {
+                  "call": "has",
+                  "args": [
+                    {
+                      "path": [
+                        "command"
+                      ]
+                    }
+                  ]
+                }
+              },
+              {
+                "name": "coalesce(command, \"none\")",
+                "expr": {
+                  "call": "coalesce",
+                  "args": [
+                    {
+                      "path": [
+                        "command"
+                      ]
+                    },
+                    {
+                      "lit": "none"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Id",
+          "command",
+          "has(command)",
+          "coalesce(command, \"none\")"
+        ],
+        "rows": [
+          [
+            1,
+            {
+              "$error": "writeonly-member"
+            },
+            true,
+            "none"
+          ]
+        ],
+        "total": 1,
+        "diagnostics": [
+          {
+            "severity": "warning",
+            "code": "writeonly-member"
+          }
+        ]
+      }
+    },
+    {
+      "name": "adapt-writeonly-filter",
+      "rql": "g.Nodes | where command == \"abcd\" | count",
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "path": [
+            "g",
+            "Nodes"
+          ]
+        },
+        "stages": [
+          {
+            "op": "where",
+            "pred": {
+              "op": "==",
+              "args": [
+                {
+                  "path": [
+                    "command"
+                  ]
+                },
+                {
+                  "lit": "abcd"
+                }
+              ]
+            }
+          },
+          {
+            "op": "count"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "kind": "scalar",
+        "value": 0,
+        "diagnostics": [
+          {
+            "severity": "warning",
+            "code": "writeonly-member"
+          }
+        ]
+      }
+    },
+    {
+      "name": "adapt-writeonly-empties-mutation",
+      "rql": "g.Nodes | where command == \"abcd\" | set Value = 1",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "path": [
+            "g",
+            "Nodes"
+          ]
+        },
+        "stages": [
+          {
+            "op": "where",
+            "pred": {
+              "op": "==",
+              "args": [
+                {
+                  "path": [
+                    "command"
+                  ]
+                },
+                {
+                  "lit": "abcd"
+                }
+              ]
+            }
+          },
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "Value"
+                  ]
+                },
+                "value": {
+                  "lit": 1
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "diagnostics": [
+          {
+            "severity": "error",
+            "code": "writeonly-member"
+          }
+        ]
+      }
+    },
+    {
+      "name": "adapt-writeonly-validated",
+      "rql": "ref(\"Node#5\") | set command = \"\"",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "command"
+                  ]
+                },
+                "value": {
+                  "lit": ""
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "diagnostics": [
+          {
+            "severity": "error",
+            "code": "invalid-value"
+          }
+        ]
+      }
+    },
+    {
+      "name": "adapt-writeonly-written-last",
+      "rql": "ref(\"Node#5\") | set command = \"abcd\", Value = 99",
+      "then": "ref(\"Node#5\") | select Value",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "command"
+                  ]
+                },
+                "value": {
+                  "lit": "abcd"
+                }
+              },
+              {
+                "target": {
+                  "path": [
+                    "Value"
+                  ]
+                },
+                "value": {
+                  "lit": 99
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "$ref",
+          "member",
+          "old",
+          "new"
+        ],
+        "rows": [
+          [
+            "Node#5",
+            "command",
+            "(write-only)",
+            "abcd"
+          ],
+          [
+            "Node#5",
+            "Value",
+            7,
+            4
+          ]
+        ],
+        "total": 2
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Value",
+                "expr": {
+                  "path": [
+                    "Value"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Value"
+        ],
+        "rows": [
+          [
+            4
+          ]
+        ],
+        "total": 1
+      }
+    },
+    {
+      "name": "adapt-writeonly-failure-restores-others",
+      "rql": "ref(\"Node#5\") | set command = \"refuse\", Value = 99",
+      "then": "ref(\"Node#5\") | select Value",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "command"
+                  ]
+                },
+                "value": {
+                  "lit": "refuse"
+                }
+              },
+              {
+                "target": {
+                  "path": [
+                    "Value"
+                  ]
+                },
+                "value": {
+                  "lit": 99
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "diagnostics": [
+          {
+            "severity": "error",
+            "code": "coercion-failed"
+          }
+        ]
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Value",
+                "expr": {
+                  "path": [
+                    "Value"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Value"
+        ],
+        "rows": [
+          [
+            7
+          ]
+        ],
+        "total": 1
+      }
+    },
+    {
+      "name": "adapt-writeonly-not-in-part",
+      "rql": "ref(\"Node#5\") | set command.x = 1",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#5"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "command",
+                    "x"
+                  ]
+                },
+                "value": {
+                  "lit": 1
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "diagnostics": [
+          {
+            "severity": "error",
+            "code": "writeonly-member"
+          }
+        ]
+      }
+    },
+    {
+      "name": "adapt-writeonly-not-recursed",
+      "rql": "g.Nodes | first 1 | recurse | count",
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "path": [
+            "g",
+            "Nodes"
+          ]
+        },
+        "stages": [
+          {
+            "op": "first",
+            "n": 1
+          },
+          {
+            "op": "recurse"
+          },
+          {
+            "op": "count"
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "kind": "scalar",
+        "value": 1
       }
     }
   ]

@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Numerics;
 using System.Reflection;
 
 namespace Rql.Execution
@@ -147,6 +148,7 @@ namespace Rql.Execution
             public object? Planned;
             public object Owner = null!;
             public IReadOnlyList<object> Owners = null!;
+            public bool WriteOnly => Old is WriteOnlyOld;
         }
 
         private IReadOnlyList<MutationRecord> Records(IEnumerable<PlannedWrite> writes) =>
@@ -249,7 +251,7 @@ namespace Rql.Execution
                         throw new RqlException("invalid-value", $"invalid value {ValueText(nv)} for '{label}' on {itemRef}: {rejected}");
                     writes.Add(new PlannedWrite
                     {
-                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = segments, Label = label, Old = SafeGet(slot, container, label), New = coerced, Planned = coerced,
+                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = segments, Label = label, Old = slot.CanRead ? SafeGet(slot, container, label) : WriteOnlyOld.Value, New = coerced, Planned = coerced,
                         Owner = owner, Owners = owners,
                     });
                 }
@@ -261,27 +263,34 @@ namespace Rql.Execution
             RunHook(_x.Engine.Mutations.BeforeWrite, records, veto: true);
             if (!_x.Options.DryRun)
             {
+                // Write-only members last: they cannot be restored, so everything that can fail before them does (spec §8).
+                var order = writes.Any(w => w.WriteOnly) ? writes.OrderBy(w => w.WriteOnly).ToList() : writes;
                 int applied = 0;
                 try
                 {
-                    for (; applied < writes.Count; applied++) Assign(writes[applied].Item, writes[applied].Segments, writes[applied].New);
+                    for (; applied < order.Count; applied++) Assign(order[applied].Item, order[applied].Segments, order[applied].New);
                 }
                 catch (Exception ex)
                 {
                     // The failed write itself is restored too: adapter setters may change state before throwing.
-                    bool selfRestored = true;
-                    try { Assign(writes[applied].Item, writes[applied].Segments, writes[applied].Old); } catch { selfRestored = false; }
-                    int rollbackFailures = 0;
+                    bool selfRestored = !order[applied].WriteOnly;
+                    try { if (selfRestored) Assign(order[applied].Item, order[applied].Segments, order[applied].Old); } catch { selfRestored = false; }
+                    int rollbackFailures = 0, unrestorable = 0;
                     for (int k = applied - 1; k >= 0; k--)
                     {
-                        try { Assign(writes[k].Item, writes[k].Segments, writes[k].Old); } catch { rollbackFailures++; }
+                        if (order[k].WriteOnly) { unrestorable++; continue; }
+                        try { Assign(order[k].Item, order[k].Segments, order[k].Old); } catch { rollbackFailures++; }
                     }
                     var inner = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
+                    int restorable = applied - unrestorable;
                     var rolled = rollbackFailures == 0
-                        ? $"{applied} earlier write(s) were rolled back"
-                        : $"rolling back {applied} earlier write(s) FAILED for {rollbackFailures} of them — state may be partially modified";
-                    if (!selfRestored) rolled += $"; restoring '{writes[applied].Label}' itself also failed, so it may be partially modified";
-                    throw new RqlException("coercion-failed", $"write '{writes[applied].Label}' failed ({inner.Message}); {rolled}");
+                        ? $"{restorable} earlier write(s) were rolled back"
+                        : $"rolling back {restorable} earlier write(s) FAILED for {rollbackFailures} of them — state may be partially modified";
+                    if (unrestorable > 0)
+                        rolled += $"; {unrestorable} earlier write(s) to write-only members ({string.Join(", ", order.Take(applied).Where(w => w.WriteOnly).Select(w => w.Label).Distinct())}) could NOT be restored: they have no readable old value";
+                    if (order[applied].WriteOnly) rolled += $"; '{order[applied].Label}' is write-only, so what it changed before it failed could not be restored";
+                    else if (!selfRestored) rolled += $"; restoring '{order[applied].Label}' itself also failed, so it may be partially modified";
+                    throw new RqlException("coercion-failed", $"write '{order[applied].Label}' failed ({inner.Message}); {rolled}");
                 }
                 // The receipt (and the committed hook) report what the host stored, which a setter may have clamped (spec §8).
                 foreach (var w in writes) w.New = ReadBack(w);
@@ -291,13 +300,16 @@ namespace Rql.Execution
             RunHook(_x.Engine.Mutations.Committed, records, veto: false);
             // No-op assignments (the asked-for value and the stored one both equal the old one) are counted, not listed
             // (spec §8 receipt); a write the host refused or clamped back to the old value stays listed.
-            var changed = writes.Where(w => !(Compiler.Equal(_x.Types, w.Old, w.Planned) == true && Compiler.Equal(_x.Types, w.Old, w.New) == true)).ToList();
-            var rows = changed.Select(w => new object?[] { w.Ref, w.Label, w.Old, w.New }).ToList();
+            var changed = writes.Where(w => w.WriteOnly || !(Compiler.Equal(_x.Types, w.Old, w.Planned) == true && Compiler.Equal(_x.Types, w.Old, w.New) == true)).ToList();
+            var rows = changed.Select(w => new object?[] { w.Ref, w.Label, w.WriteOnly ? WriteOnlyText : w.Old, w.New }).ToList();
             var r = _enc.Rows(new[] { "$ref", "member", "old", "new" }, rows, receipt: "changes");
             r.DryRun = _x.Options.DryRun;
             if (changed.Count < writes.Count) r.Unchanged = writes.Count - changed.Count;
             return r;
         }
+
+        /// <summary>The <c>old</c> cell of a write-only member's receipt row (spec §8).</summary>
+        private const string WriteOnlyText = "(write-only)";
 
         /// <summary>The written member's value after the writes; the planned value (plus a warning) when it cannot be read.</summary>
         private object? ReadBack(PlannedWrite w)
@@ -308,6 +320,7 @@ namespace Rql.Execution
                 for (int i = 0; ; i++)
                 {
                     var slot = SlotOf(cur, w.Segments[i], w.Label);
+                    if (!slot.CanRead) return w.New;
                     var v = slot.Get(cur);
                     if (i == w.Segments.Count - 1) return v;
                     if (v == null || v is Missing) return w.New;
@@ -343,6 +356,7 @@ namespace Rql.Execution
             public abstract object? Get(object container);
             public abstract void Set(object container, object? value);
             public virtual bool Writable(Exec x) => true;
+            public virtual bool CanRead => true;
             /// <summary>Adapter validation of a coerced value before any write: rejection reason or null.</summary>
             public virtual string? Validate(object container, object? value) => null;
             public virtual string DenyCode => "readonly-member";
@@ -356,6 +370,7 @@ namespace Rql.Execution
             public MemberAccessor M { get; }
             public override Type Type => M.Type;
             public override object? Get(object container) => M.Getter(container);
+            public override bool CanRead => M.CanRead;
             public override void Set(object container, object? value) => M.SetValue(container, value);
             public override string? Validate(object container, object? value) => M.Validate?.Invoke(container, value);
             private bool _policyDenied;
@@ -425,7 +440,7 @@ namespace Rql.Execution
                 // Writes address an existing key case-insensitively, like reads do (spec §3); new keys keep the given spelling.
                 if (seg.Kind == SegmentKind.Member && key is string ks && container is IDictionary existing && !existing.Contains(ks))
                 {
-                    foreach (DictionaryEntry de in existing)
+                    foreach (var de in V.Entries(existing))
                         if (de.Key is string dk && string.Equals(dk, ks, StringComparison.OrdinalIgnoreCase)) { key = dk; break; }
                 }
                 if (key == null || !Compiler.TryCoerceKey(key, info.KeyType, out var k, _x.Types) || k == null)
@@ -437,6 +452,9 @@ namespace Rql.Execution
             {
                 if (seg.Kind != SegmentKind.Index)
                     throw new RqlException("invalid-plan", $"'{label}': lists can only be indexed ([i]) in set targets");
+                if (container is Array grid && grid.Rank > 1)
+                    throw new RqlException("readonly-member", $"'{label}': elements of a multi-dimensional array cannot be set one by one", null,
+                        "assign the whole array: set <Member> = [[…], […]]");
                 if (!(container is IList list) || list.IsReadOnly)
                     throw new RqlException("readonly-member", $"'{label}': collection is not writable by index");
                 long i = seg.Index < 0 ? list.Count + seg.Index : seg.Index;
@@ -492,6 +510,9 @@ namespace Rql.Execution
                     owners = enclosing;
                     return slot;
                 }
+                if (!slot.CanRead)
+                    throw new RqlException("writeonly-member", $"cannot set '{label}' on {_x.Engine.RefOf(root)}: '{segs[i]}' is write-only, so its value cannot be changed in part", null,
+                        $"set the whole value: set {Label(segs.Take(i + 1).ToList())} = …");
                 object? next = SafeGet(slot, cur, label);
                 if (next == null || next is Missing)
                     throw new RqlException("coercion-failed", $"cannot set '{label}': '{segs[i]}' is null on {_x.Engine.RefOf(root)}");
@@ -892,7 +913,13 @@ namespace Rql.Execution
         {
             why = "";
             try { instance = Activator.CreateInstance(t)!; return true; }
-            catch (Exception ex) when (ex is MissingMethodException || ex is MemberAccessException || ex is TargetInvocationException
+            catch (TargetInvocationException ex)
+            {
+                instance = null!;
+                why = $"the constructor of {TypeModel.FriendlyName(t)} failed: {(ex.InnerException ?? ex).Message}";
+                return false;
+            }
+            catch (Exception ex) when (ex is MissingMethodException || ex is MemberAccessException
                                        || ex is NotSupportedException || ex is ArgumentException || ex is InvalidOperationException)
             {
                 instance = null!;
@@ -944,7 +971,8 @@ namespace Rql.Execution
                 {
                     if (!Compiler.TryCoerceKey(kv.Key, keyType, out var key, kernel.Types) || key == null) { why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}"; depth = 1; return false; }
                     if (!Convert(kernel, kv.Value, valueType, probe, outer, out var mv, out var w, out var d)) { why = $"'{kv.Key}': {w}"; depth = d + 1; return false; }
-                    if (map != null) map[key] = mv;
+                    try { if (map != null) map[key] = mv; }
+                    catch (Exception ex) when (!(ex is OutOfMemoryException)) { why = $"'{kv.Key}': {ex.Message}"; return false; }
                 }
                 result = map;
                 return true;
@@ -1272,6 +1300,19 @@ namespace Rql.Execution
         internal static bool Nested(RqlKernel kernel, object? v, Type target, out object? result, out string why, object? outer, bool probe) =>
             Convert(kernel, v, target, probe, outer, out result, out why, out _);
 
+        /// <summary>An integer as <paramref name="target"/> by its exact value, never through a double.</summary>
+        private static bool Integer(BigInteger v, Type target, out object? result, out string why)
+        {
+            result = null;
+            why = "";
+            try
+            {
+                result = V.FromInteger(v, target);
+                return true;
+            }
+            catch (OverflowException) { why = "out of range for " + TypeModel.FriendlyName(target); return false; }
+        }
+
         /// <summary>Stands for the object a probed literal would build (nothing is constructed), so its nested values have an outer.</summary>
         private static readonly object ProbeOuter = new object();
 
@@ -1364,6 +1405,7 @@ namespace Rql.Execution
             if (V.IsNumericType(target))
             {
                 if (!V.TryNumber(v, out var d)) { why = "expected a number"; return false; }
+                if (V.Exact(v) is BigInteger exact) return Integer(exact, target, out result, out why);
                 var code = Type.GetTypeCode(target);
                 bool integral = code != TypeCode.Single && code != TypeCode.Double && code != TypeCode.Decimal;
                 if (integral && Math.Floor(d) != d) { why = "expected an integer"; return false; }
@@ -1375,6 +1417,17 @@ namespace Rql.Execution
                 catch (OverflowException) { why = "out of range for " + TypeModel.FriendlyName(target); return false; }
             }
 
+            if (V.IsWideNumber(target))
+            {
+                if (V.IsString(v) && BigInteger.TryParse(V.AsString(v), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed) && !V.IsHalf(target))
+                    return Integer(parsed, target, out result, out why);
+                if (!V.TryNumber(v, out var d)) { why = V.IsHalf(target) ? "expected a number" : "expected an integer (or its digits as text)"; return false; }
+                if (V.IsHalf(target)) { result = V.ToHalf(d); return true; }
+                if (V.Integer(v) is BigInteger whole) return Integer(whole, target, out result, out why);
+                why = "expected an integer";
+                return false;
+            }
+
             if (target == typeof(string))
             {
                 if (V.IsString(v)) { result = V.AsString(v); return true; }
@@ -1383,15 +1436,21 @@ namespace Rql.Execution
             }
             if (target == typeof(char) && v is string cs && cs.Length == 1) { result = cs[0]; return true; }
             if (target == typeof(bool)) { why = "expected true or false"; return false; }
+            if (V.IsString(v) && V.TextExample(target) is string example)
+            {
+                if (V.TryText(V.AsString(v), target, out result)) return true;
+                why = $"expected {TypeModel.FriendlyName(target)} as text, e.g. \"{example}\"";
+                return false;
+            }
 
             // A list literal or computed list, or any other value RQL reads as a list (a host array, another member's list),
             // converts element by element to a list or array target (spec §8).
-            if (v is IEnumerable src && (v.GetType() == typeof(List<object?>) || (model.Info(target).IsList && model.Info(v.GetType()).IsList)))
+            if (model.Info(target).IsList && model.Info(v.GetType()).IsList)
             {
                 var info = TypeModel.Get(target);
                 var elem = info.ElementType ?? typeof(object);
                 var items = new List<object?>();
-                foreach (var el in src)
+                foreach (var el in V.Iterate(v))
                 {
                     if (!Convert(kernel, el, elem, probe, outer, out var ce, out var w, out var d)) { why = $"[{items.Count}]: " + w; depth = d + 1; return false; }
                     items.Add(ce);
@@ -1405,6 +1464,12 @@ namespace Rql.Execution
                     if (probed.GetMethod("Add", new[] { elem }) == null) { why = "collection has no Add"; return false; }
                     return true;
                 }
+                if (target.IsArray && target.GetArrayRank() > 1)
+                {
+                    result = V.FromRows(target, items);
+                    if (result == null) why = "the rows differ in length";
+                    return result != null;
+                }
                 if (target.IsArray)
                 {
                     var arr = Array.CreateInstance(elem, items.Count);
@@ -1417,7 +1482,22 @@ namespace Rql.Execution
                 if (!TryInstantiate(concrete, out var inst, out why)) return false;
                 var add = concrete.GetMethod("Add", new[] { elem });
                 if (add == null) { why = "collection has no Add"; return false; }
-                foreach (var it in items) add.Invoke(inst, new[] { it });
+                try
+                {
+                    foreach (var it in items)
+                    {
+                        // An Add that returns another collection (an immutable one's) did not change this one.
+                        var added = add.Invoke(inst, new[] { it });
+                        if (ReferenceEquals(added, inst) || !concrete.IsInstanceOfType(added)) continue;
+                        why = $"{TypeModel.FriendlyName(concrete)} is immutable";
+                        return false;
+                    }
+                }
+                catch (TargetInvocationException ex)
+                {
+                    why = $"adding to {TypeModel.FriendlyName(concrete)} failed: {(ex.InnerException ?? ex).Message}";
+                    return false;
+                }
                 result = inst;
                 return true;
             }

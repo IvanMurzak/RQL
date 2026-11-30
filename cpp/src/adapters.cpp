@@ -25,7 +25,7 @@ MemberDescriptor& MemberTable::member(const std::string& name) {
 MemberTable& MemberTable::add(std::string name, const TypeDescriptor* type, Getter get, Setter set, Validator validate,
                               std::string description, bool owning, bool nullable) {
     if (name.empty()) throw std::logic_error("virtual member name required");
-    if (!get) throw std::logic_error("virtual member '" + name + "' needs a getter");
+    if (!get && !set) throw std::logic_error("virtual member '" + name + "' needs a getter or a setter");
     if (set && type_.kind == TypeKind::Struct && !writes_through_)
         throw std::logic_error("virtual setters on value type " + type_.name +
                                " would write to a copy; expose a writable field instead (or mark the type writes_through if it is a handle)");
@@ -49,7 +49,7 @@ MemberTable& MemberTable::add(std::string name, const TypeDescriptor* type, Gett
             if (!p) throw std::logic_error("cannot view " + from->name + " as " + to->name);
             return p;
         };
-        m.getter = [up, get = std::move(get)](void* self) { return get(up(self)); };
+        if (get) m.getter = [up, get = std::move(get)](void* self) { return get(up(self)); };
         if (set) m.setter = [up, set = std::move(set)](void* self, const Value& v) { set(up(self), v); };
         if (validate) m.validate = [up, validate = std::move(validate)](void* self, const Value& v) { return validate(up(self), v); };
     }
@@ -360,7 +360,7 @@ std::unique_ptr<AdaptedType> build_adapted(TypeRegistry& registry, const TypeDes
         // explicit-only; an adapter may choose them by name.
         auto by_name = [&](const std::string& n) -> const MemberDescriptor* {
             for (auto& m : a->members)
-                if (m.name == n) return m.explicit_only ? nullptr : &m;
+                if (m.name == n) return m.implicit() ? &m : nullptr;
             return nullptr;
         };
         a->id = table.identity_name().empty() ? type.id_member_in(a->members) : by_name(table.identity_name());

@@ -627,6 +627,14 @@ namespace Rql
             return left;
         }
 
+        private static object? Negate(object? v) => v switch
+        {
+            double d => -d,
+            long l => -l,
+            ulong u => u == 1UL << 63 ? long.MinValue : (object)-(double)u,
+            _ => null,
+        };
+
         private Expr ParseUnary()
         {
             int start = Peek().Start;
@@ -637,7 +645,7 @@ namespace Rql
                 Expr inner;
                 try { inner = ParseUnary(); }
                 finally { _nesting--; }
-                if (inner is LitExpr l && l.Value is double d) return At(new LitExpr(-d), start, PrevEnd);
+                if (inner is LitExpr l && Negate(l.Value) is object negative) return At(new LitExpr(negative), start, PrevEnd);
                 return At(new OpExpr("neg", new[] { inner }), start, PrevEnd);
             }
             return ParsePostfix();
@@ -717,7 +725,7 @@ namespace Rql
             {
                 case TokenKind.Number:
                     Next();
-                    return At(new LitExpr((double)t.Value!), start, t.End);
+                    return At(new LitExpr(t.Value), start, t.End);
                 case TokenKind.String:
                     Next();
                     return At(new LitExpr((string)t.Value!), start, t.End);

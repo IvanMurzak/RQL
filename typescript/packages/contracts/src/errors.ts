@@ -21,6 +21,7 @@ export type DiagnosticCode =
   | 'stale-ref'
   | 'permission-denied'
   | 'readonly-member'
+  | 'writeonly-member'
   | 'coercion-failed'
   | 'invalid-value'
   | 'mutation-limit'

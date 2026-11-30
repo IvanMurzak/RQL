@@ -26,14 +26,25 @@ Every expression evaluates to one of:
 | `missing` | The path does not exist on this value (no such member or list index). An absent map key is not `missing`: it reads as `null` (§3). |
 | `null` | The member exists and its value is null / empty optional / nullptr. |
 | `error` | Evaluation failed (getter threw, division by zero, type mismatch in arithmetic). Carries a code. |
-| `bool`, `number`, `string` | Scalars. Numbers are compared numerically regardless of the runtime's int/float types. A single-precision (float) value is the double of its shortest round-trip decimal wherever it is used as a number (`4.2f` is `4.2`, not `4.19999980926514`), so arithmetic, functions and aggregates over float members compute with the value the member shows; the widened value converts back to the same float, so comparisons in float precision (§4.1) are unchanged. |
+| `bool`, `number`, `string` | Scalars. Numbers are compared numerically regardless of the runtime's int/float types. A single-precision (float) value is the double of its shortest round-trip decimal wherever it is used as a number (`4.2f` is `4.2`, not `4.19999980926514`), so arithmetic, functions and aggregates over float members compute with the value the member shows; the widened value converts back to the same float, so comparisons in float precision (§4.1) are unchanged. In runtimes with integers wider than 53 bits, two integers beyond 2^53 compare, order, group, convert and encode by their own value, never by a shared double (§12). |
 | `enum` | Runtime enum value; compares to strings by name (enum name resolution, §8) and to numbers by underlying value. |
 | `object` | A reference-like runtime object with identity. |
 | `struct` | A value type (e.g. `Vector3`); no identity. `==` compares two values of one type member by member, or through a type adapter (§4.1, §13); arithmetic is component-wise when a type adapter declares its components (§4.2); `distinct` / `group-by` key it by its members with numbers rounded for display (§5). |
-| `list` | Ordered collection (array, list, set, generic enumerable that is not a string or map). |
+| `list` | Ordered collection (array, list, set, generic enumerable that is not a string, a map or an enumerable object, below). A multi-dimensional array is the list of its rows (arrays of one dimension less, read as copies; `set` replaces the whole array, an element of it is `readonly-member`). |
 | `map` | Key→value collection (dictionary/map). |
 
 `missing`, `null` and `error` are distinct and MUST NOT be conflated.
+
+**Enumerable objects.** In a runtime whose classes can be enumerable without being collections (.NET: a Unity `Transform`
+enumerates its children), such a type is an **object** with members when it has at least one public member RQL can write
+(a field or property of a type RQL has values of, declared or inherited, not hidden and not read-only) and shows no sign of
+being a collection: it is no array, dictionary or collection interface's implementation (.NET `ICollection`,
+`ICollection<T>`, `IReadOnlyCollection<T>`, the dictionary interfaces), no enumerator, and has no public `Add` method and
+no public indexer by `int`. Every other enumerable type stays a list. The type's author MAY force either kind (.NET
+`[RqlKind(RqlKind.Object)]` / `[RqlKind(RqlKind.List)]`), and so MAY the host, process-wide (`TypeModel.TreatAsObject` /
+`TypeModel.TreatAsList`); both cover subclasses, the declaration nearest to the type wins, and on one type the host's wins.
+The elements of an enumerable object are reached through its members only. The kind depends on the type alone, never on
+adapters.
 
 ### 1.2 Truth (three-valued logic)
 
@@ -92,7 +103,18 @@ If the source value is a `list` its elements become the item stream; a `map` yie
   case-insensitive match; otherwise `missing`. Visible members are public instance fields and
   readable properties (excluding indexers) that the runtime's descriptor policy exposes.
   Getter side effects: runtimes MUST only read through getters the policy allows; the sample
-  runtimes expose plain auto-properties only.
+  runtimes expose plain auto-properties only. When a type hides a base member of the same name (.NET `new`), the most
+  derived one is the member, whatever its kind; an override of one accessor keeps the other. A member of a type that has no
+  values here (by-reference, pointer, stack-only, delegate, a fixed buffer) does not exist. Getters of the runtime's base
+  library that run code, wait or allocate (.NET: `Lazy<T>.Value`, `Task<T>.Result`, `ThreadLocal<T>.Value`,
+  `CancellationToken.WaitHandle`) are explicit-only (§13).
+* **Write-only members** — a property with a public setter and no public getter is a member that can be written (`set`,
+  object literals, constructor and call binding, adapters) and is **never read**: it is in no result, inline encoding,
+  recursion, comparison, key or reference search, and is no identity or display member. Naming it in an expression gives
+  `error(writeonly-member)` and one `writeonly-member` warning per member ("member 'W' of T is write-only: it can be set,
+  never read"); `has(W)` is true, without the warning. A mutation that no item reaches and whose reads of such a member were
+  all refused fails with `writeonly-member` like an emptying typo (§8). `describe` lists it with `"writeOnly": true`.
+  Adapters can add a write-only virtual member (§13).
 * **Maps** — `m.key` and `m["key"]` look up the key (string keys compare ordinally; for non-string
   key types the key literal is coerced). A real member of the map type with that name (e.g.
   `Count`) takes precedence for `.name` syntax; `["name"]` is always a key lookup. **An absent key reads as `null`**,
@@ -471,8 +493,15 @@ member). Objects with **neither** an identity member nor a display member are va
 members, where nested identified objects become summaries and collections become the string
 `"<Type>[<count>]"`; structs → object of their public members (nested structs up to depth 2, deeper →
 `"…"`); lists → JSON array of encoded values (max `budgets.maxListItems`, default 20, then a
-trailing string `"…+N"`); maps → JSON object (string keys) of encoded values with the same limit. A list or map nested
+trailing string `"…+N"`); maps → JSON object (string keys) of encoded values with the same limit (then `"…": "+N"`). A list or map nested
 inside itself (or nested more than 32 levels deep) encodes the repeated (or too deep) occurrence as the string `"…"`.
+`N` is the collection's own count when it states one, else the elements are counted within the budgets ("Reading
+collections", §10); where that does not reach the end (an endless or too long sequence) the number is unknown and the
+marker says so: `"…+?"`, `"…": "+?"`, `"<Type>[?]"`. A collection whose enumeration fails encodes the elements read before
+and then `{"$error": "getter-threw"}` (in a map under the key `"…"`), or that error alone when there is none. One encoded
+item writes out at most 100 000 collections, structs and objects (nested lists of fresh lists multiply per level); the rest
+of it is `"…"`. A value of the runtime's reflection (a type, method, assembly) encodes as its name and its members are
+explicit-only (§13): through it everything loaded is reachable. Integers encode exactly (§12).
 Numbers: integral values without fraction; floats in shortest round-trip form of the *runtime's
 own precision* (a C# `float` 0.1f encodes as `0.1`, not `0.10000000149`; `(float)Math.PI / 2` as `1.5707964`, the
 shortest of the 9-digit forms, not `1.57079637`). Non-finite numbers encode as the strings `"NaN"`, `"Infinity"` and
@@ -486,7 +515,9 @@ non-finite values as `NaN` / `Infinity` / `-Infinity`. Numeric tuple text writte
 `unchanged` (`set` receipts only): the number of no-op assignments left out of the rows (§8).
 
 `total` is the number of items/rows the pipeline produced; when it exceeds `budgets.maxRows`
-(default 50) only that many are returned and `truncated: true`.
+(default 50) only that many are returned and `truncated: true`. A host value presented as items (.NET `RqlEngine.Present`)
+whose end was not reached has no `total`: it is `truncated` with a warning (`output-truncated`, or `getter-threw` when its
+enumeration failed) saying how many items were read; the tool layer's header says "N of an unknown total".
 
 Runtimes MAY offer additional encodings at the tool layer (e.g. the compact text `table`
 format used for agents, see `docs/agent-tool-contract.md`); the JSON form above is the
@@ -547,7 +578,9 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   (number→integral only if integral and in range; string→enum by enum name resolution, below; null only for nullable /
   reference types; a list → list/array type, element by element with the element coercion and validation of a list
   literal: list literals, computed lists and any other list value (a host array or collection, another member's list;
-  never a string, a map or a type the host treats as an object, §13); object literal → map / constructed object, §4.5), then write. Writing through value types
+  never a string, a map or an enumerable object, §1.1; a value that is no list is never filled from one); text → date, time span, id or URI in the form
+  it is encoded (.NET `DateTime` / `DateTimeOffset` in ISO 8601 only, the latter with its offset, `TimeSpan` as
+  `[d.]hh:mm:ss[.fffffff]`, `Guid`, `Uri`), and an integer's digits → an integer type wider than 64 bits; object literal → map / constructed object, §4.5), then write. Writing through value types
   (`Transform.Position.x = 1`) MUST write back the modified copy to every enclosing value-type
   member up to the first reference object. Target member must be writable and allowed by
   policy (`readonly-member`, `permission-denied`). An indexed target (`set Tags[1] = "x"`) replaces an existing
@@ -692,7 +725,11 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   removed by the same `call`. Per-target validators (§13) still run first.
 * **All-or-nothing**: every target and assignment is resolved and coerced before any write. If
   more than `budgets.maxMutationTargets` items reach the stage → `mutation-limit`,
-  nothing written. If a write fails midway the runtime MUST restore already-written values.
+  nothing written. If a write fails midway the runtime MUST restore already-written values. **Write-only members** (§3) have
+  no old value to restore: their assignments are written after all others of the stage (in their own order), so whatever
+  fails among the others leaves them alone, and when one of them fails the others are restored and the error names the
+  write-only members that could not be. They are not partially writable (`set W.x = …` is `writeonly-member`: assign the
+  whole value).
 * **Target limit**: the limit guards the *breadth* of a change — a filter that is wider than intended (a forgotten
   `where`, a name that matches more than expected) — not its correctness: resolution, coercion, validation, batch
   validation, the host's before-write hook (e.g. one undo step for the whole stage), rollback on failure and dry runs
@@ -717,7 +754,9 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   clamped back to the old value is not, it stays listed so the caller sees that it did not take; a no-op is still
   written (setters and host hooks see it) and omitted from `rows`, and the result's `unchanged` field counts the omitted assignments (absent when none), so
   `set y = (y < 0 ? 0.5 : y)` over 40 items reports the 4 that changed plus `unchanged: 36`. A receipt with no rows but
-  `unchanged > 0` is not an empty mutation (the typo rule above does not apply).
+  `unchanged > 0` is not an empty mutation (the typo rule above does not apply). The row of a write-only member has the
+  text `"(write-only)"` as `old` and the planned value as `new` (nothing is read back), and is never a no-op; in the host's
+  records the old value is null and marked unknown (.NET `MutationRecord.OldKnown`), since writing it back cannot undo the change.
   After the writes, `new` is the value **read back** from each written member, i.e. what the host actually stored (a
   setter or the host may clamp, normalise or ignore a value: `set mass = -1` can report `1E-07`, an unknown tag can
   keep the old one). On a dry run nothing is written and `new` is the planned (coerced) value. If the read-back fails,
@@ -753,6 +792,24 @@ Budgets (request-level, all optional, runtime may clamp to its own hard caps):
 | `maxOutputBytes` | 65 536 | truncation of rows + warning `output-truncated` |
 | `maxMutationTargets` | the host's (20 unless set, §8) | `mutation-limit` |
 
+**Reading collections.** Every collection a query reads — a source, a nested list or map, a collection method's argument,
+a comparison, a key, an index, a list being written, the fallback search of `ref()`, the output — is bounded; a lazy
+sequence may be endless.
+
+* *Evaluation* fails with `budget-exceeded` after `maxVisited` elements of one collection (a stream reports its own
+  `maxVisited`), and with `timeout` when reading takes longer than the query may: an answer from a part of a collection
+  would be wrong. What needs a part only reads that part (`first`, `[0]`, `any`, `contains`, `==` up to the first
+  difference).
+* *Output* never fails for it: it shows what fits and says what it does not know (§6). What it reads only to count is
+  bounded by `maxVisited` for the whole result, and reading for the output has a time allowance of its own (`timeoutMs`).
+* *Failing enumeration*: a collection the query named fails the query with `getter-threw` naming the collection's type and
+  the exception; one that generic `recurse` found by itself gives the elements before and the `getter-threw` warning, like
+  a getter that throws; the `ref()` search skips the rest of it.
+* *`ref()` search*: a collection longer than `maxVisited` is left out of the search, which goes on.
+
+A single element that never comes (a blocking enumerator or getter) is out of scope: the runtime does not interrupt host
+code.
+
 Budget hints: the hints of `budget-exceeded` and `timeout` advise raising a budget (`budgets.*`) only when the host
 declares that its callers can pass request budgets (default: they can); hosts whose tools take no budgets argument turn
 that off, so no hint names a setting the caller cannot reach. The target limit (§8) has its own **limit argument**: the
@@ -780,7 +837,7 @@ are a closed set per release (package 0.2.0 added `call-threw`, `function-threw`
 `unknown-meta`, `type-mismatch`, `arity`, `div-by-zero`, `getter-threw` (a member read threw), `call-threw` (a `call`ed
 method threw, §8), `function-threw` (an extension function threw, §9), `hook-threw` (warning: a host committed hook
 threw, §13), `invalid-regex` (§4.1), `stale-ref`,
-`permission-denied`, `readonly-member`, `coercion-failed` (a value cannot be converted to the member type),
+`permission-denied`, `readonly-member`, `writeonly-member` (a write-only member was read or written in part, §3), `coercion-failed` (a value cannot be converted to the member type),
 `invalid-value` (the value converts, but the host's validation of the member rejects it, §13), `mutation-limit`, `budget-exceeded`,
 `timeout`, `output-truncated`, `unsupported`, `internal-error` (a runtime bug surfaced as a diagnostic instead of
 a crash), `no-match` (warning: an `x is T` test was false
@@ -873,6 +930,7 @@ Recorded from the TypeScript and C++ ports (`typescript/SPEC-QUESTIONS.md`, `cpp
 | `$type` of scalars/collections | Portable only for objects, structs and enums (the short declared type name). For scalars and collections it is runtime-specific. |
 | Session handles without a liveness hook | Hosts SHOULD provide liveness. Without it a runtime MAY re-validate `Type@n` by reachability over owning members (an object only reachable through references then reports `stale-ref`). |
 | Integers in JSON | Any JSON number with an integral value (`2`, `2.0`) — in plans and budgets. |
+| Integers beyond 2^53 | Numbers are doubles. A runtime with wider integers (.NET) keeps an integer literal within the 64-bit range that no double holds exactly (in text and in plans), compares and converts two integers by their own values and encodes integers exactly; arithmetic and aggregates are in doubles. TypeScript and C++ read such literals as the nearest double (feature matrix): portable plans pass such ids as text through a host function. |
 | List assignment | Uses the runtime's natural semantics (alias in .NET/JS, copy in C++). Portable callers must not rely on aliasing. |
 | Extension stages | SHOULD be lazy (pull-based) so `first` bounds work; a runtime whose extension contract materializes input must say so. |
 | `maxOutputBytes` | Advisory size budget in UTF-8 bytes of the compact JSON encoding; runtimes may approximate within ±10%. |
@@ -896,7 +954,7 @@ templates in the reflection layer) only implement the exact / base / interface t
 
 | Capability | Contract |
 |---|---|
-| Members | Applied from the least to the most specific adapter, so a subclass adapter refines a base adapter. Can **add** virtual members (name, declared type, getter, optional setter with validation, description), **hide** members, keep **only** a whitelist, include **non-public fields** by predicate (e.g. Unity `[SerializeField]`), mark members read-only, non-owning reference, or **explicit-only** (never read implicitly: not by generic `recurse`, inline encoding, ref search or snapshots — only when a path names it; `describe` lists it with `"explicitOnly": true`). Hidden members are unreadable AND unwritable (reads → `unknown-member` warning, writes → `unknown-member` error). Virtual members are non-owning by default (computed values are not structural children). Identity and display members are chosen among non-explicit-only members (they are read for every `$ref` and summary). Configuring a member that does not exist — including `hide` / `only` with an unknown name — is a host bug and fails the query with `internal-error`. |
+| Members | Applied from the least to the most specific adapter, so a subclass adapter refines a base adapter. Can **add** virtual members (name, declared type, getter, optional setter with validation, description), **hide** members, keep **only** a whitelist, include **non-public fields** by predicate (e.g. Unity `[SerializeField]`), mark members read-only, non-owning reference, write-only (a virtual member with a setter and no getter, §3), or **explicit-only** (never read implicitly: not by generic `recurse`, inline encoding, ref search or snapshots — only when a path names it; `describe` lists it with `"explicitOnly": true`). Hidden members are unreadable AND unwritable (reads → `unknown-member` warning, writes → `unknown-member` error). Virtual members are non-owning by default (computed values are not structural children). Identity and display members are chosen among non-explicit-only members (they are read for every `$ref` and summary). Configuring a member that does not exist — including `hide` / `only` with an unknown name — is a host bug and fails the query with `internal-error`. |
 | Methods | Add callable methods (name, typed parameters with optional defaults, result type, description, optional validator, §8) invoked by the `call` stage exactly like host-allowlisted methods: arguments are coerced to the parameter types (adapter coercion applies), overloads are chosen by arity then coercibility, results go to the receipt, `dryRun` invokes nothing, and calls are not rolled back. Runtimes with method reflection MAY also expose existing host methods by name (for engine types that cannot be annotated) and hide methods. `describe` lists every callable method as `name(type param, …)` plus the description. |
 | Virtual maps | A member whose value is a string-keyed map defined by the adapter: the owner's keys, per-key get, optional per-key set and validation. An optional per-key existence test avoids scanning the keys on lookups. Reads and writes use the ordinary map paths (`M["k"]`, `set M["k"] = v`): values are coerced to the declared value type, validation runs before any write (`invalid-value` with the reason), writes take part in rollback, a map without setter is `readonly-member`, writes go to existing entries only (an absent key is `invalid-value` "no entry", because a new entry could not be
 removed again on rollback), and entries are never removed. Schemas show the type as `Dictionary<string, T>`. |

@@ -511,6 +511,7 @@ Value Engine::search_sources(const std::string& type, const std::string& id, con
         if (depth >= 32) continue;
         const detail::TypeView tv = view_of(t, x);
         for (auto& m : tv.implicit_members()) {
+            if (!m.can_read()) continue;
             if (!m.owning || !m.type) continue;
             if (m.type->kind == TypeKind::Enum || m.type->kind == TypeKind::Struct) continue;
             if (m.type->kind == TypeKind::Scalar && m.type->scalar != ScalarKind::Any) continue;
@@ -672,6 +673,7 @@ Json Engine::describe_type_impl(const TypeDescriptor& t) const {
         if (m.nullable && m.type && m.type->is_value_type() && m.type->scalar != ScalarKind::String) tn += "?";
         mo.set("type", tn);
         if (mutations_.enabled && tv.member_writable(m)) mo.set("writable", true);
+        if (!m.can_read()) mo.set("writeOnly", true);
         if (m.explicit_only) mo.set("explicitOnly", true);
         if (!m.description.empty()) mo.set("description", m.description);
         members.push(std::move(mo));

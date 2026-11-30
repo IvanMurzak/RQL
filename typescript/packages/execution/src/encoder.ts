@@ -1,6 +1,6 @@
 /** Live value → JSON per spec §6. Only what survived filtering/projection is encoded. */
-import { diagnostic, formatNumber, isJsonInteger, type JsonObject, type JsonValue, type QueryResult } from '@rql/contracts';
-import { elements, mapEntries, sizeOf, type MapLike } from './collections.js';
+import { diagnostic, formatNumber, isJsonInteger, RqlError, type JsonObject, type JsonValue, type QueryResult } from '@rql/contracts';
+import { elements, knownSize, mapEntries, type MapLike } from './collections.js';
 import { MAX_COMPARE_DEPTH, toText } from './compiler.js';
 import { firstAnswer, type EncodeContext } from './adapters.js';
 import type { Exec } from './exec.js';
@@ -10,6 +10,9 @@ import { ErrorValue, MISSING, MapEntry, RowValue, UNKNOWN } from './values.js';
 export function emptyStats(): QueryResult['stats'] {
   return { visited: 0, membersRead: 0, elapsedMs: 0 };
 }
+
+/** Values one item may write out: nested lists of fresh lists multiply per level (the byte budget only drops whole items). */
+const MAX_VALUES = 100_000;
 
 /** Sets a key on a JSON object without the `__proto__` setter pitfall. */
 function put(o: JsonObject, key: string, v: JsonValue): void {
@@ -96,7 +99,80 @@ export class Encoder {
     return r;
   }
 
+  /**
+   * Elements of iterables without a size that this result may still read only to count them: one endless iterable uses it
+   * up, so many of them do not add up.
+   */
+  private counting = 0;
+
+  private countable(): boolean {
+    return ++this.counting <= this.x.maxVisited && ((this.counting & 15) !== 0 || !this.x.readTimeUp);
+  }
+
+  /** Collections, structs and objects written out for the current item; past MAX_VALUES the rest of it is "…" (spec §6). */
+  private values = 0;
+
+  /**
+   * Reads a nested collection for the output: `add` takes each element while there is room and says whether it took it.
+   * `rest`: the number of elements it did not take, '?' when it is not known (spec §6); `failed`: its enumeration failed.
+   */
+  private read(v: object, items: Iterable<unknown>, add: (el: unknown) => boolean): { rest?: string; failed?: RqlError } {
+    const known = knownSize(v);
+    const it = items[Symbol.iterator]();
+    let total = 0;
+    let taken = 0;
+    let done = false;
+    try {
+      while (true) {
+        let r: IteratorResult<unknown>;
+        try {
+          r = it.next();
+        } catch (e) {
+          done = true;
+          if (!(e instanceof RqlError)) throw e;
+          return e.code === 'getter-threw' ? { failed: e } : { rest: '?' };
+        }
+        if (r.done === true) {
+          done = true;
+          break;
+        }
+        total++;
+        if (taken < this.x.maxListItems) {
+          if (add(r.value)) taken++;
+          else if (!this.countable()) return { rest: '?' };
+        } else if (known !== undefined && known >= total) {
+          total = known;
+          break;
+        } else if (!this.countable()) return { rest: '?' };
+      }
+    } finally {
+      if (!done) it.return?.();
+    }
+    return total > taken ? { rest: String(total - taken) } : {};
+  }
+
+  /** The size of a collection that is not written out: its own, else counted as far as this result may. */
+  private sizeText(v: object, info: TypeInfo): string {
+    const known = knownSize(v);
+    if (known !== undefined) return String(known);
+    let n = 0;
+    try {
+      for (const _ of elements(v, info)) {
+        if (!this.countable()) return '?';
+        n++;
+      }
+    } catch (e) {
+      if (!(e instanceof RqlError)) throw e;
+      return '?';
+    }
+    return String(n);
+  }
+
   encode(v: unknown, depth = 0): JsonValue {
+    if (depth === 0) {
+      this.x.beginOutput();
+      this.values = 0;
+    }
     if (v === null || v === undefined || v === MISSING || v === UNKNOWN) return null;
     if (this.x.dead(v)) return null; // final guard: destroyed objects encode as null (spec §13)
     if (typeof v === 'object' && this.x.types.hasCapability('encode')) {
@@ -134,18 +210,18 @@ export class Encoder {
     }
     if (v instanceof MapEntry) return { key: this.encode(v.Key, depth + 1), value: this.encode(v.Value, depth + 1) };
     const info = this.x.types.infoOf(v);
+    if (info.kind !== 'scalar' && info.kind !== 'enum' && ++this.values > MAX_VALUES) return '…';
     switch (info.kind) {
       case 'list': {
         if (!this.enter(v)) return '…';
         try {
           const arr: JsonValue[] = [];
-          let total = 0;
-          for (const el of elements(v, info)) {
-            total++;
-            if (arr.length < this.x.maxListItems) arr.push(this.encode(el, depth + 1));
-          }
-          const n = arr.length;
-          if (total > n) arr.push('…+' + String(total - n));
+          const { rest, failed } = this.read(v, elements(v, info), (el) => arr.push(this.encode(el, depth + 1)) > 0);
+          if (failed !== undefined) {
+            const error = this.encode(new ErrorValue(failed.code, failed.message), depth + 1);
+            if (arr.length === 0) return error;
+            arr.push(error);
+          } else if (rest !== undefined) arr.push('…+' + rest);
           return arr;
         } finally {
           this.open.delete(v);
@@ -155,17 +231,18 @@ export class Encoder {
         if (!this.enter(v)) return '…';
         try {
           const obj: JsonObject = {};
-          let n = 0;
-          let total = 0;
-          for (const e of mapEntries(v as MapLike)) {
-            total++;
-            if (n >= this.x.maxListItems) continue;
+          const { rest, failed } = this.read(v, mapEntries(v as MapLike), (el) => {
+            const e = el as MapEntry;
             const key = toText(this.x, e.Key);
-            if (Object.prototype.hasOwnProperty.call(obj, key)) continue;
+            if (Object.prototype.hasOwnProperty.call(obj, key)) return false;
             put(obj, key, this.encode(e.Value, depth + 1));
-            n++;
-          }
-          if (total > n) put(obj, '…', '+' + String(total - n));
+            return true;
+          });
+          if (failed !== undefined) {
+            const error = this.encode(new ErrorValue(failed.code, failed.message), depth + 1);
+            if (Object.keys(obj).length === 0) return error;
+            put(obj, '…', error);
+          } else if (rest !== undefined) put(obj, '…', '+' + rest);
           return obj;
         } finally {
           this.open.delete(v);
@@ -197,7 +274,7 @@ export class Encoder {
         const mi = this.x.types.infoOf(mv);
         if (mi.isList || mi.isMap) {
           const tn = m.type !== 'any' ? friendlyName(m.type, this.x.types) : mi.shortName;
-          put(obj, m.name, `${tn}[${sizeOf(mv, this.x.types) ?? 0}]`);
+          put(obj, m.name, `${tn}[${this.sizeText(mv, mi)}]`);
           continue;
         }
         if (mi.isObject && !(mv instanceof MapEntry) && !(mv instanceof RowValue)) {

@@ -129,7 +129,8 @@ namespace Rql.Execution
 
         internal VirtualMap(object owner, VirtualMapSpec<TValue> spec) { _owner = owner; _spec = spec; }
 
-        private IEnumerable<string> KeyList => _spec.Keys(_owner);
+        // Bounded like any collection: an adapter's keys may be a lazy sequence.
+        private IEnumerable<string> KeyList => V.Guard(this, _spec.Keys(_owner).GetEnumerator).Cast<string>();
 
         Type? IVirtualMap.EntryType(string key) => _spec.EntryType?.Invoke(_owner, key);
         string? IVirtualMap.ValidateEntry(string key, object? value) => _spec.Validate?.Invoke(_owner, key, (TValue)value!);

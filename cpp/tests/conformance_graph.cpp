@@ -174,6 +174,14 @@ void register_test_adapters(rql::Engine& engine, rql::TypeRegistry& reg) {
                 },
                 [](Node&, const std::string& v) { return v.empty() ? std::string("title must not be empty") : std::string(); },
                 "upper-cased Name; assigning sets Name lower-cased")
+            .write_only<Node, std::string>(
+                "command",
+                [](Node& n, std::string v) {
+                    if (v == "refuse") throw std::runtime_error("command refused");
+                    n.Value = static_cast<double>(v.size());
+                },
+                [](Node&, const std::string& v) { return v.empty() ? std::string("command must not be empty") : std::string(); },
+                "sets Value to the length of the text")
             .hide({"Note"})
             .explicit_only({"Children"})
             .map<Node>(

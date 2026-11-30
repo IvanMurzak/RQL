@@ -74,6 +74,8 @@ namespace Rql
                 case bool b: w.WriteBooleanValue(b); break;
                 case string s: w.WriteStringValue(s); break;
                 case double d: WriteNumber(w, d); break;
+                case long l: w.WriteNumberValue(l); break;
+                case ulong u: w.WriteNumberValue(u); break;
                 default: throw new ArgumentException("Unsupported literal type " + v.GetType());
             }
         }
@@ -317,6 +319,24 @@ namespace Rql
             }
         }
 
+        /// <summary>
+        /// The value of an integer literal that its double <paramref name="d"/> does not represent exactly (beyond 2^53, spec §12),
+        /// as long or ulong; null for every other number, which stays a double.
+        /// </summary>
+        public static object? ExactInteger(string text, double d)
+        {
+            if (!(Math.Abs(d) >= 9007199254740992d)) return null;
+            const System.Globalization.NumberStyles digits = System.Globalization.NumberStyles.AllowLeadingSign;
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            if (long.TryParse(text, digits, culture, out var l)) return (decimal)l == Integral(d) ? (object?)null : l;
+            if (ulong.TryParse(text, digits, culture, out var u)) return u == Integral(d) ? (object?)null : u;
+            return null;
+        }
+
+        /// <summary>The exact value of an integral double within the 64-bit range (a decimal conversion would round to 15 digits).</summary>
+        private static decimal Integral(double d) =>
+            d < 0 ? -(decimal)(ulong)-d : d >= 18446744073709551616d ? decimal.MaxValue : (ulong)d;
+
         private static object? ReadLiteral(JsonElement v, string ctx)
         {
             switch (v.ValueKind)
@@ -328,7 +348,7 @@ namespace Rql
                 {
                     var d = v.GetDouble();
                     if (double.IsInfinity(d) || double.IsNaN(d)) throw Invalid($"{ctx} number is out of range");
-                    return d;
+                    return ExactInteger(v.GetRawText(), d) ?? d;
                 }
                 case JsonValueKind.String: return v.GetString();
                 default: throw Invalid($"{ctx} must be a scalar literal");

@@ -2,11 +2,12 @@
  * Host-facing RQL runtime over live JS objects (port of dotnet/Rql.Execution/RqlEngine.cs):
  * sources, extension functions/stages, mutation policy, budgets, stable references.
  */
-import { diagnostic, failResult, formatNumber, type Budgets, type JsonObject, type QueryOptions, type QueryPlan, type QueryResult } from '@rql/contracts';
+import { diagnostic, failResult, formatNumber, RqlError, type Budgets, type JsonObject, type QueryOptions, type QueryPlan, type QueryResult } from '@rql/contracts';
 import { isIdentStart, splitStatements, tryParse } from '@rql/parser';
 import { reachableTypes, typeDescriptor } from './describe.js';
 import { firstAnswer, type ClassAdapter, type InterfaceAdapter, type LiteralKind, type TypeAdapter } from './adapters.js';
 import { Exec, now } from './exec.js';
+import { reading } from './guard.js';
 import { Pipeline } from './pipeline.js';
 import { runStatements } from './script.js';
 import { EnumValue, TypeModel, type Ctor, type MemberAccessor, type MethodAccessor, type TypeInfo, type TypeRef } from './types.js';
@@ -127,7 +128,13 @@ export interface MutationRecord {
   readonly owner: object;
   /** The written path (`set`) or the method signature (`call`). */
   readonly member: string;
+  /** The value before the change; undefined when `oldKnown` is false. */
   readonly old: unknown;
+  /**
+   * False when the written member is write-only (spec §3): there is no old value, so this change cannot be undone by writing
+   * it back.
+   */
+  readonly oldKnown: boolean;
   readonly new: unknown;
   /** The invoked method for `call`. */
   readonly method?: MethodAccessor;
@@ -417,7 +424,7 @@ export class RqlEngine {
     const x = new Exec(this, budgets, options, plan);
     let result: QueryResult;
     try {
-      result = new Pipeline(x).run();
+      result = reading(x, () => new Pipeline(x).run());
     } catch (e) {
       // Last line of defence: untrusted queries must never crash the host with a raw exception.
       const name = e instanceof Error ? e.name : typeof e;
@@ -665,9 +672,17 @@ export class RqlEngine {
       visited.add(o);
       const info = this.types.infoOf(o);
       if (info.isList || info.isMap) {
-        for (const e of elements(o, info)) {
-          const ev = e instanceof MapEntry ? e.Value : e;
-          if (typeof ev === 'object' && ev !== null && !(ev instanceof EnumValue)) stack.push({ o: ev, depth });
+        const mark = stack.length;
+        try {
+          for (const e of elements(o, info)) {
+            const ev = e instanceof MapEntry ? e.Value : e;
+            if (typeof ev === 'object' && ev !== null && !(ev instanceof EnumValue)) stack.push({ o: ev, depth });
+          }
+        } catch (e) {
+          // Nobody named this collection: one that throws gives the elements before, an endless one none (they would use up
+          // the search), and the search goes on.
+          if (!(e instanceof RqlError) || (e.code !== 'getter-threw' && e.code !== 'budget-exceeded')) throw e;
+          if (e.code === 'budget-exceeded') stack.length = mark;
         }
         continue;
       }

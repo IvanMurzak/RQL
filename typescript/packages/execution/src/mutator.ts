@@ -1,6 +1,6 @@
 /** Permissioned, all-or-nothing `set` / `call` (spec §8). Port of dotnet/Rql.Execution/Mutator.cs. */
 import { RqlError, formatNumber, segmentToString, terminalNotLast, type CallStage, type PathExpr, type QueryResult, type Segment, type SetStage } from '@rql/contracts';
-import { findMapKey, isMapLike, mapGet, type MapLike } from './collections.js';
+import { findMapKey, isMapLike, listItems, mapGet, type MapLike } from './collections.js';
 import { describeValue, equal, type Compiler, type Eval } from './compiler.js';
 import type { Encoder } from './encoder.js';
 import { errorMessage, type Exec } from './exec.js';
@@ -42,6 +42,8 @@ interface PlannedWrite {
   new: unknown;
   /** The coerced value the query asked for (`new` becomes the read-back after the write). */
   planned: unknown;
+  /** The member is write-only: there is no old value (spec §8). */
+  writeOnly: boolean;
 }
 
 abstract class Slot {
@@ -49,6 +51,9 @@ abstract class Slot {
   abstract get(container: object): unknown;
   abstract set(container: object, value: unknown): void;
   writable(_x: Exec): boolean {
+    return true;
+  }
+  get canRead(): boolean {
     return true;
   }
   /** Adapter validation of a coerced value before any write: rejection reason or undefined. */
@@ -83,6 +88,9 @@ class MemberSlot extends Slot {
   }
   override validate(container: object, value: unknown): string | undefined {
     return this.m.validate?.(container, value);
+  }
+  override get canRead(): boolean {
+    return this.m.canRead;
   }
   override writable(x: Exec): boolean {
     if (!this.m.canWrite) return false;
@@ -449,42 +457,54 @@ export class Mutator {
         // Validation runs while the mutation is planned, before any write (spec §13).
         const rejected = slot.validate(container, co.value);
         if (rejected !== undefined) throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: ${rejected}`);
-        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old: safeGet(slot, container, lbl), new: co.value, planned: co.value });
+        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old: slot.canRead ? safeGet(slot, container, lbl) : undefined, new: co.value, planned: co.value, writeOnly: !slot.canRead });
       }
     }
 
     const toRecords = (): MutationRecord[] =>
-      writes.map((w): MutationRecord => ({ item: w.target, owner: w.owner, member: w.label, old: w.old, new: w.new, args: [] }));
+      writes.map((w): MutationRecord => ({ item: w.target, owner: w.owner, member: w.label, old: w.old, oldKnown: !w.writeOnly, new: w.new, args: [] }));
     let records = once(toRecords);
     this.validateBatch('set', records);
     this.runHook('beforeWrite', records);
     if (!x.options.dryRun) {
+      // Write-only members last: they cannot be restored, so everything that can fail before them does (spec §8).
+      const order = [...writes.filter((w) => !w.writeOnly), ...writes.filter((w) => w.writeOnly)];
       let applied = 0;
       try {
-        for (; applied < writes.length; applied++) this.assign(writes[applied]!.item, writes[applied]!.segments, writes[applied]!.new);
+        for (; applied < order.length; applied++) this.assign(order[applied]!.item, order[applied]!.segments, order[applied]!.new);
       } catch (e) {
-        const failed = writes[applied]!;
+        const failed = order[applied]!;
         // Restore the failing write too: an adapter setter may change state before it throws.
-        let selfRestored = true;
+        let selfRestored = !failed.writeOnly;
         try {
-          this.assign(failed.item, failed.segments, failed.old);
+          if (selfRestored) this.assign(failed.item, failed.segments, failed.old);
         } catch {
           selfRestored = false;
         }
         let rollbackFailures = 0;
+        const lost: string[] = []; // write-only ones that were written
         for (let k = applied - 1; k >= 0; k--) {
+          if (order[k]!.writeOnly) {
+            lost.unshift(order[k]!.label);
+            continue;
+          }
           try {
-            this.assign(writes[k]!.item, writes[k]!.segments, writes[k]!.old);
+            this.assign(order[k]!.item, order[k]!.segments, order[k]!.old);
           } catch {
             rollbackFailures++;
           }
         }
+        const restorable = applied - lost.length;
         let rolled =
           rollbackFailures === 0
-            ? `${applied} earlier write(s) were rolled back`
-            : `rolling back ${applied} earlier write(s) FAILED for ${rollbackFailures} of them — state may be partially modified`;
-        if (!selfRestored) rolled += `; restoring '${failed.label}' itself also failed, so it may be partially modified`;
-        throw new RqlError('coercion-failed', `write '${writes[applied]!.label}' failed (${errorMessage(e)}); ${rolled}`);
+            ? `${restorable} earlier write(s) were rolled back`
+            : `rolling back ${restorable} earlier write(s) FAILED for ${rollbackFailures} of them — state may be partially modified`;
+        if (lost.length > 0) {
+          rolled += `; ${lost.length} earlier write(s) to write-only members (${[...new Set(lost)].join(', ')}) could NOT be restored: they have no readable old value`;
+        }
+        if (failed.writeOnly) rolled += `; '${failed.label}' is write-only, so what it changed before it failed could not be restored`;
+        else if (!selfRestored) rolled += `; restoring '${failed.label}' itself also failed, so it may be partially modified`;
+        throw new RqlError('coercion-failed', `write '${failed.label}' failed (${errorMessage(e)}); ${rolled}`);
       }
       // The receipt (and the committed hook) report what the host stored, which a setter may have clamped (spec §8).
       for (const w of writes) w.new = this.readBack(w);
@@ -494,8 +514,8 @@ export class Mutator {
     this.runHook('committed', records);
     // No-op assignments (the asked-for value and the stored one both equal the old one) are counted, not listed
     // (spec §8 receipt); a write the host refused or clamped back to the old value stays listed.
-    const changed = writes.filter((w) => !(equal(x, w.old, w.planned) === true && equal(x, w.old, w.new) === true));
-    const rows = changed.map((w) => [w.ref, w.label, w.old, w.new]);
+    const changed = writes.filter((w) => w.writeOnly || !(equal(x, w.old, w.planned) === true && equal(x, w.old, w.new) === true));
+    const rows = changed.map((w) => [w.ref, w.label, w.writeOnly ? '(write-only)' : w.old, w.new]);
     const r = this.enc.rows(['$ref', 'member', 'old', 'new'], rows, 'changes');
     if (x.options.dryRun) r.dryRun = true;
     if (changed.length < writes.length) r.unchanged = writes.length - changed.length;
@@ -509,6 +529,7 @@ export class Mutator {
       let declared: TypeRef = 'any';
       for (let i = 0; ; i++) {
         const slot = this.slotOf(cur, declared, w.segments[i]!, w.label);
+        if (!slot.canRead) return w.new;
         const v = slot.get(cur);
         if (i === w.segments.length - 1) return v;
         if (v === null || v === undefined || v === MISSING || typeof v !== 'object') return w.new;
@@ -587,6 +608,14 @@ export class Mutator {
           }
         }
         return { slot, container: cur, owner: this.ownerOf(root, chain) };
+      }
+      if (!slot.canRead) {
+        throw new RqlError(
+          'writeonly-member',
+          `cannot set '${lbl}' on ${this.refOf(root)}: '${segmentToString(segs[i]!)}' is write-only, so its value cannot be changed in part`,
+          undefined,
+          `set the whole value: set ${segmentsLabel(segs.slice(0, i + 1))} = …`,
+        );
       }
       const next = this.x.live(safeGet(slot, cur, lbl)); // a destroyed container reads as null
       if (next === null || next === MISSING || typeof next !== 'object') {
@@ -719,7 +748,7 @@ export class Mutator {
 
     const callRecords = once(() =>
       planned.map(
-        (p): MutationRecord => ({ item: p.item, owner: p.item, member: p.method.signature(x.types), old: undefined, new: undefined, method: p.method, args: p.args }),
+        (p): MutationRecord => ({ item: p.item, owner: p.item, member: p.method.signature(x.types), old: undefined, oldKnown: true, new: undefined, method: p.method, args: p.args }),
       ),
     );
     this.validateBatch('call', callRecords);
@@ -1173,7 +1202,7 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
       if (typeof v !== 'object' || !model.infoOf(v).isList) return { ok: false, why: `expected ${friendlyName(target, model)}` };
       const items: unknown[] = [];
       let same = Array.isArray(v);
-      for (const el of v as Iterable<unknown>) {
+      for (const el of listItems(v)) {
         const co = coerce(model, el === undefined ? null : el, t.of, rules);
         if (!co.ok) return nested(co, 'element: ');
         const raw = rawValue(co.value, t.of);
