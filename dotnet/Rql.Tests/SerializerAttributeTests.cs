@@ -300,6 +300,7 @@ namespace Rql.Tests
             Assert.Equal("{\"description\":\"JSON that its converter TempConverter reads\"} Celsius!,Scale!,Others! False", D(typeof(Temp)));
             Assert.Equal("[\"code-red\",\"code-blue\"]  False", D(typeof(Code)));
             Assert.Equal("[\"Fast\",\"Slow\"]  False", D(typeof(Plain)));
+            Assert.Equal("struct Money {Amount long, Currency string, Doubled long ro} literal: JSON that its converter MoneyConverter reads", AgentFormat.TypeSchema(e, typeof(Money)));
             Assert.Empty(e.LiteralShapes(typeof(Money)));
             Assert.Empty(e.LiteralShapes(typeof(Temp)));
             Assert.Equal(("MoneyConverter", null), (e.Types.Info(typeof(Money)).JsonConverterName, e.Types.Info(typeof(Order)).JsonConverterName));
@@ -384,6 +385,22 @@ namespace Rql.Tests
             Assert.Equal("!its converter (JSON converter of OfType) cannot be run: its attribute is of another System.Text.Json", Show(Activator.CreateInstance(a)));
             Assert.Equal("'X': its converter (JSON converter of int) cannot be run: its attribute is of another System.Text.Json", Read("{X: 1}", b).error);
             Assert.Equal("{\"X\":{\"$error\":\"getter-threw\"}}", Show(Activator.CreateInstance(b)));
+        }
+
+        public sealed class BadAttribute : Attribute { public BadAttribute() { throw new InvalidOperationException("bad"); } }
+        [Bad, JsonConverter(typeof(AnyConverterOfBad))] public class BesideBad { public int X { get; set; } }
+        public sealed class AnyConverterOfBad : JsonConverter<BesideBad>
+        {
+            public override BesideBad Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) { reader.Skip(); return new BesideBad(); }
+            public override void Write(Utf8JsonWriter writer, BesideBad value, JsonSerializerOptions options) => writer.WriteStringValue("converted");
+        }
+        public class BadMembers { [Bad, JsonIgnore] public int Hidden { get; set; } public int Shown { get; set; } }
+
+        [Fact]
+        public void AnAttributeThatThrowsDoesNotHideTheOthers()
+        {
+            Assert.Equal("\"converted\"", Show(new BesideBad()));
+            Assert.Equal("{\"Shown\":0}", Show(new BadMembers()));
         }
 
         // ------------------------------------------------------------ overloads and dry runs

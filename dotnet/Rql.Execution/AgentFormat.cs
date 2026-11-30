@@ -327,6 +327,7 @@ namespace Rql.Execution
             sb.Append(string.Join(", ", parts)).Append('}');
             if (t.TryGetPropertyValue("constructors", out var cs) && cs is JsonArray built)
                 sb.Append(" constructors: ").Append(string.Join(" | ", built.Select(x => x!.GetValue<string>())));
+            if (t["literal"] is JsonObject lit && Text(lit["description"]) is string how && how.StartsWith(Describe.ConverterLiteral, StringComparison.Ordinal)) sb.Append(" literal: ").Append(how);
             if (t.TryGetPropertyValue("methods", out var ms) && ms is JsonArray arr && arr.Count > 0)
             {
                 var inheritedMethods = new HashSet<string>(baseType != null && baseType.TryGetPropertyValue("methods", out var bm) && bm is JsonArray barr

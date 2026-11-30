@@ -59,10 +59,13 @@ namespace Rql.Execution
         internal static IEnumerable<Attribute> Attributes(MemberInfo member)
         {
             try { return member.GetCustomAttributes(false).OfType<Attribute>(); }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { }
+            // Another attribute that does not load, or throws, must not cost these.
+            try { return member.GetCustomAttributes(typeof(JsonAttribute), false).OfType<Attribute>(); }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { return Array.Empty<Attribute>(); }
         }
 
-        internal static string? Text(Attribute a, string property)
+        private static string? Text(Attribute a, string property)
         {
             try { return a.GetType().GetProperty(property)?.GetValue(a) as string; }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { return null; }

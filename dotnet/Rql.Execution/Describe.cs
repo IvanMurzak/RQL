@@ -45,7 +45,7 @@ namespace Rql.Execution
             if (info.LiteralSchema != null) o["literal"] = info.LiteralSchema.DeepClone();
             else if (info.Kind == TypeKind.Scalar && ScalarLiteral(t) is JsonObject literal) o["literal"] = literal;
             // What a converter accepts is its own business: never the members.
-            else if (info.ReadConversion != null && info.EnumTexts == null) o["literal"] = new JsonObject { ["description"] = "JSON that its converter " + info.ReadConversion.Name + " reads" };
+            else if (info.ReadConversion != null && info.EnumTexts == null) o["literal"] = new JsonObject { ["description"] = ConverterLiteral + info.ReadConversion.Name + " reads" };
             else if (info.IsContent) o["literal"] = Content.Literal(t);
             if (info.Kind == TypeKind.Enum)
             {
@@ -72,6 +72,9 @@ namespace Rql.Execution
                     (JsonNode)JsonValue.Create(mi.Description == null ? mi.Signature : mi.Signature + " — " + mi.Description)!).ToArray());
             return o;
         }
+
+        /// <summary>The start of what `literal` says of a type that a converter reads, which the text form shows too.</summary>
+        internal const string ConverterLiteral = "JSON that its converter ";
 
         /// <summary>The JSON Schema of the literals a scalar type takes (spec §8); null for one that takes none (native integers).</summary>
         private static JsonObject? ScalarLiteral(Type t)
