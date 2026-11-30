@@ -33,6 +33,7 @@ namespace Rql.Execution
             Member = m.Member; Name = m.Name; Type = m.Type; Getter = getter ?? m.Getter; CanWrite = m.CanWrite; Owning = m.Owning; Order = m.Order;
             DeclaringType = m.DeclaringType; Description = m.Description; ExplicitOnly = m.ExplicitOnly; Setter = m.Setter; Validate = m.Validate;
             CopyOnRead = m.CopyOnRead; WriteDenied = m.WriteDenied; CanRead = m.CanRead;
+            Stored = m.Stored; InitOnly = m.InitOnly;
             IgnoredBy = m.IgnoredBy; JsonName = m.JsonName; JsonIncluded = m.JsonIncluded; Conversion = m.Conversion;
         }
 
@@ -67,6 +68,7 @@ namespace Rql.Execution
                 ExplicitOnly = explicitOnly ?? ExplicitOnly,
                 Description = description ?? Description,
                 CopyOnRead = copyOnRead ?? CopyOnRead,
+                Stored = getter != null ? Stored ?? Getter : Stored,
             };
         }
 
@@ -77,6 +79,8 @@ namespace Rql.Execution
         public Type Type { get; }
         /// <summary>Reads the member; throws <see cref="InvalidOperationException"/> when <see cref="CanRead"/> is false.</summary>
         public Func<object, object?> Getter { get; }
+        /// <summary>Reads what is stored, destroyed objects included, so a failed change can put it back; null: the same as <see cref="Getter"/>.</summary>
+        internal Func<object, object?>? Stored { get; private set; }
         /// <summary>
         /// False for a write-only member (a property with a public setter only, spec §3): it can be set and is never read,
         /// so it is no <see cref="TypeInfo.ImplicitMembers">implicit member</see>.
@@ -107,7 +111,9 @@ namespace Rql.Execution
         /// <summary>The other name a literal may use for the member ([JsonPropertyName]); null: none.</summary>
         public string? JsonName { get; private set; }
         /// <summary>Whether a key of an object literal may set the member (§4.5); <see cref="CanWrite"/> is about paths.</summary>
-        public bool InLiterals => IgnoredBy == null && (CanWrite || (JsonIncluded && !WriteDenied));
+        public bool InLiterals => IgnoredBy == null && (CanWrite || ((JsonIncluded || InitOnly) && !WriteDenied));
+        /// <summary>The setter is init-only: the member is set while a value is built (a literal), never afterwards (spec §4.5).</summary>
+        public bool InitOnly { get; internal set; }
         /// <summary>The setter is not public but [JsonInclude] opens it to literals.</summary>
         internal bool JsonIncluded { get; set; }
         /// <summary>The class of the member's own System.Text.Json converter (<see cref="TypeInfo.JsonConverterName"/>); null: none.</summary>
@@ -458,23 +464,37 @@ namespace Rql.Execution
         internal bool LivenessOn => (Caps & AdapterCaps.Liveness) != 0 || _hostAlive != null;
 
         /// <summary>The one liveness verdict: first adapter that answers, then the host hook, else alive.</summary>
-        internal bool IsAlive(object o)
+        internal bool IsAlive(object o) => AdapterVerdict(o) ?? (o is ValueType || _hostAlive == null || _hostAlive(o));
+
+        private bool? AdapterVerdict(object o)
         {
             if ((Caps & AdapterCaps.Liveness) != 0)
             {
                 foreach (var a in Info(o.GetType()).LivenessAdapters)
                 {
                     var alive = a.IsAlive(o);
-                    if (alive.HasValue) return alive.Value;
+                    if (alive.HasValue) return alive;
                 }
             }
-            return _hostAlive == null || _hostAlive(o);
+            return null;
         }
 
         /// <summary>A destroyed object (e.g. Unity's fake-null) reads as null everywhere (spec §13).</summary>
-        // Only objects (class instances, not collections, maps, structs or scalars) have liveness, so host hooks are
-        // only ever asked about host objects.
-        internal bool IsDead(object o) => LivenessOn && !(o is string) && !o.GetType().IsPrimitive && Info(o.GetType()).IsObject && !IsAlive(o);
+        // Only objects (class instances, not collections, maps or scalars) and the structs an adapter covers (handles) have liveness,
+        // so host hooks are only ever asked about host objects.
+        internal bool IsDead(object o)
+        {
+            if (!LivenessOn || o is string || o.GetType().IsPrimitive) return false;
+            var info = Info(o.GetType());
+            return info.IsObject ? !IsAlive(o) : info.IsStruct && info.LivenessAdapters.Length > 0 && AdapterVerdict(o) == false;
+        }
+
+        /// <summary>Whether a value of a member's type may be dead: an object, or a struct that a liveness adapter covers.</summary>
+        private bool MayDie(Type t)
+        {
+            if (IsScalarType(t)) return false;
+            return !t.IsValueType || (Caps & AdapterCaps.Liveness) != 0 && _adapters.For(Nullable.GetUnderlyingType(t) ?? t).Any(a => (a.Caps & AdapterCaps.Liveness) != 0);
+        }
 
         /// <summary>Applied where values enter expressions (member reads, elements, sources): destroyed objects become null.</summary>
         internal object? Live(object? v) => v != null && LivenessOn && IsDead(v) ? null : v;
@@ -709,14 +729,28 @@ namespace Rql.Execution
             var getter = m is PropertyInfo p && !HasPublicGetter(p) ? overridden != null && HasPublicGetter(overridden) ? overridden : null : m;
             var setter = m is PropertyInfo q && !HasPublicSetter(q) && overridden != null && HasPublicSetter(overridden) ? overridden : null;
             bool writable = Writable(m) || (setter != null && !m.IsDefined(typeof(RqlReadOnlyAttribute)));
-            var accessor = new MemberAccessor(m, TypeOf(m), getter != null ? MakeGetter(getter) : MemberAccessor.Unreadable(m.Name), writable, owning, order)
+            bool initOnly = writable && (setter ?? m) is PropertyInfo { SetMethod: { } set } && IsInit(set);
+            var accessor = new MemberAccessor(m, TypeOf(m), getter != null ? MakeGetter(getter) : MemberAccessor.Unreadable(m.Name), writable && !initOnly, owning, order)
             {
                 CanRead = getter != null,
+                InitOnly = initOnly,
                 ExplicitOnly = reflection || HasEffect(m),
                 Setter = writable && setter != null ? (o, v) => MemberAccessor.Assign(setter, o, v) : (Action<object, object?>?)null,
             };
             if (_serializerAttributes) accessor.Mark(SerializerMarks.Of(m, TypeOf(m)));
             return accessor;
+        }
+
+        // `init` is a modifier of the setter's return type.
+        private static bool IsInit(MethodInfo setter)
+        {
+            try
+            {
+                foreach (var modifier in setter.ReturnParameter.GetRequiredCustomModifiers())
+                    if (modifier.FullName == "System.Runtime.CompilerServices.IsExternalInit") return true;
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { } // a runtime without modifiers: an ordinary setter
+            return false;
         }
 
         private static Type TypeOf(MemberInfo m) => m is PropertyInfo p ? p.PropertyType : ((FieldInfo)m).FieldType;
@@ -860,7 +894,7 @@ namespace Rql.Execution
                 {
                     var m = members[i];
                     if (!m.CanRead) continue;
-                    if (TypeModel.IsScalarType(m.Type) || (m.Type.IsValueType && Nullable.GetUnderlyingType(m.Type) == null)) continue;
+                    if (!MayDie(m.Type)) continue;
                     var get = m.Getter;
                     members[i] = m.With(getter: o => Live(get(o)));
                 }
@@ -890,11 +924,11 @@ namespace Rql.Execution
                 : members.FirstOrDefault(m => Marked(m) && m.IsDefined(typeof(RqlIdAttribute)))
                   ?? members.FirstOrDefault(m => Implicit(m) && m.Name == "Id" && IsIdType(m.Type));
             // Stable identities never change through RQL (refs would silently break).
-            if (info.IdMember != null && (info.IdMember.CanWrite || info.IdMember.JsonIncluded))
+            if (info.IdMember != null && (info.IdMember.CanWrite || info.IdMember.JsonIncluded || info.IdMember.InitOnly))
             {
                 var id = info.IdMember;
                 var ro = id.With(canWrite: false);
-                ro.JsonIncluded = false;
+                ro.JsonIncluded = ro.InitOnly = false;
                 members[members.IndexOf(id)] = ro;
                 if (!ReferenceEquals(info.ImplicitMembers, members))
                     info.ImplicitMembers = info.ImplicitMembers.Select(m => m == id ? ro : m).ToArray();

@@ -353,7 +353,7 @@ unique (`syntax-error` / `invalid-plan` otherwise); `{}` is empty. It behaves as
   type named 'BoxMsh' derives from Mesh (did you mean 'BoxMesh'?)"); the type must be constructible (a default/parameterless constructor, a factory
   (below), a constructor whose parameters the keys name ("Constructors", below) or an adapter that coerces object
   literals); every other key must name a writable member of that type or a parameter of that constructor (unknown or
-  read-only → `coercion-failed`), the host's per-member write policy applies to it exactly as to `set` (`permission-denied`), and
+  read-only → `coercion-failed`; a member only construction may set, .NET `init`, is one a literal sets and `set` refuses, below), the host's per-member write policy applies to it exactly as to `set` (`permission-denied`), and
   its value is coerced recursively to the member type and validated like a `set`. Excluded types (§13) are never
   constructed. Every other object or struct type has a **literal kind** (§13 "Literal construction"), which separates
   *having an identity* from *being a live scene object*:
@@ -602,17 +602,21 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   the host's hard ceiling (target limit, below). A value outside that range (`0`, `1001` with the default ceiling) is refused with `invalid-value` before anything runs, naming
   the limit argument (§10) and the range — never clamped, so a caller never believes it raised the limit when it did not.
 * `set p = e`: for each item, evaluate `e` against the item, coerce to the member type of `p`
-  (number→integral only if integral and in range, number→floating-point only if the result is finite or the number was not; string→enum by enum name resolution, below; null only for nullable /
+  (number→integral only if integral and in range, number→floating-point only if the result is finite or the number was not; string→enum by enum name resolution, below; an integer→enum, its underlying value, with or without an entry; null only for nullable /
   reference types; a list → list/array type, element by element with the element coercion and validation of a list
   literal: list literals, computed lists and any other list value (a host array or collection, another member's list;
   never a string, a map or an enumerable object, §1.1; a value that is no list is never filled from one); text → a **text scalar** in the form
   it is encoded (.NET: `DateTime` / `DateTimeOffset` in ISO 8601 only, the latter with its offset, `DateOnly` as `yyyy-MM-dd`,
   `TimeOnly` as `HH:mm[:ss[.fffffff]]`, `TimeSpan` as `[d.]hh:mm:ss[.fffffff]`, `Guid`, `Uri`, `Version`; also as map keys
   and in text), and an integer's digits → an integer type wider than 64 bits; any literal → a JSON type (.NET `JsonElement`,
-  `JsonNode`, `JsonDocument`; null is JSON null for `JsonElement`), text → `StringBuilder` / memory of characters, a list → memory of its elements; object literal → map / constructed object, §4.5), then write. Writing through value types
+  `JsonNode`, `JsonDocument`; null is JSON null for `JsonElement`), text → `StringBuilder` / memory of characters, a list → memory of its elements; object literal → map / constructed object, §4.5), then write. A destroyed object or handle (§13) that a host's function,
+  variable or literal hands over converts as null, and so is refused where null is no value (a collection of the host's own is
+  passed as it is, destroyed elements included). Writing through value types
   (`Transform.Position.x = 1`) MUST write back the modified copy to every enclosing value-type
   member up to the first reference object. Target member must be writable and allowed by
-  policy (`readonly-member`, `permission-denied`). An indexed target (`set Tags[1] = "x"`) replaces an existing
+  policy (`readonly-member`, `permission-denied`); a member that only construction may set (.NET `init`, of structs and classes)
+  is `readonly-member`, also where a changed copy would have to be written back through it, and `describe` marks it
+  `"initOnly": true`. An indexed target (`set Tags[1] = "x"`) replaces an existing
   element; an index out of range is `invalid-plan`, with a hint to assign the whole list instead
   (`set Tags = append(Tags, "x")`, `insert(…)` or a list literal).
 * `call m(args)`: only methods allowlisted by the runtime policy; arguments coerced as above. A method MAY declare a
@@ -647,7 +651,7 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
      binding by name; a literal next to other arguments is never bound by name.
 
   Both steps first run without constructors that bind arguments (§4.5 "Constructors") and without the conversions of text to
-  text scalars (map keys too), to numbers wider than 64 bits, to JSON, text buffers and memory, and by a type's own
+  text scalars (map keys too), to numbers wider than 64 bits, of numbers to enum values without an entry, to JSON, text buffers and memory, and by a type's own
   converter (§13 "Serializer attributes"); when no overload fits and a value needed one of them, they run again with them. The same order decides between equal constructors (§4.5).
 
   Validators, batch validation, the before-write hook, receipts (`method` is the chosen overload's signature) and
@@ -724,8 +728,8 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   row per entry: `$ref` is the owner of the change (the nearest enclosing object, §13) and `member` the written path.
   `call` on entries is `invalid-plan` (call the values: `… | get Value | call …`).
 * **Enum name resolution**: a string meets an enum type (a write coercion, a map key, a comparison) and is resolved
-  to one entry. Leading and trailing spaces are ignored; integer text is the underlying value (writes accept only
-  defined values, or any combination for a flags enum); a runtime whose enums support flags MAY accept a comma-separated
+  to one entry. Leading and trailing spaces are ignored; integer text is the underlying value, in the range of the underlying type (a value without an entry too: results show it as that
+  number); a runtime whose enums support flags MAY accept a comma-separated
   list of names, each resolved by these rules. Otherwise the first step that finds a candidate decides:
   1. an entry name equal to the text (ordinal, case-sensitive), or a host alias equal to it;
   2. when the text is qualified — `Type::Name`, or `Type.Name` when it has no `::` — the steps 1, 3 and 4 run on the
@@ -994,7 +998,7 @@ removed again on rollback), and entries are never removed. Schemas show the type
 | Encode | Replace the output encoding of values of the type (first adapter that encodes wins). |
 | Coerce | Convert a value supplied by a query (literal, list, other type) to the type on writes (`set`, `call` arguments). Values already of the target type bypass it. A failure carries a reason → `coercion-failed`, reason in the message. |
 | Compare | Equality and/or ordering of a value of the type with any other value (first adapter of the left operand that answers wins, then of the right operand with the result mirrored). Ordering applies everywhere values are ordered: comparison operators, `sort`, `min` / `max` (which also accept values whose type has an ordering adapter). An adapter typically coerces the other operand, so `Pos == "(1, -1)"` works. |
-| Identity / liveness | Stable id for `$ref`, resolution of `Type#id`, and an `IsAlive` verdict. A destroyed object (the liveness verdict — first answering adapter, then the host's liveness hook; only objects, never collections, maps, structs or scalars, are asked — is "not alive", e.g. Unity's fake-null) **reads as null everywhere**: the conversion happens where values enter expressions (member reads, list / map elements, sources), so `== null` / `is null` / `coalesce` / sort / `distinct` / encoding all see `null`, members of it read as members of null (no getter runs), stream expansion skips it like a null element (collection methods still see the `null`, e.g. `targets.any($ == null)`), it is therefore never a mutation target, and `ref()` to it is `stale-ref`. Adapters may choose the **identity** and **display** members by name (e.g. Unity's lowercase `name`). A type with an identity or liveness adapter is an **engine object** by default: object literals never construct it (§4.5) unless its literal kind says otherwise (below). |
+| Identity / liveness | Stable id for `$ref`, resolution of `Type#id`, and an `IsAlive` verdict. A destroyed object (the liveness verdict — first answering adapter, then the host's liveness hook; only objects, and structs that a liveness adapter covers (handles; adapters alone are asked about those), never collections, maps, other structs or scalars, have one — is "not alive", e.g. Unity's fake-null) **reads as null everywhere**: the conversion happens where values enter expressions (member reads, list / map elements, sources), so `== null` / `is null` / `coalesce` / sort / `distinct` / encoding all see `null`, members of it read as members of null (no getter runs), stream expansion skips it like a null element (collection methods still see the `null`, e.g. `targets.any($ == null)`), it is therefore never a mutation target, and `ref()` to it is `stale-ref`. Adapters may choose the **identity** and **display** members by name (e.g. Unity's lowercase `name`). A type with an identity or liveness adapter is an **engine object** by default: object literals never construct it (§4.5) unless its literal kind says otherwise (below). |
 | Literal construction | The **literal kind** of a type (§4.5): *engine* (never built from a literal), *value* (built from it) or *instanced* (built as a subobject of its outer), and optionally a **factory** that builds an empty value of a concrete type given its outer (null where there is none: a value-kind literal outside any object). The kind of a type is the first answer of: the host's **literal-kind hook** (type → kind or no answer); the adapters (most specific first); otherwise *engine* for a type with an identity or liveness adapter and *value* for every other type. The host's older **literal-construction hook** (type → yes / no / no answer) then overrides: *no* makes the type *engine*, *yes* makes an *engine* type *value*. The factory is the host's (type, outer → value or no answer), then the adapters' (most specific first), then the type's default constructor. A host MAY also supply the **refusal advice** for engine objects per type (§4.5). Hosts mark value-like engine types (asset resources built fresh: Godot `Resource`, Unity assets that are values) *value* and owned inline subobjects (Unreal `EditInlineNew` / instanced objects) *instanced*; scene objects stay *engine*. |
 | Write-back | A member can be marked **copy-on-read** (its getter returns a copy, e.g. Unity's `Renderer.sharedMaterials`, `Gradient.colorKeys`): writes into its value are assigned back through the member's setter exactly like value types (§8), with the same writability rules and rollback. A value type can be marked **writes-through** (a handle to shared state, e.g. Unity's `ParticleSystem.MainModule`): writes to its copies are live, so no write-back to the owner happens, get-only owners are fine, virtual setters on it are allowed, and its values may be mutation targets. |
 | Exclusion | Hide members by predicate (e.g. every `[Obsolete]` member), and engine-wide exclude member **types** (a member is dropped when its type, element type or a generic argument matches), e.g. delegates, native pointers or assemblies that must never be touched. |

@@ -143,6 +143,8 @@ namespace Rql.Execution
             public IReadOnlyList<Segment> Segments = null!;
             public string Label = "";
             public object? Old;
+            /// <summary><see cref="Old"/> as it is stored: a destroyed object, not the null it reads as.</summary>
+            public object? Stored;
             public object? New;
             /// <summary>The coerced value the query asked for (New becomes the read-back after the write).</summary>
             public object? Planned;
@@ -250,9 +252,10 @@ namespace Rql.Execution
                         throw new RqlException("coercion-failed", $"cannot assign {V.Describe(nv)} to '{label}' ({_x.Types.FriendlyNameOf(slot.Type)}): {why}");
                     if (slot.Validate(container, coerced) is string rejected)
                         throw new RqlException("invalid-value", $"invalid value {ValueText(nv)} for '{label}' on {itemRef}: {rejected}");
+                    var stored = slot.CanRead ? SafeGet(slot, container, label, stored: true) : null;
                     writes.Add(new PlannedWrite
                     {
-                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = segments, Label = label, Old = slot.CanRead ? SafeGet(slot, container, label) : null, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced,
+                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = segments, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced,
                         Owner = owner, Owners = owners,
                     });
                 }
@@ -276,12 +279,12 @@ namespace Rql.Execution
                 {
                     // The failed write itself is restored too: adapter setters may change state before throwing.
                     bool selfRestored = !order[applied].WriteOnly;
-                    try { if (selfRestored) Assign(order[applied].Item, order[applied].Segments, order[applied].Old); } catch { selfRestored = false; }
+                    try { if (selfRestored) Assign(order[applied].Item, order[applied].Segments, order[applied].Stored); } catch { selfRestored = false; }
                     int rollbackFailures = 0, unrestorable = 0;
                     for (int k = applied - 1; k >= 0; k--)
                     {
                         if (order[k].WriteOnly) { unrestorable++; continue; }
-                        try { Assign(order[k].Item, order[k].Segments, order[k].Old); } catch { rollbackFailures++; }
+                        try { Assign(order[k].Item, order[k].Segments, order[k].Stored); } catch { rollbackFailures++; }
                     }
                     var inner = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
                     int restorable = applied - unrestorable;
@@ -400,7 +403,7 @@ namespace Rql.Execution
                 return true;
             }
             public override string DenyCode => _policyDenied ? "permission-denied" : "readonly-member";
-            public override string DenyReason => _policyDenied ? " (denied by host policy)" : " (read-only member)";
+            public override string DenyReason => _policyDenied ? " (denied by host policy)" : M.InitOnly ? " (init-only member: set the whole value)" : " (read-only member)";
         }
 
         private sealed class ListSlot : Slot
@@ -531,7 +534,7 @@ namespace Rql.Execution
                 if (!slot.CanRead)
                     throw new RqlException("writeonly-member", $"cannot set '{label}' on {_x.Engine.RefOf(root)}: '{segs[i]}' is write-only, so its value cannot be changed in part", null,
                         $"set the whole value: set {Label(segs.Take(i + 1).ToList())} = …");
-                object? next = SafeGet(slot, cur, label);
+                object? next = _x.Types.Live(SafeGet(slot, cur, label));
                 if (next == null || next is Missing)
                     throw new RqlException("coercion-failed", $"cannot set '{label}': '{segs[i]}' is null on {_x.Engine.RefOf(root)}");
                 chain.Add((slot, next));
@@ -540,9 +543,9 @@ namespace Rql.Execution
             throw new InvalidOperationException("empty set target");
         }
 
-        private static object? SafeGet(Slot slot, object container, string label)
+        private static object? SafeGet(Slot slot, object container, string label, bool stored = false)
         {
-            try { return slot.Get(container); }
+            try { return stored && slot is MemberSlot { M: { Stored: { } get } } ? get(container) : slot.Get(container); }
             catch (Exception ex)
             {
                 var inner = ex is TargetInvocationException tie && tie.InnerException != null ? tie.InnerException : ex;
@@ -1425,6 +1428,24 @@ namespace Rql.Execution
         private static string? EnumTexts(TypeModel model, Type type) =>
             model.Info(type).EnumTexts is { } texts && !texts.SequenceEqual(Enum.GetNames(type)) ? "expected one of " + string.Join(", ", texts) : null;
 
+        /// <summary>
+        /// A number without an entry is a value of its enum as well (spec §8), which results show as that number, where no converter
+        /// decides what numbers mean; an overload or constructor that takes it without this wins.
+        /// </summary>
+        private static bool Unnamed(RqlKernel kernel)
+        {
+            if (!kernel.ConversionsOff) return true;
+            kernel.ConversionSkipped = true;
+            return false;
+        }
+
+        // A number its converter read and would write as a number too, as results show it.
+        private static bool WrittenAsNumber(JsonConversion conversion, TypeModel model, object value)
+        {
+            try { return conversion.Write(model, value).ValueKind == System.Text.Json.JsonValueKind.Number; }
+            catch (RqlException) { return false; }
+        }
+
         private static bool IsLiteral(object? v) => v is string || v is bool || v is double || v is ObjectValue || v is List<object?> || (v is long && V.Exact(v) != null);
 
         /// <param name="conversion">The converter of the member the value is for; null: that of the target type, if any.</param>
@@ -1435,6 +1456,7 @@ namespace Rql.Execution
             result = null;
             depth = 0;
             if (v is Missing || v is Unknown || v is RqlError) { why = "value is " + V.Describe(v); return false; }
+            v = model.Live(v); // a destroyed object reached through a host's function or variable is null, as where it is read
             var under = Nullable.GetUnderlyingType(target);
             if (v == null)
             {
@@ -1499,7 +1521,7 @@ namespace Rql.Execution
             {
                 bool read = ReadJson(kernel, conversion, v, target, probe, out result, out why);
                 if (!target.IsEnum || (probe && read)) return read;
-                if (read && (Enum.IsDefined(target, result!) || target.IsDefined(typeof(FlagsAttribute), false))) return true;
+                if (read && (Enum.IsDefined(target, result!) || target.IsDefined(typeof(FlagsAttribute), false) || (WrittenAsNumber(conversion, model, result!) && Unnamed(kernel)))) return true;
                 result = null;
                 // The text or number it writes an entry as, given another way ("1" as 1), then an entry's name.
                 if (!probe && Compiler.ScalarKey(v) is string written && model.Info(target).EntriesByText is { } entries && entries.TryGetValue(written, out result)) return true;
@@ -1518,7 +1540,7 @@ namespace Rql.Execution
                         why = EnumTexts(model, target) ?? refused!;
                         return false;
                     }
-                    if (Enum.IsDefined(target, parsed!) || target.IsDefined(typeof(FlagsAttribute), false)) { result = parsed; return true; }
+                    if (Enum.IsDefined(target, parsed!) || target.IsDefined(typeof(FlagsAttribute), false) || (conversion == null && Unnamed(kernel))) { result = parsed; return true; }
                     why = EnumTexts(model, target) ?? EnumNames.Expected(target);
                     return false;
                 }
@@ -1527,9 +1549,9 @@ namespace Rql.Execution
                     try
                     {
                         var e = Enum.ToObject(target, V.FromInteger(n, Enum.GetUnderlyingType(target)));
-                        if (Enum.IsDefined(target, e)) { result = e; return true; }
+                        if (Enum.IsDefined(target, e) || (conversion == null && Unnamed(kernel))) { result = e; return true; }
                     }
-                    catch (OverflowException) { } // no entry has it
+                    catch (OverflowException) { } // no value has it
                 }
                 why = EnumTexts(model, target) ?? EnumNames.Expected(target);
                 return false;

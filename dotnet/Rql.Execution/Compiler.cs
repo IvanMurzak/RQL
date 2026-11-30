@@ -395,9 +395,14 @@ namespace Rql.Execution
                 try { result = V.FromInteger(whole, keyType); return true; }
                 catch (OverflowException) { return false; }
             }
+            if (keyType.IsEnum && V.IsNumber(key))
+            {
+                if (!(V.Integer(key) is BigInteger value)) return false;
+                try { result = Enum.ToObject(keyType, V.FromInteger(value, Enum.GetUnderlyingType(keyType))); return true; }
+                catch (OverflowException) { return false; }
+            }
             if (key is double d)
             {
-                if (keyType.IsEnum) { result = Enum.ToObject(keyType, (long)d); return true; }
                 try { result = Convert.ChangeType(d, keyType, CultureInfo.InvariantCulture); return true; }
                 catch { return false; }
             }

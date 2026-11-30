@@ -834,6 +834,17 @@ export function resolveOverload(
   candidates: readonly MethodAccessor[],
   given: readonly unknown[],
 ): { method: MethodAccessor; args: unknown[] } | { why: string } | { denied: string } {
+  const strict = { skipped: false };
+  const r = resolveOnce(model, { ...rules, strict }, candidates, given);
+  return !('method' in r) && strict.skipped ? resolveOnce(model, rules, candidates, given) : r;
+}
+
+function resolveOnce(
+  model: TypeModel,
+  rules: CoerceRules,
+  candidates: readonly MethodAccessor[],
+  given: readonly unknown[],
+): { method: MethodAccessor; args: unknown[] } | { why: string } | { denied: string } {
   const misses: Miss[] = [];
   const probe: CoerceRules = { ...rules, probe: true };
   let denied: string | undefined;
@@ -1096,6 +1107,13 @@ export interface CoerceRules {
   /** The object that will own the value (spec §4.5): instanced literals are built for it. */
   outer?: object | undefined;
   probe?: boolean;
+  /** A destroyed object as null (spec §13), so one a host's function hands over arrives as it reads. */
+  live?: (v: unknown) => unknown;
+  /**
+   * Set while overloads are tried without the conversions added later (numbers as enum values without an entry), so a call that
+   * resolved before resolves the same way; `skipped` then says that a value needed one (spec §8).
+   */
+  strict?: { skipped: boolean } | undefined;
   /** Literal kinds already resolved for this stage: the hooks answer per class and cannot change within it. */
   kinds?: Map<Ctor, LiteralKind>;
 }
@@ -1111,6 +1129,7 @@ export function hostRules(x: Exec): CoerceRules {
     create: m.createForLiteral,
     refusalHint: m.literalRefusalHint,
     kinds: new Map(),
+    live: x.liveness ? (v) => x.live(v) : undefined,
   };
 }
 
@@ -1134,6 +1153,7 @@ function isInstance(model: TypeModel, v: unknown, ctor: Ctor, ti: TypeInfo | und
  */
 export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: CoerceRules = {}): Coerced {
   if (isAbsent(v)) return { ok: false, why: 'value is ' + describeValue(v) };
+  if (rules.live !== undefined) v = rules.live(v);
   const t = unwrapNullable(target);
   if (v === null || v === undefined) {
     const reference = typeof t === 'object' && !(t instanceof EnumType) && (t.kind === 'list' || t.kind === 'map' || (t.kind === 'class' && model.infoForCtor(t.ctor)?.kind !== 'struct'));
@@ -1180,12 +1200,13 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
       // Enum name resolution (spec §8): exact, qualified, case-insensitive, entry prefix; ambiguity refused.
       const r = t.resolve(v);
       if (!('value' in r)) return { ok: false, why: r.why };
-      return t.isDefined(r.value) || t.flags ? { ok: true, value: r.value } : fail;
+      return t.isDefined(r.value) || t.flags || unnamed(rules) ? { ok: true, value: r.value } : fail;
     }
     const n = toNumber(v);
     if (n !== undefined && Math.floor(n) === n) {
       const ev = t.wrap(n);
-      if (t.isDefined(ev)) return { ok: true, value: ev };
+      // A number without an entry is a value as well, which results show as that number; text enums have none.
+      if (t.isDefined(ev) || (t.numeric && Number.isSafeInteger(n) && unnamed(rules))) return { ok: true, value: ev };
     }
     return fail;
   }
@@ -1228,6 +1249,13 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
     default:
       return { ok: false, why: `expected ${friendlyName(target, model)}` };
   }
+}
+
+/** Whether a number without an entry may be an enum's value; while overloads are tried strictly, it only notes the need. */
+function unnamed(rules: CoerceRules): boolean {
+  if (rules.strict === undefined) return true;
+  rules.strict.skipped = true;
+  return false;
 }
 
 /** A map value (or object literal) built entry by entry: keys parsed to the key type, values coerced. */

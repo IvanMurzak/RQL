@@ -1,0 +1,113 @@
+/** Values given (spec §8, §13): numbers of enums, destroyed objects and handles a host's function hands over. */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EnumType, RqlEngine, TypeModel, t } from '@rql/execution';
+
+class Node {
+  gone = false;
+}
+class Handle {
+  constructor(readonly value: number) {}
+}
+class Plain {
+  x = 1;
+}
+class Owner {
+  H = new Handle(0);
+  P = new Plain();
+  Flags = 1;
+  Mode = 1;
+  Text = 'a';
+  got = '';
+  Nodes = [Object.assign(new Node(), { gone: true }), new Node()];
+}
+
+const Flags = new EnumType('Flags', { A: 1, B: 2 }, { flags: true });
+const Mode = new EnumType('Mode', { X: 1, Y: 2 });
+const Text = new EnumType('Text', { First: 'a', Second: 'b' });
+
+function engine(o = new Owner()): { e: RqlEngine; o: Owner } {
+  const take = (name: string, type: Parameters<typeof t.nullable>[0], got: (v: unknown) => string) => ({
+    name,
+    params: [{ name: 'v', type }],
+    invoke: (target: object, args: readonly unknown[]) => void ((target as Owner).got = got(args[0])),
+  });
+  const kind = (v: unknown): string => (v === null ? 'null' : 'value');
+  const types = new TypeModel()
+    .register(Node, { members: [{ name: 'gone', type: t.bool }] })
+    .register(Handle, { kind: 'struct', members: [{ name: 'value', type: t.int }] })
+    .register(Plain, { kind: 'struct', members: [{ name: 'x', type: t.int }] })
+    .register(Owner, {
+      members: [
+        { name: 'H', type: t.of(Handle) },
+        { name: 'P', type: t.of(Plain) },
+        { name: 'Flags', type: Flags },
+        { name: 'Mode', type: Mode },
+        { name: 'Text', type: Text },
+        { name: 'Nodes', type: t.list(t.of(Node)) },
+      ],
+      methods: [
+        take('Take', t.nullable(t.of(Node)), kind),
+        take('TakeMany', t.list(t.nullable(t.of(Node))), (v) => (v as unknown[]).map(kind).join(',')),
+        take('TakeHandle', t.of(Handle), kind),
+        take('TakeMaybe', t.nullable(t.of(Handle)), kind),
+        take('Over', Mode, () => 'enum'),
+        { name: 'Over', params: [{ name: 'n', type: t.number }, { name: 'more', type: t.int, default: 0 }], invoke: (target) => void ((target as Owner).got = 'number') },
+      ],
+    });
+  const e = new RqlEngine({ types })
+    .addSource('o', () => o)
+    .addAdapter({ target: Node, isAlive: (n) => !n.gone })
+    .addAdapter({ target: Handle, isAlive: (h) => h.value !== 0 });
+  e.isAlive = (v) => {
+    assert.ok(!(v instanceof Plain), 'the host is asked about objects only');
+    return true;
+  };
+  e.addFunction('test.gone', () => Object.assign(new Node(), { gone: true }));
+  e.addFunction('test.node', () => new Node());
+  e.addFunction('test.dead', () => new Handle(0));
+  e.addFunction('test.handle', () => new Handle(7));
+  e.mutations.enabled = true;
+  return { e, o };
+}
+
+const run = (e: RqlEngine, q: string) => e.execute(q, {}, { allowMutation: true });
+
+test('numbers of enums: what results show is taken, names stay checked', () => {
+  const cases: [string, unknown, unknown, unknown][] = [
+    ['Flags = 0', 0, 1, 'a'], ['Flags = 8', 8, 1, 'a'], ['Flags = "0"', 0, 1, 'a'], ['Mode = 9', 1, 9, 'a'], ['Mode = "9"', 1, 9, 'a'], ['Mode = 2', 1, 2, 'a'],
+    ['Mode = 1.5', 1, 1, 'a'], ['Mode = "1.5"', 1, 1, 'a'], ['Mode = "Z"', 1, 1, 'a'], ['Mode = 1e300', 1, 1, 'a'], ['Flags = "A, C"', 1, 1, 'a'], ['Text = 5', 1, 1, 'a'], ['Text = "c"', 1, 1, 'a'],
+  ];
+  for (const [set, flags, mode, text] of cases) {
+    const { e, o } = engine();
+    const r = run(e, 'o | set ' + set);
+    assert.deepEqual([o.Flags, o.Mode, o.Text], [flags, mode, text], set);
+    assert.equal(r.ok, !(flags === 1 && mode === 1), set);
+  }
+  // A number without an entry is the enum's only where nothing else takes it.
+  for (const [call, got] of [['Over(1)', 'enum'], ['Over(9)', 'number'], ['Over("9")', 'enum']]) {
+    const { e, o } = engine();
+    assert.ok(run(e, 'o | call ' + call).ok, call);
+    assert.equal(o.got, got, call);
+  }
+});
+
+test('a dead handle reads as null; other structs are never asked about', () => {
+  const { e, o } = engine();
+  assert.deepEqual(e.execute('o | select H a = (H == null) P').rows, [[null, true, { x: 1 }]]);
+  o.H = new Handle(5);
+  assert.deepEqual(e.execute('o | select H a = (H == null)').rows, [[{ value: 5 }, false]]);
+});
+
+test('a destroyed object handed over by the host is null, or refused where null is no value', () => {
+  const cases: [string, string][] = [
+    ['Take(test.gone())', 'null'], ['Take(test.node())', 'value'], ['TakeMany([test.gone(), test.node()])', 'null,value'],
+    ['TakeHandle(test.handle())', 'value'], ['TakeHandle(test.dead())', ''], ['TakeMaybe(test.dead())', 'null'],
+  ];
+  for (const [call, got] of cases) {
+    const { e, o } = engine();
+    const r = run(e, 'o | call ' + call);
+    assert.deepEqual([r.ok, o.got], [got !== '', got], call);
+    if (got === "") assert.ok(r.diagnostics[0]!.message.includes("null is not allowed for Handle"), r.diagnostics[0]!.message);
+  }
+});

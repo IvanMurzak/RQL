@@ -157,6 +157,11 @@ export class EnumType {
     return new EnumValue(this, raw, this.formatUndefined(raw), raw);
   }
 
+  /** Whether its values are numbers. */
+  get numeric(): boolean {
+    return this.values.every((v) => typeof v.value === 'number');
+  }
+
   isDefined(ev: EnumValue): boolean {
     return ev.type === this && this.byRaw.get(ev.value) === ev;
   }

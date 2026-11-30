@@ -282,7 +282,7 @@ std::optional<bool> Engine::liveness(const Value& object, detail::Exec* x) {
         auto verdict = detail::first_answer(tv.with(detail::Capability::IsAlive), [&](const TypeAdapter& a) { return a.is_alive(object); });
         if (verdict) return verdict;
     }
-    if (is_alive) return is_alive(object);
+    if (is_alive && !object.is_struct()) return is_alive(object);
     return std::nullopt;
 }
 

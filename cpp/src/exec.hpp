@@ -253,8 +253,9 @@ public:
     bool has_capability(Capability c) const { return caps_[static_cast<size_t>(c)]; }
     /// A destroyed object (Engine::liveness says not alive) reads as null everywhere (spec §13). The gate is
     /// one flag: some liveness adapter, or the host is_alive hook.
+    /// Structs (handles) have the verdict of their adapters alone.
     bool is_dead(const Value& v) {
-        if (!liveness_ || !v.is_object()) return false;
+        if (!liveness_ || !(v.is_object() || (v.is_struct() && has_capability(Capability::IsAlive)))) return false;
         auto alive = engine.liveness(v, this);
         return alive && !*alive;
     }
@@ -267,6 +268,9 @@ public:
     /// Objects constructed from object literals during this query (engine-owned; retained by the engine
     /// when the query ends unless it was a dry run).
     std::vector<std::shared_ptr<void>> constructed;
+    /// While overloads are tried without the conversions added later (numbers as enum values without an entry): `conversion_skipped`
+    /// then says that a value needed one (spec §8).
+    bool strict_conversions = false, conversion_skipped = false;
     /// Registered types named `name` deriving from `target` (cached per target).
     std::vector<const TypeDescriptor*> subtypes_named(const TypeDescriptor* target, const std::string& name);
     /// The names subtypes_named accepts for `target` (registered types, including descriptors a host registered while resolving).

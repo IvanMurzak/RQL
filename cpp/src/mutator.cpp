@@ -660,6 +660,16 @@ std::optional<Value> construct(Exec& x, const Value& literal, const TypeDescript
     return instance;
 }
 
+/// Whether a number is a value of an enum: an entry's, or one in its range without an entry (results show it as that number),
+/// which while overloads are tried strictly only notes the need (spec §8).
+bool enum_value_ok(Exec& x, const TypeDescriptor& type, int64_t v) {
+    if (type.enum_defined(v)) return true;
+    if (v < type.enum_min || v > type.enum_max) return false;
+    if (!x.strict_conversions) return true;
+    x.conversion_skipped = true;
+    return false;
+}
+
 std::optional<Value> coerce_impl(Exec& x, const Value& v, const TypeDescriptor* target, bool nullable, std::string& why, bool probe, int& depth,
                                  const Value& outer) {
     depth = 0;
@@ -672,6 +682,8 @@ std::optional<Value> coerce_impl(Exec& x, const Value& v, const TypeDescriptor* 
         why = "null is not allowed for " + target->friendly_name();
         return std::nullopt;
     }
+    // A destroyed object that a host's function hands over arrives as it reads (spec §13).
+    if (x.is_dead(v)) return coerce_impl(x, Value::null(), target, nullable, why, probe, depth, outer);
     if (!target || (target->kind == TypeKind::Scalar && target->scalar == ScalarKind::Any)) return v;
     // Values already of the target type bypass adapters.
     if (is_instance_of(v, target)) return v;
@@ -761,12 +773,12 @@ std::optional<Value> coerce_impl(Exec& x, const Value& v, const TypeDescriptor* 
             if (v.is_string()) {
                 // Enum name resolution (spec §8): exact, qualified, case-insensitive, entry prefix; ambiguity refused.
                 TypeDescriptor::EnumMatch m = target->enum_resolve(v.as_string());
-                if (m.status == TypeDescriptor::EnumMatch::Found && target->enum_defined(m.value)) return Value::enumeration(target, m.value);
+                if (m.status == TypeDescriptor::EnumMatch::Found && enum_value_ok(x, *target, m.value)) return Value::enumeration(target, m.value);
                 why = m.status == TypeDescriptor::EnumMatch::Found ? target->enum_expected() : m.why;
                 return std::nullopt;
             }
             double d;
-            if (try_number(v, d) && std::floor(d) == d && target->enum_defined(static_cast<int64_t>(d)))
+            if (try_number(v, d) && std::floor(d) == d && std::fabs(d) < 9007199254740992.0 && enum_value_ok(x, *target, static_cast<int64_t>(d)))
                 return Value::enumeration(target, static_cast<int64_t>(d));
             why = target->enum_expected();
             return std::nullopt;
@@ -1182,9 +1194,9 @@ size_t min_arity(const std::vector<ParamDescriptor>& ps) {
 /// side-effect-free can_coerce and the first that passes is coerced for real (the next is tried only when that fails); a
 /// single object literal that no overload took binds by parameter name. A failure (null result) sets `why`: a host policy
 /// denial met on the way (`denied` true), else the best-matching candidate's reason.
-const MethodDescriptor* resolve_overload(Exec& x, const TypeDescriptor& type, const std::vector<const MethodDescriptor*>& candidates,
-                                         const std::vector<Value>& given, std::vector<Value>& coerced, std::string& why, bool& denied,
-                                         const Value& outer) {
+const MethodDescriptor* resolve_once(Exec& x, const TypeDescriptor& type, const std::vector<const MethodDescriptor*>& candidates,
+                                     const std::vector<Value>& given, std::vector<Value>& coerced, std::string& why, bool& denied,
+                                     const Value& outer) {
     std::vector<Miss> misses;
     std::string denial;
     // Checks every bound value without side effects, then coerces them for real; a policy denial is remembered, not raised,
@@ -1295,6 +1307,24 @@ const MethodDescriptor* resolve_overload(Exec& x, const TypeDescriptor& type, co
     for (auto* m : tied) parts.push_back(type.signature(*m->method) + ": " + m->why);
     why = "no overload fits: " + join(parts, "; ");
     return nullptr;
+}
+
+/// First without the conversions added later, so a call that resolved before resolves the same way (spec §8).
+const MethodDescriptor* resolve_overload(Exec& x, const TypeDescriptor& type, const std::vector<const MethodDescriptor*>& candidates,
+                                         const std::vector<Value>& given, std::vector<Value>& coerced, std::string& why, bool& denied,
+                                         const Value& outer) {
+    struct Strict {
+        Exec& x;
+        bool before = x.strict_conversions;
+        ~Strict() { x.strict_conversions = before; }
+    };
+    x.conversion_skipped = false;
+    {
+        Strict scope{x};
+        x.strict_conversions = true;
+        if (auto* m = resolve_once(x, type, candidates, given, coerced, why, denied, outer)) return m;
+    }
+    return x.conversion_skipped ? resolve_once(x, type, candidates, given, coerced, why, denied, outer) : nullptr;
 }
 
 }  // namespace

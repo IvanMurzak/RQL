@@ -321,6 +321,7 @@ namespace Rql.Execution
                 if (baseType != null && inherited.Contains(mn)) continue;
                 var part = mn + " " + mo["type"]!.GetValue<string>();
                 if (markReadOnly && !(mo.TryGetPropertyValue("writable", out var w) && w != null && w.GetValue<bool>())) part += " ro";
+                if (markReadOnly && mo.ContainsKey("initOnly")) part += " (literals set it)";
                 if (mo.ContainsKey("writeOnly")) part += " wo";
                 if (markExplicitOnly && mo.ContainsKey("explicitOnly")) part += " explicit-only";
                 if (mo.TryGetPropertyValue("description", out var md) && md != null) part += " (" + md.GetValue<string>() + ")";

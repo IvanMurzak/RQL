@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -130,6 +131,9 @@ public:
     bool id_explicit = false, display_explicit = false;
 
     std::vector<std::pair<std::string, int64_t>> enum_values;
+    /// The values an enum may have besides its entries (spec §8): those of its underlying type, where the enum can hold all
+    /// of them (a scoped enum). Empty (min > max): only its entries, which is all a runtime-built descriptor says by default.
+    int64_t enum_min = 0, enum_max = -1;
     /// Host alias names of enum entries (spec §8 enum name resolution), e.g. an editor's display names ("Fill" for
     /// HAlign_Fill): alias → entry value. They resolve like entry names (exactly, then ignoring case) in writes, map keys
     /// and comparisons; encoding keeps the entry name.
@@ -968,6 +972,12 @@ EnumBuilder<T> TypeRegistry::enumeration(std::string name) {
     d->name = std::move(name);
     d->friendly = d->name;
     d->kind = TypeKind::Enum;
+    // An unscoped enum without a fixed underlying type cannot hold every value of it (undefined behaviour).
+    if constexpr (!std::is_convertible_v<T, std::underlying_type_t<T>>) {
+        using U = std::underlying_type_t<T>;
+        d->enum_min = std::is_signed_v<U> ? static_cast<int64_t>(std::numeric_limits<U>::min()) : 0;
+        d->enum_max = sizeof(U) == 8 ? std::numeric_limits<int64_t>::max() : static_cast<int64_t>(std::numeric_limits<U>::max());
+    }
     mark_registered(d);
     return EnumBuilder<T>(*this, *d);
 }

@@ -3111,6 +3111,83 @@ void write_only_tests() {
     }
 }
 
+/// Values given (spec §8, §13): numbers of enums, destroyed objects and handles a host's function hands over.
+enum class ArgMode : uint8_t { X = 1, Y = 2 };
+enum ArgOpen { ArgOpenA = 1 };
+struct ArgNode {
+    bool gone = false;
+};
+struct ArgHandle {
+    int value = 0;
+};
+struct ArgOwner {
+    ArgMode Mode = ArgMode::X;
+    ArgOpen Open = ArgOpenA;
+    ArgHandle H;
+    std::string got;
+    void Take(ArgNode* n) { got = n ? "node" : "null"; }
+    void TakeHandle(ArgHandle h) { got = "handle " + std::to_string(h.value); }
+    void Over(ArgMode) { got = "enum"; }
+    void Over(double) { got = "number"; }
+};
+
+void argument_tests() {
+    rql::TypeRegistry reg;
+    reg.enumeration<ArgMode>("ArgMode").value("X", ArgMode::X).value("Y", ArgMode::Y);
+    reg.enumeration<ArgOpen>("ArgOpen").value("A", ArgOpenA);
+    reg.object<ArgNode>("ArgNode").member("gone", &ArgNode::gone);
+    reg.structure<ArgHandle>("ArgHandle").member("value", &ArgHandle::value);
+    reg.object<ArgOwner>("ArgOwner")
+        .member("Mode", &ArgOwner::Mode)
+        .member("Open", &ArgOwner::Open)
+        .member("H", &ArgOwner::H)
+        .method("Take", &ArgOwner::Take, {"n"})
+        .method("TakeHandle", &ArgOwner::TakeHandle, {"h"})
+        .method("Over", static_cast<void (ArgOwner::*)(ArgMode)>(&ArgOwner::Over), {"m"})
+        .method("Over", static_cast<void (ArgOwner::*)(double)>(&ArgOwner::Over), {"n"});
+    ArgOwner o;
+    ArgNode gone, node;
+    gone.gone = true;
+    rql::Engine e(reg);
+    e.add_object_source("o", &o);
+    rql::TypeAdapter nodes;
+    nodes.target = reg.descriptor<ArgNode>();
+    nodes.is_alive = [](const rql::Value& v) -> std::optional<bool> { return !static_cast<ArgNode*>(v.ptr())->gone; };
+    e.add_adapter(nodes);
+    rql::TypeAdapter handles;
+    handles.target = reg.descriptor<ArgHandle>();
+    handles.is_alive = [](const rql::Value& v) -> std::optional<bool> { return static_cast<ArgHandle*>(v.ptr())->value != 0; };
+    e.add_adapter(handles);
+    e.add_function("t.gone", [&](const std::vector<rql::Value>&) { return reg.wrap(&gone); });
+    e.add_function("t.node", [&](const std::vector<rql::Value>&) { return reg.wrap(&node); });
+    e.mutations().enabled = true;
+    auto set = [&](const std::string& member, const std::string& literal) {
+        return run(e, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"set","assign":[{"target":{"path":[")J" + member + R"J("]},"value":{"lit":)J" + literal + "}}]}]}", true);
+    };
+    auto call = [&](const std::string& method, const std::string& arg) {
+        return run(e, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"call","method":")J" + method + R"J(","args":[)J" + arg + "]}]}", true);
+    };
+    const std::pair<const char*, int> taken[] = {{"9", 9}, {"0", 0}, {"255", 255}, {"\"9\"", 9}, {"2", 2}};
+    for (auto& c : taken) check(set("Mode", c.first).ok && static_cast<int>(o.Mode) == c.second, std::string("enum number: ") + c.first);
+    for (auto* refused : {"256", "-1", "1.5", "1e300", "\"Z\"", "\"256\""}) check(first_code(set("Mode", refused)) == "coercion-failed" && o.Mode == ArgMode::Y, std::string("enum number refused: ") + refused);
+    check(first_code(set("Open", "9")) == "coercion-failed" && set("Open", "1").ok, "enum number: an unscoped enum has its entries only");
+    const std::pair<const char*, const char*> over[] = {{R"J({"lit":1})J", "enum"}, {R"J({"lit":9})J", "number"}, {R"J({"lit":"9"})J", "enum"}};
+    for (auto& c : over) check(call("Over", c.first).ok && o.got == c.second, std::string("enum number and overloads: ") + c.first);
+
+    auto cell = [&]() {
+        auto r = run(e, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"select","fields":[{"name":"H","expr":{"path":["H"]}},{"name":"n","expr":{"op":"==","args":[{"path":["H"]},{"lit":null}]}}]}]})J");
+        return r.ok && r.rows ? (*r.rows)[0][0].dump() + " " + (*r.rows)[0][1].dump() : first_code(r);
+    };
+    check(cell() == "null true", "struct liveness: a dead handle reads as null: " + cell());
+    o.H.value = 5;
+    check(cell() == "{\"value\":5} false", "struct liveness: a live one: " + cell());
+    check(call("TakeHandle", R"J({"path":["H"]})J").ok && o.got == "handle 5", "struct liveness: a live argument");
+    o.H.value = 0;
+    check(first_code(call("TakeHandle", R"J({"path":["H"]})J")) == "coercion-failed" && o.got == "handle 5", "struct liveness: a dead argument is refused");
+    check(call("Take", R"J({"call":"t.node","args":[]})J").ok && o.got == "node", "destroyed argument: a live one");
+    check(call("Take", R"J({"call":"t.gone","args":[]})J").ok && o.got == "null", "destroyed argument: arrives as null");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) repo_root = argv[1];
     try {
@@ -3132,6 +3209,7 @@ int main(int argc, char** argv) {
         dynamic_subtype_tests();
         call_read_tests();
         write_only_tests();
+        argument_tests();
     } catch (const std::exception& ex) {
         std::cout << "FATAL " << ex.what() << "\n";
         return 2;

@@ -446,14 +446,14 @@ export class RqlEngine {
 
   /**
    * Liveness (the one definition, spec §13): the first adapter verdict, else the host `isAlive` hook
-   * (asked about host objects only, not about engine values such as rows or map entries), else alive.
+   * (asked about host objects only, not about structs or engine values such as rows or map entries), else alive.
    */
   alive(o: object): boolean {
     const verdict = this.types.adapterAlive(o);
     if (verdict !== undefined) return verdict;
     if (this.isAlive === undefined) return true;
     const info = this.types.infoOf(o);
-    return info.ctor === undefined || (info.kind !== 'object' && info.kind !== 'struct') || this.isAlive(o);
+    return info.ctor === undefined || info.kind !== 'object' || this.isAlive(o);
   }
 
   private handleOf(o: object): number {

@@ -218,7 +218,7 @@ namespace Rql.Tests
             ("ByCode", "{\"code-blue\": 1, Red: 2}", "{\"code-blue\":1,\"code-red\":2}"), ("ByCode", "{nope: 1}", "!'ByCode': invalid key 'nope' for Dictionary<Code, int>"),
             ("Temp", "36.5", "{\"C\":36.5}"), ("Temp", "{Celsius: 1}", "!'Temp': TempConverter (JSON converter of Temp) does not read it: InvalidOperationException: Cannot get the value of a token type 'StartObject' as a number."),
             ("Temp", "null", "null"),
-            ("Plain", "\"Slow\"", "\"Slow\""), ("Plain", "\"slow\"", "\"Slow\""), ("Plain", "\"Plain.Slow\"", "\"Slow\""), ("Plain", "1", "\"Slow\""), ("Plain", "7", "!'Plain': expected one of Fast, Slow"), ("Plain", "\"x\"", "!'Plain': expected one of Fast, Slow"),
+            ("Plain", "\"Slow\"", "\"Slow\""), ("Plain", "\"slow\"", "\"Slow\""), ("Plain", "\"Plain.Slow\"", "\"Slow\""), ("Plain", "1", "\"Slow\""), ("Plain", "7", "7"), ("Plain", "\"x\"", "!'Plain': expected one of Fast, Slow"),
             // The converter's numbers (10, 20), then entries; its texts are what it takes.
             ("Code", "\"code-blue\"", "\"code-blue\""), ("Code", "\"Blue\"", "\"code-blue\""), ("Code", "10", "\"code-blue\""), ("Code", "\"x\"", "!'Code': expected one of code-red, code-blue"), ("Code", "90", "!'Code': expected one of code-red, code-blue"),
             ("Shape", "\"2\"", "\"circle 2\""), ("Shape", "\"bad\"", "null"), ("Shape", "{$type: \"Circle\", R: 1}", "!'Shape': ShapeConverter (JSON converter of Shape) does not read it: InvalidOperationException: Cannot get the value of a token type 'StartObject' as a string."),

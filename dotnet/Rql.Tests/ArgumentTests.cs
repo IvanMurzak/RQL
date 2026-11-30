@@ -1,0 +1,198 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using Rql.Execution;
+using Xunit;
+using static Rql.Tests.Shown;
+
+namespace Rql.Tests
+{
+    /// <summary>What a value given is taken as: numbers of enums, destroyed objects and handles, members that only a literal sets.</summary>
+    public class ArgumentTests
+    {
+        [Flags] public enum NoZero { A = 1, B = 2 }
+        public enum Plain { X = 1, Y = 2 }
+        public enum Tiny : sbyte { Low = -1 }
+
+        public class Node { public bool Gone; public int N { get; set; } = 1; public string Id = "n"; }
+        public struct Handle { public int Value; public int X { get; set; } }
+        public struct Other { public int Value; }
+        public sealed class NodeAdapter : RqlTypeAdapter<Node> { protected override bool? Alive(Node n) => !n.Gone; }
+        public sealed class HandleAdapter : RqlTypeAdapter<Handle> { protected override bool? Alive(Handle h) => h.Value != 0; }
+
+        public class Owner
+        {
+            public Handle H { get; set; }
+            public Handle? Maybe { get; set; }
+            public Other O { get; set; }
+            public List<Handle> Handles { get; } = new List<Handle> { default, new Handle { Value = 3 } };
+            public Dictionary<string, Handle> Map { get; } = new Dictionary<string, Handle> { ["dead"] = default };
+            public Node? Target { get; set; }
+            public List<Node> Nodes { get; } = new List<Node> { new Node { Gone = true }, new Node() };
+            public int Fails { get => 0; set => throw new InvalidOperationException("no"); }
+            public NoZero Flags { get; set; } = NoZero.A;
+            public Plain Mode { get; set; } = Plain.X;
+            public Dictionary<Plain, int> ByMode { get; } = new Dictionary<Plain, int> { [(Plain)9] = 5 };
+
+            public string? Got;
+            [RqlCallable] public void Take(Node? node) => Got = node == null ? "null" : "node";
+            [RqlCallable] public void TakeMany(List<Node?> nodes) => Got = string.Join(",", nodes.Select(n => n == null ? "null" : "node"));
+            [RqlCallable] public void TakeBox(Box box) => Got = box.Node == null ? "null" : "node";
+            [RqlCallable] public void TakeHandle(Handle h) => Got = "handle";
+            [RqlCallable] public void TakeMaybe(Handle? h) => Got = h == null ? "null" : "handle";
+            [RqlCallable] public void Over(Plain mode) => Got = "enum";
+            [RqlCallable] public void Over(double number) => Got = "number";
+        }
+
+        public class Box { public Node? Node { get; set; } }
+
+        private static RqlEngine Engine(Owner o, AccessorMode mode = AccessorMode.Compiled)
+        {
+            var e = new RqlEngine(mode);
+            e.AddAdapter(new NodeAdapter());
+            e.AddAdapter(new HandleAdapter());
+            e.IsAlive = v => !(v is ValueType) ? true : throw new InvalidOperationException("the host is asked about objects only");
+            e.Mutations.Enabled = true;
+            e.AddSource("o", () => o);
+            e.AddFunction("test.gone", _ => new Node { Gone = true });
+            e.AddFunction("test.node", _ => new Node());
+            e.AddFunction("test.dead", _ => default(Handle));
+            e.AddFunction("test.handle", _ => new Handle { Value = 7 });
+            return e;
+        }
+
+        private static QueryResult Run(RqlEngine e, string q, bool dry = false) => e.Execute(q, options: new QueryOptions { AllowMutation = true, DryRun = dry });
+
+        // What results show of an enum is taken: any number of its type; names stay checked.
+        [Theory]
+        [InlineData(typeof(NoZero), "0", "0"), InlineData(typeof(NoZero), "\"0\"", "0"), InlineData(typeof(NoZero), "8", "8"), InlineData(typeof(NoZero), "3", "A, B"), InlineData(typeof(NoZero), "\"A, B\"", "A, B"), InlineData(typeof(NoZero), "-1", "-1")]
+        [InlineData(typeof(Plain), "9", "9"), InlineData(typeof(Plain), "\"9\"", "9"), InlineData(typeof(Plain), "\" -9 \"", "-9"), InlineData(typeof(Plain), "2", "Y"), InlineData(typeof(Plain?), "9", "9")]
+        [InlineData(typeof(Tiny), "-128", "-128"), InlineData(typeof(Tiny), "127", "127")]
+        [InlineData(typeof(Tiny), "128", "!expected one of Low"), InlineData(typeof(Tiny), "\"128\"", "!expected one of Low"), InlineData(typeof(Plain), "3000000000", "!expected one of X, Y"), InlineData(typeof(Plain), "1e300", "!expected one of X, Y")]
+        [InlineData(typeof(Plain), "1.5", "!expected one of X, Y"), InlineData(typeof(Plain), "\"1.5\"", "!expected one of X, Y"), InlineData(typeof(Plain), "Z", "!expected one of X, Y"), InlineData(typeof(NoZero), "\"A, C\"", "!expected one of A, B"), InlineData(typeof(Plain), "true", "!expected one of X, Y")]
+        public void NumbersOfEnums(Type type, string text, string expected)
+        {
+            var e = Engine(new Owner());
+            Assert.Equal(expected, e.TryEvaluateValue(text, type, out var v, out var error) ? v!.ToString() : "!" + error);
+            // Also as a key, and what is shown is taken again.
+            var map = typeof(Dictionary<,>).MakeGenericType(Nullable.GetUnderlyingType(type) ?? type, typeof(int));
+            var key = text.Trim('"');
+            if (expected[0] == '!') { Assert.False(e.TryEvaluateValue($"{{\"{key}\": 1}}", map, out _, out error)); return; }
+            Assert.True(e.TryEvaluateValue($"{{\"{key}\": 1}}", map, out var m, out error), error);
+            Assert.Equal($"{{\"{expected}\":1}}", Json(e.Present(m).Items![0]));
+            Assert.True(e.TryEvaluateValue(Json(e.Present(v).Value), type, out var again, out error), error);
+            Assert.Equal(v, again);
+        }
+
+        [Fact]
+        public void NumbersOfEnumsAreSetAndChooseNoOverload()
+        {
+            var o = new Owner();
+            var e = Engine(o);
+            Assert.True(Run(e, "o | set Flags = 0, Mode = 9").Ok);
+            Assert.Equal(((NoZero)0, (Plain)9), (o.Flags, o.Mode));
+            Assert.Equal("coercion-failed", Run(e, "o | set Mode = \"Z\"").Diagnostics[0].Code);
+            Assert.Equal("5", Json(e.Execute("o | select ByMode[9]").Rows![0][0]));
+            Assert.Equal("null", Json(e.Execute("o | select ByMode[9.5]").Rows![0][0]));
+            // A number without an entry is the enum's only where nothing else takes it.
+            foreach (var (call, got) in new[] { ("Over(1)", "enum"), ("Over(9)", "number"), ("Over(9.5)", "number"), ("Over(\"9\")", "enum") })
+            {
+                Assert.True(Run(e, "o | call " + call).Ok, call);
+                Assert.Equal((call, got), (call, o.Got));
+            }
+        }
+
+        // A dead handle reads as null like a destroyed object, wherever it is met; other structs are never asked about.
+        [Theory, InlineData(AccessorMode.Compiled), InlineData(AccessorMode.Reflection)]
+        public void StructsHaveLiveness(AccessorMode mode)
+        {
+            var o = new Owner { H = default, Maybe = default(Handle), O = default };
+            var e = Engine(o, mode);
+            string Cells(string q) { var r = e.Execute("o | select " + q); Assert.True(r.Ok, r.Diagnostics.FirstOrDefault()?.Message); return string.Join(" ", r.Rows![0].Select(Json)); }
+            Assert.Equal("null null true true null {\"Value\":0}", Cells("H Maybe a = (H == null) b = (Maybe is null) c = H.Value O"));
+            Assert.Equal("[null,{\"Value\":3,\"X\":0}] null {\"dead\":null} null", Cells("Handles a = Handles[0] Map b = Map.dead"));
+            Assert.Equal("1", Json(e.Execute("o | where H == null and Handles.any($ == null) | count").Value));
+            Assert.Equal("{\"H\":null}", Json(e.Present(new { H = default(Handle) }).Items![0]));
+            o.H = new Handle { Value = 5 };
+            Assert.Equal("{\"Value\":5,\"X\":0} false 5", Cells("H a = (H == null) b = H.Value"));
+            Assert.True(Run(e, "o | set H.X = 2").Ok);
+            Assert.Equal(2, o.H.X);
+            // Nothing is written into a dead one; a failed change puts back what was there.
+            o.H = new Handle { X = 4 };
+            Assert.Equal("coercion-failed", Run(e, "o | set H.X = 2").Diagnostics[0].Code);
+            Assert.Contains("rolled back", Run(e, "o | set H = test.handle(), Fails = 1").Diagnostics[0].Message);
+            Assert.Equal(4, o.H.X);
+            Assert.True(Run(e, "o | set H = test.handle()").Ok);
+            Assert.Equal(7, o.H.Value);
+        }
+
+        // A destroyed object handed over by the host is null to the method, as to a read; where null is no value it is refused.
+        [Theory]
+        [InlineData("Take(test.gone())", "null"), InlineData("Take(test.node())", "node"), InlineData("TakeMany([test.gone(), test.node()])", "null,node"), InlineData("TakeMany(Nodes)", "node,node")] // the host's own list is passed as it is
+        [InlineData("TakeBox({Node: test.gone()})", "null"), InlineData("TakeHandle(test.handle())", "handle"), InlineData("TakeHandle(test.dead())", "!null is not allowed for Handle"), InlineData("TakeMaybe(test.dead())", "null")]
+        public void DestroyedArguments(string call, string got)
+        {
+            foreach (var dry in new[] { true, false })
+            {
+                var o = new Owner();
+                var r = Run(Engine(o), "o | call " + call, dry);
+                if (got[0] == '!') { Assert.Contains(got.Substring(1), r.Diagnostics[0].Message); Assert.Null(o.Got); }
+                else Assert.Equal((true, dry ? null : got), (r.Ok, o.Got));
+            }
+        }
+
+        [Fact]
+        public void DestroyedValuesOfTheHost()
+        {
+            var o = new Owner { Target = new Node() };
+            var e = Engine(o);
+            Assert.True(e.TryEvaluateValue("test.gone()", typeof(Node), out var v, out _));
+            Assert.Null(v);
+            Assert.True(e.TryEvaluateValue("{Node: test.gone()}", typeof(Box), out v, out _));
+            Assert.Null(((Box)v!).Node);
+            Assert.True(e.TryEvaluateValue("test.gone()", typeof(object), out v, out _));
+            Assert.Null(v);
+            Assert.False(e.TryEvaluateValue("test.dead()", typeof(Handle), out _, out var error));
+            Assert.Equal("null is not allowed for Handle", error);
+            Assert.True(e.TryEvaluateValue("test.node()", typeof(Node), out v, out _));
+            Assert.NotNull(v);
+            Assert.True(Run(e, "o | set Target = test.gone()").Ok);
+            Assert.Null(o.Target);
+            Assert.Equal("coercion-failed", Run(e, "o | set Nodes[0].N = 5").Diagnostics[0].Code); // not written into
+            Assert.True(Run(e, "o | set Nodes[1].N = 5").Ok);
+        }
+
+        public struct Point { public int X { get; init; } public int Y { get; set; } }
+        public readonly record struct Pair(int A, int B);
+        public record Rec { public int X { get; init; } public Point P { get; init; } public Point Q { get; set; } [RqlReadOnly] public int R { get; init; } public int Id { get; init; } }
+        public class Holder { public Point P { get; set; } public Pair Two { get; set; } public Rec Rec { get; set; } = new Rec(); }
+
+        private sealed class NoX : RqlTypeAdapter<Rec> { protected override void Members(MemberTable<Rec> m) => m.ReadOnly("X"); }
+
+        // Init-only members are set while a value is built, not afterwards.
+        [Theory, InlineData(AccessorMode.Compiled), InlineData(AccessorMode.Reflection)]
+        public void InitOnlyMembers(AccessorMode mode)
+        {
+            var h = new Holder();
+            var e = new RqlEngine(mode);
+            e.Mutations.Enabled = true;
+            e.AddSource("h", () => h);
+            foreach (var (set, code, text) in new[]
+            {
+                ("P.X = 1", "readonly-member", "'P.X' on Holder@1 is not writable (init-only member: set the whole value)"), ("P.Y = 1", "", ""), ("Rec.X = 1", "readonly-member", "(init-only member: set the whole value)"),
+                ("Rec.P.Y = 1", "readonly-member", "must be written back through a non-writable member (init-only member: set the whole value)"), ("Rec.Q.Y = 1", "", ""), ("Two.A = 1", "readonly-member", "init-only"),
+                ("P = {X: 5, Y: 6}", "", ""), ("Two = {A: 5, B: 6}", "", ""), ("Rec = {X: 5, P: {X: 6}}", "", ""), ("Rec = {R: 1}", "coercion-failed", "member 'R' of Rec is read-only"), ("Rec = {Id: 1}", "coercion-failed", "member 'Id' of Rec is read-only"),
+            })
+            {
+                var r = Run(e, "h | set " + set);
+                Assert.Equal((set, code), (set, r.Diagnostics.FirstOrDefault()?.Code ?? ""));
+                if (code != "") Assert.Contains(text, r.Diagnostics[0].Message);
+            }
+            Assert.Equal((5, 6, 5, 6, 5, 6), (h.P.X, h.P.Y, h.Two.A, h.Two.B, h.Rec.X, h.Rec.P.X));
+            Assert.Equal("struct Point {X int ro (literals set it), Y int}", AgentFormat.TypeSchema(e, typeof(Point)));
+            Assert.Equal(new[] { "X", "Y" }, e.LiteralShapes(typeof(Point))[0].Select(k => k.Name));
+            e.AddAdapter(new NoX());
+            Assert.Contains("member 'X' of Rec is read-only", Run(e, "h | set Rec = {X: 5}").Diagnostics[0].Message);
+        }
+    }
+}
