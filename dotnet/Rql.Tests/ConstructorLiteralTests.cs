@@ -621,6 +621,19 @@ namespace Rql.Tests
         public class BadlyMarked { public BadlyMarked() { } [Bad] public BadlyMarked(int a) { A = a; } public int A { get; } public int B { get; set; } }
 
         [Fact]
+        public void TypesBuiltByAssigningMembersNeverLookUpTheirConstructors()
+        {
+            var e = Engine();
+            foreach (var type in new[] { typeof(BadlyMarked), typeof(Span) }) Assert.True(e.TryEvaluateValue("{}", type, out _, out var error), error);
+            Assert.True(e.TryEvaluateValue("{B: 2}", typeof(BadlyMarked), out _, out _));
+            Assert.False(e.TryEvaluateValue("{Nope: 2}", typeof(BadlyMarked), out _, out _));
+            Assert.False(e.Types.Info(typeof(BadlyMarked)).HasConstruction);
+            Assert.False(e.Types.Info(typeof(Span)).HasConstruction);
+            Assert.True(e.TryEvaluateValue("{A: 3}", typeof(BadlyMarked), out _, out _));
+            Assert.True(e.Types.Info(typeof(BadlyMarked)).HasConstruction);
+        }
+
+        [Fact]
         public void MetadataThatDoesNotLoadIsIgnored()
         {
             Assert.Equal(2, Build<BadlyMarked>("{B: 2}").B);

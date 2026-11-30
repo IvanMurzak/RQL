@@ -1069,11 +1069,10 @@ namespace Rql.Execution
         /// </summary>
         private static bool ByConstructor(TypeInfo info, ObjectValue literal)
         {
-            var construction = info.Construction;
-            if (!construction.ByConstructor) return false;
-            if (!construction.Parameterless) return true;
+            if (!info.Parameterless) return info.Construction.ByConstructor;
+            // Its other constructors are looked up only when a key needs one: such types are built as fast as ever.
             foreach (var key in literal.Keys)
-                if (key != "$type" && info.Find(key) is MemberAccessor m && !m.CanWrite && construction.Candidates.Any(c => c.Find(key, m) >= 0)) return true;
+                if (key != "$type" && info.Find(key) is MemberAccessor m && !m.CanWrite && info.Construction.Candidates.Any(c => c.Find(key, m) >= 0)) return true;
             return false;
         }
 

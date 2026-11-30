@@ -180,11 +180,10 @@ namespace Rql.Execution
         {
             var t = info.Type;
             var constructors = Array.Empty<ConstructorInfo>();
-            Parameterless = true;
+            Parameterless = info.Parameterless;
             // Signatures that do not load (a missing assembly) must not stop a type built without those constructors.
             try
             {
-                Parameterless = t.IsValueType || t.GetConstructor(Type.EmptyTypes) != null;
                 // A handle's setters write live state, which a constructor could point at any object.
                 if (Allowed(t) && !info.WritesThrough && !model.IsExcludedType(t)) constructors = t.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
             }
