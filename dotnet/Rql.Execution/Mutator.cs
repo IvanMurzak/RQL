@@ -1191,14 +1191,15 @@ namespace Rql.Execution
                     }
                     bool named = Parsing.ReferenceText.TryParse(text, out _, out bool hasName) && hasName;
                     // "Enemy#2" may be a name as well, where no type is named so, and a map's data where any value is taken.
-                    bool sure = any ? literal != null && IsReference(kernel, text, target) : literal != null || named;
+                    // Whether it must be one is not whether it is looked up as one: a literal is, with the query's budget.
+                    bool sure = any ? IsReference(kernel, text, target) : literal != null || named || KnownType(kernel, type, target);
                     object? resolved = null;
                     string? error = null;
                     foreach (var form in Parsing.ReferenceText.Forms(text))
-                        if ((resolved = sure ? x.Engine.ResolveExactRef(form, out error, x) : x.Engine.FindUnsure(form, x)) != null) break;
+                        if ((resolved = sure || literal != null ? x.Engine.ResolveExactRef(form, out error, x) : x.Engine.FindUnsure(form, x)) != null) break;
                     if (resolved == null)
                     {
-                        if (!sure && !KnownType(kernel, type, target)) return false;
+                        if (!sure) return false;
                         why = error ?? $"reference '{text}' does not resolve to a live object";
                         return null;
                     }
@@ -1460,7 +1461,12 @@ namespace Rql.Execution
                 if (!m.InLiterals) { why = NotInLiterals(m, ci); return false; }
                 // Building a value assigns members, so the host's per-member write policy applies as for `set`.
                 if (kernel.WritePolicy != null) CheckWritePolicy(kernel, ci, m);
-                if (!Convert(kernel, kv.Value, m.Type, probe, inner, out var mv, out var w, out var d, m.Conversion)) { why = $"'{m.Name}': {w}"; depth = d + 1; return false; }
+                if (!Convert(kernel, kv.Value, m.Type, probe, inner, out var mv, out var w, out var d, m.Conversion))
+                {
+                    why = $"'{m.Name}': {w}" + (kv.Value == null && w.StartsWith(NoNull(m.Type), StringComparison.Ordinal) && !w.Contains("leave the key out") ? " (leave the key out)" : "");
+                    depth = d + 1;
+                    return false;
+                }
                 if (probe) continue;
                 if (m.Validate?.Invoke(instance!, mv) is string rejected) { why = $"'{m.Name}': {rejected}"; return false; }
                 try { m.SetValue(instance!, mv); }
@@ -1925,6 +1931,17 @@ namespace Rql.Execution
             return AdapterOutcome.NotHandled;
         }
 
+        private static string NoNull(Type target) => "null is not allowed for " + TypeModel.FriendlyName(target);
+
+        // A value given to a host (RqlEngine.TryEvaluateValue) that names what is gone is stale, not null: null is another value.
+        private static bool RefusesDead(RqlKernel kernel, object v, out string why)
+        {
+            why = "";
+            if (!(Exec.Running is { RefusesDead: true } x) || !ReferenceEquals(x.Types, kernel.Types)) return false;
+            why = x.DeadText(v);
+            return true;
+        }
+
         /// <param name="conversion">The converter of the member the value is for; null: that of the target type, if any.</param>
         private static bool Convert(RqlKernel kernel, object? v, Type target, bool probe, object? outer, out object? result, out string why, out int depth, JsonConversion? conversion = null)
         {
@@ -1933,7 +1950,11 @@ namespace Rql.Execution
             result = null;
             depth = 0;
             if (v is Missing || v is Unknown || v is RqlError) { why = "value is " + V.Describe(v); return false; }
-            v = model.Live(v); // a destroyed object reached through a host's function or variable is null, as where it is read
+            if (v != null && model.IsDead(v))
+            {
+                if (RefusesDead(kernel, v, out why)) return false;
+                v = null; // a destroyed object reached through a host's function or variable is null, as where it is read
+            }
             var under = Nullable.GetUnderlyingType(target);
             if (v == null)
             {
@@ -1942,10 +1963,17 @@ namespace Rql.Execution
                 if (Content.IsJson(target)) return ToContent(kernel, null, target, probe, outer, out result, out why, out depth);
                 conversion ??= model.Info(target).ReadConversion;
                 if (conversion != null && !target.IsEnum) return ReadJson(kernel, conversion, null, target, probe, out result, out why);
-                why = "null is not allowed for " + TypeModel.FriendlyName(target);
+                why = NoNull(target);
                 // A type of its adapter may have a null (an engine's variant); one that is not asked for null, or fails at it, has none.
                 if ((model.Caps & AdapterCaps.Coerce) == 0 || model.Info(target).CoerceAdapters.Length == 0 || !kernel.Allows(RqlKernel.Tier.All)) return false;
-                try { if (ByAdapters(kernel, null, target, probe, outer, out result, out _) == AdapterOutcome.Ok && result != null) return true; }
+                try
+                {
+                    switch (ByAdapters(kernel, null, target, probe, outer, out result, out var refused))
+                    {
+                        case AdapterOutcome.Ok when result != null: return true;
+                        case AdapterOutcome.Failed when refused.Length > 0: why += ": " + refused; break;
+                    }
+                }
                 catch (Exception ex) when (V.Host(ex)) { }
                 result = null;
                 return false;
@@ -1958,6 +1986,7 @@ namespace Rql.Execution
                     return false;
                 case true:
                     v = referenced;
+                    if (model.IsDead(v)) return RefusesDead(kernel, v, out why) ? false : Convert(kernel, null, target, probe, outer, out result, out why, out depth);
                     conversion = null;
                     break;
             }
@@ -2091,7 +2120,7 @@ namespace Rql.Execution
                 var items = new List<object?>();
                 foreach (var el in V.Iterate(v))
                 {
-                    if (!Convert(kernel, el, elem, probe, outer, out var ce, out var w, out var d)) { why = $"[{items.Count}]: " + w; depth = d + 1; return false; }
+                    if (!Convert(kernel, model.Live(el), elem, probe, outer, out var ce, out var w, out var d)) { why = $"[{items.Count}]: " + w; depth = d + 1; return false; }
                     items.Add(ce);
                 }
                 if (info.InlineLength > 0)

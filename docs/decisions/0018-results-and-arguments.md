@@ -38,6 +38,8 @@ identity of a plain object and boolean or character keys were shown and not take
    added. One tier for all had let a `JsonElement` overload take the text of a date.
 9. **A destroyed value converts as null**, as it reads, instead of `stale-ref`: the same method gets the same null whether the query read
    the object or the host handed it over. Collections of the host's own are passed as they are, not copied.
+   (Amended 2026-11-30: a tool's argument, `TryEvaluateValue`, that names what is gone is refused. No query reads anything there, and a
+   method that takes null for "none" did something else than it was asked.)
 10. **A literal has no item**: a bare `$name` is its text, as a bare word is. It was null without a word.
 11. **The escapes of JSON are the binding's matter.** RQL keeps `\b`, `\f` and `\/` in strings as they are, because `matches "\bfoo"` needs
     them; whoever passes JSON as RQL text rewrites them (`\u0008`). The agent text writes `\u0008` and `\u000c` for the same reason.

@@ -58,7 +58,7 @@ namespace Rql.Execution
                     return x =>
                     {
                         var obj = new ObjectValue();
-                        for (int i = 0; i < keys.Length; i++) obj[keys[i]] = values[i](x);
+                        for (int i = 0; i < keys.Length; i++) obj[keys[i]] = Part(x, values[i](x));
                         return obj;
                     };
                 }
@@ -68,7 +68,7 @@ namespace Rql.Execution
                     return x =>
                     {
                         var list = new List<object?>(items.Length);
-                        foreach (var i in items) list.Add(i(x));
+                        foreach (var i in items) list.Add(Part(x, i(x)));
                         return list;
                     };
                 }
@@ -78,6 +78,10 @@ namespace Rql.Execution
                 default: throw new RqlException("invalid-plan", "unknown expression node " + e.GetType().Name);
             }
         }
+
+        // What a literal given to a host names, whatever the literal becomes.
+        private static object? Part(Exec x, object? v) =>
+            x.RefusesDead && v != null && x.Types.IsDead(v) ? throw new RqlException("stale-ref", x.DeadText(v)) : v;
 
         // ------------------------------------------------------------ paths
 

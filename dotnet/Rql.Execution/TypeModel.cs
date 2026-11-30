@@ -316,8 +316,8 @@ namespace Rql.Execution
         public IReadOnlyList<RqlTypeAdapter> Adapters => AdapterArray;
         internal RqlTypeAdapter[] AdapterArray = Array.Empty<RqlTypeAdapter>();
         /// <summary>
-        /// Those of <see cref="Adapters"/> that answer for values of the type (<see cref="RqlTypeAdapter.HasValueCapabilities"/>): without any, values
-        /// are shown, written and compared as without adapters, whatever the others say of members and texts.
+        /// Those of <see cref="Adapters"/> that override a capability about values (encoding, coercion, equality, ordering, identity, liveness,
+        /// arithmetic, literals), whose code runs when one is shown, written or compared. The others only configure members or describe the type.
         /// </summary>
         public IReadOnlyList<RqlTypeAdapter> ValueAdapters { get; internal set; } = Array.Empty<RqlTypeAdapter>();
         // Per-capability subsets, so lookups only visit adapters that answer.
@@ -734,7 +734,7 @@ namespace Rql.Execution
                 FriendlyName = FriendlyNameOf(t),
                 Description = adapters.Select(a => a.Description).FirstOrDefault(d => d != null) ?? t.GetCustomAttribute<RqlDescriptionAttribute>()?.Text,
                 AdapterArray = adapters,
-                ValueAdapters = adapters.Where(a => a.HasValueCapabilities).ToArray(),
+                ValueAdapters = With(adapters, (AdapterCaps)~0),
                 LiteralSchema = adapters.Select(a => a.LiteralSchema).FirstOrDefault(s => s != null),
                 EncodeAdapters = With(adapters, AdapterCaps.Encode),
                 CoerceAdapters = With(adapters, AdapterCaps.Coerce),

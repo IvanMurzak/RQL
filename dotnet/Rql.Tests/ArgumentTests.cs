@@ -23,6 +23,7 @@ namespace Rql.Tests
 
         public class Owner
         {
+            public List<object?> Things { get; } = new List<object?>();
             public Handle H { get; set; }
             public Handle? Maybe { get; set; }
             public Other O { get; set; }
@@ -56,6 +57,7 @@ namespace Rql.Tests
             e.Mutations.Enabled = true;
             e.AddSource("o", () => o);
             e.AddFunction("test.gone", _ => new Node { Gone = true });
+            e.AddFunction("test.owner", _ => o);
             e.AddFunction("test.node", _ => new Node());
             e.AddFunction("test.dead", _ => default(Handle));
             e.AddFunction("test.handle", _ => new Handle { Value = 7 });
@@ -147,20 +149,62 @@ namespace Rql.Tests
         {
             var o = new Owner { Target = new Node() };
             var e = Engine(o);
-            Assert.True(e.TryEvaluateValue("test.gone()", typeof(Node), out var v, out _));
-            Assert.Null(v);
-            Assert.True(e.TryEvaluateValue("{Node: test.gone()}", typeof(Box), out v, out _));
-            Assert.Null(((Box)v!).Node);
-            Assert.True(e.TryEvaluateValue("test.gone()", typeof(object), out v, out _));
-            Assert.Null(v);
+            // Given to a tool it is stale: null would be another argument.
+            foreach (var (text, type) in new[] { ("test.gone()", typeof(Node)), ("{Node: test.gone()}", typeof(Box)), ("test.gone()", typeof(object)), ("{a: [test.gone()]}", typeof(object)), ("[test.gone()]", typeof(List<Node>)), ("{a: test.gone()}", typeof(Dictionary<string, Node>)), ("{$ref: test.gone()}", typeof(Node)), ("{a: test.gone()}", typeof(System.Text.Json.JsonElement)), ("[test.gone()]", typeof(System.Text.Json.Nodes.JsonNode)), ("( test.gone() )", typeof(Node)) })
+            {
+                Assert.False(e.TryEvaluateValue(text, type, out var none, out var why), text);
+                Assert.Null(none);
+                Assert.EndsWith("the Node given was destroyed (a stale reference)", why);
+            }
             Assert.False(e.TryEvaluateValue("test.dead()", typeof(Handle), out _, out var error));
-            Assert.Equal("null is not allowed for Handle", error);
+            Assert.Equal("the Handle given was destroyed (a stale reference)", error);
+            Assert.False(e.TryEvaluateValue("test.dead()", typeof(Handle?), out _, out _));
+            // A host's own list is read, not given.
+            o.Things.Add(new Node { Gone = true });
+            foreach (var type in new[] { typeof(object), typeof(List<object>), typeof(Node[]), typeof(List<Node>) }) Assert.True(e.TryEvaluateValue("test.owner().Things", type, out _, out var why), why);
+            // Null is null.
+            Assert.True(e.TryEvaluateValue("null", typeof(Node), out var v, out _));
+            Assert.Null(v);
+            Assert.True(e.TryEvaluateValue("{Node: null}", typeof(Box), out v, out _));
+            Assert.Null(((Box)v!).Node);
+            Assert.True(e.TryEvaluateValue("null", typeof(Handle?), out v, out _));
             Assert.True(e.TryEvaluateValue("test.node()", typeof(Node), out v, out _));
             Assert.NotNull(v);
             Assert.True(Run(e, "o | set Target = test.gone()").Ok);
             Assert.Null(o.Target);
             Assert.Equal("coercion-failed", Run(e, "o | set Nodes[0].N = 5").Diagnostics[0].Code); // not written into
             Assert.True(Run(e, "o | set Nodes[1].N = 5").Ok);
+        }
+
+        public struct Port { public int N; }
+        public class Ports { public Port A { get; set; } public Handle H { get; set; } }
+        private sealed class PortAdapter : RqlTypeAdapter
+        {
+            public bool Takes;
+            public PortAdapter() : base(typeof(Port)) { }
+            public override AdapterOutcome TryCoerce(object? value, Type target, RqlKernel kernel, out object? result, out string? reason)
+            {
+                (result, reason) = (Takes ? new Port { N = 9 } : null, value == null && !Takes ? "a port is not null" : null);
+                return result != null ? AdapterOutcome.Ok : reason != null ? AdapterOutcome.Failed : AdapterOutcome.NotHandled;
+            }
+        }
+
+        // Null for a struct: what its adapter says, else that the key can be left out.
+        [Fact]
+        public void NullForAStructIsItsAdaptersMatter()
+        {
+            var e = new RqlEngine();
+            var ports = new PortAdapter();
+            e.AddAdapter(ports);
+            Assert.False(e.TryEvaluateValue("{A: null}", typeof(Ports), out _, out var error));
+            Assert.Equal("'A': null is not allowed for Port: a port is not null (leave the key out)", error);
+            Assert.False(e.TryEvaluateValue("{H: null}", typeof(Ports), out _, out error));
+            Assert.Equal("'H': null is not allowed for Handle (leave the key out)", error);
+            Assert.False(e.TryEvaluateValue("null", typeof(Handle), out _, out error));
+            Assert.Equal("null is not allowed for Handle", error);
+            ports.Takes = true;
+            Assert.True(e.TryEvaluateValue("{A: null}", typeof(Ports), out var v, out _));
+            Assert.Equal(9, ((Ports)v!).A.N);
         }
 
         public class Money { public decimal D { get; set; } public decimal? Maybe { get; set; } public System.Numerics.BigInteger B { get; set; } public double F { get; set; } public Dictionary<decimal, int> ByAmount { get; } = new Dictionary<decimal, int> { [0.1234567890123456789m] = 5 }; [RqlCallable] public string Take(decimal d) => d.ToString(System.Globalization.CultureInfo.InvariantCulture); }

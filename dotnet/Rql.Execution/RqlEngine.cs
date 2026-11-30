@@ -664,16 +664,24 @@ namespace Rql.Execution
             catch (RqlException ex) { error = ex.Message; return false; }
             object? raw;
             e = BareWordsAsText(e);
-            var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(e, Array.Empty<Stage>()));
+            var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(e, Array.Empty<Stage>())) { RefusesDead = true };
             using var running = x.Run();
             try { raw = new Compiler(x).Compile(e)(x); }
             catch (RqlException ex) { error = ex.Message; return false; }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { error = ex.GetType().Name + ": " + ex.Message; return false; }
             if (raw is RqlError err) { error = err.Detail ?? err.Code; return false; }
             if (raw is Missing || raw is Unknown) { error = "the value is missing"; return false; }
-            try { return Coerce.TryTo(x.Kernel, raw, target, out value, out error); }
+            try
+            {
+                if (Coerce.TryTo(x.Kernel, raw, target, out value, out error)) return true;
+                value = null;
+                return false;
+            }
             catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
         }
+
+        /// <summary>The end of the reason when <see cref="TryEvaluateValue"/> refuses a value that names a destroyed object: such a text is no other value.</summary>
+        public const string DestroyedValue = "was destroyed (a stale reference)";
 
         /// <summary>
         /// Host API: whether a text, given where <paramref name="target"/> is expected, is a reference as results show it (spec §7 "References as
@@ -945,7 +953,9 @@ namespace Rql.Execution
             reference = reference.Trim();
             int i = reference.IndexOf('#');
             if (ResolveStableRef != null || i <= 0 || reference.IndexOf('@') is >= 0 and var at && at < i) return ResolveExactRef(reference, out _, x);
-            var found = (x.TextRefs ??= new SourceWalk(x)).Find(reference.Substring(0, i), reference.Substring(i + 1));
+            object? found;
+            try { found = (x.TextRefs ??= new SourceWalk(x)).Find(reference.Substring(0, i), reference.Substring(i + 1)); }
+            catch (Exception ex) when (V.Host(ex)) { return null; } // a source that cannot be read: a name needs none
             return found != null && Alive(found) ? found : null;
         }
 
@@ -1271,6 +1281,11 @@ namespace Rql.Execution
         public int TimeoutMs { get; }
         public int MaxOutputBytes { get; }
         public int MaxValueBytes { get; }
+
+        /// <summary>A destroyed object that is given is refused; else it converts as null.</summary>
+        public bool RefusesDead { get; set; }
+
+        public string DeadText(object v) => $"the {Types.Info(v.GetType()).ShortName} given {RqlEngine.DestroyedValue}";
 
         /// <summary>The search for texts that may be references.</summary>
         public SourceWalk? TextRefs;

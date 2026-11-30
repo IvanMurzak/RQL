@@ -260,7 +260,38 @@ namespace Rql.Tests
             Assert.Equal("budget-exceeded", r.Diagnostics[0].Code);
         }
 
-        public class HasUnlisted { public Unlisted? U { get; set; } }
+        // Slow sources: what must be a reference is looked up with the query's time, not with the share that names have.
+        [Fact]
+        public void AReferenceIsFoundHoweverSlowTheSourcesAre()
+        {
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            var slot = new HasUnlisted();
+            var all = Enumerable.Range(0, 50).Select(i => new Unlisted { Id = i }).ToList();
+            e.AddSource("s", () => slot);
+            e.AddSource("slow", () => { System.Threading.Thread.Sleep(60); return all; });
+            var budgets = new Budgets { TimeoutMs = 400 };
+            var allow = new QueryOptions { AllowMutation = true };
+            Assert.Empty(e.Execute("s | set U = \"Unlisted#10\"", budgets, allow).Diagnostics);
+            Assert.Same(all[10], slot.U);
+            Assert.Empty(e.Execute("s | set Any = {$ref: \"Unlisted#11\"}", budgets, allow).Diagnostics);
+            Assert.Same(all[11], slot.Any);
+            // And within its budgets.
+            foreach (var text in new[] { "set U = \"Unlisted#40\"", "set Any = {$ref: \"Unlisted#40\"}" })
+                Assert.Equal("budget-exceeded", e.Execute("s | " + text, new Budgets { MaxVisited = 3 }, allow).Diagnostics[0].Code);
+        }
+
+        // A name with a # needs no source, so none that fails is in its way.
+        [Fact]
+        public void NamesAreTakenWhereASourceFails()
+        {
+            var e = new RqlEngine();
+            e.AddAdapter(new RefAdapter());
+            e.AddSource("scene", () => throw new InvalidOperationException("no scene"));
+            foreach (var name in new[] { "Enemy#2", "a#b" }) Assert.Equal(name, ((ThingRef)Given(e, Text(name), typeof(ThingRef))!).Path);
+        }
+
+        public class HasUnlisted { public object? Any { get; set; } public Unlisted? U { get; set; } }
 
         private sealed class ById : RqlTypeAdapter<Thing>
         {

@@ -660,7 +660,8 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   and in text), and an integer's digits → an integer type wider than 64 bits; any literal → a JSON type (.NET `JsonElement`,
   `JsonNode`, `JsonDocument`; null is JSON null for `JsonElement`), text → `StringBuilder` / memory of characters, a list → memory of its elements; object literal → map / constructed object, §4.5), then write. A destroyed object or handle (§13) that a host's function,
   variable or literal hands over converts as null, and so is refused where null is no value (a collection of the host's own is
-  passed as it is, destroyed elements included). Writing through value types
+  passed as it is, destroyed elements included); in a value that a host evaluates on its own (a tool's argument, .NET
+  `TryEvaluateValue`) it is refused, for `null` is another value. Writing through value types
   (`Transform.Position.x = 1`) MUST write back the modified copy to every enclosing value-type
   member up to the first reference object. Target member must be writable and allowed by
   policy (`readonly-member`, `permission-denied`); a member that only construction may set (.NET `init`, of structs and classes)
