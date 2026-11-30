@@ -696,7 +696,7 @@ namespace Rql.Execution
                 try { v = s.Getter(); } catch { continue; }
                 if (v != null) roots.Add(v.GetType());
             }
-            return Describe.Reachable(Types, roots).Select(t => Describe.TypeDescriptor(Types, t, Mutations.Enabled)).ToList();
+            return Describe.Reachable(Types, roots).Select(t => Describe.TypeDescriptor(this, t)).ToList();
         }
 
         /// <summary>

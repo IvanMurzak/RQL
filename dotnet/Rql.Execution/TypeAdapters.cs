@@ -358,7 +358,7 @@ namespace Rql.Execution
                 if (!_members.Any(m => m.Name == n)) throw new ArgumentException($"type {_type.Name} has no member '{n}' to configure");
         }
 
-        public MemberTable ReadOnly(params string[] names) => Change(names, m => m.With(canWrite: false));
+        public MemberTable ReadOnly(params string[] names) => Change(names, m => m.With(canWrite: false, writeDenied: true));
 
         /// <summary>Hide every member matching <paramref name="hide"/> (e.g. <c>[Obsolete]</c> / <c>[NonSerialized]</c> members via <see cref="MemberAccessor.Member"/>).</summary>
         public MemberTable HideWhere(Func<MemberAccessor, bool> hide)

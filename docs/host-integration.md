@@ -141,6 +141,13 @@ builds). The kind is the first answer of the host hook, then the adapters, then 
 | `Mutations.LiteralRefusalHint(type)` | the advice after an engine-object refusal (e.g. "use unity.find(…) or an asset path") |
 | C++ `MutationPolicy::resolve_subtype(target, name)` | lazy lookup of a literal's `$type` for runtime-built types (Unreal `UClass`es); answers are not cached and must not construct anything. .NET sees every loaded type and TypeScript registration is public, so they need no hook. A misspelt `$type` is answered with "did you mean …?" from the known subtypes (.NET: loaded concrete types, display names included; TS: registered classes; C++: registered descriptors; excluded types are never offered or built). The hook cannot list names, so C++ suggests a runtime-built type only after it was registered with `TypeRegistry::register_descriptor` |
 
+.NET builds a *value* type without a parameterless constructor (records, readonly structs, get-only members) through a
+public constructor, binding keys to parameters by name ([ADR-0015](decisions/0015-constructor-bound-literals.md)). Factories
+still come first. Text that tells agents how to write a type should list `TypeInfo.LiteralKeys` (writable members plus
+constructor parameters) rather than the writable members alone; `describe` and `AgentFormat.TypeSchema` show `constructors`.
+`Mutations.CanWrite` is also asked about constructor parameters: with the corresponding member, or, when there is none, with a
+stand-in whose `Member` is null.
+
 Overload resolution checks every candidate without constructing anything (ADR-0010), so factories and constructors run
 only for an overload that passes the check (normally the chosen one; a value that only a member validator rejects is
 found during the real coercion). Construction happens while planning, so it runs on dry runs too.

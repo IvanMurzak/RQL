@@ -224,7 +224,9 @@ assigned (members left out keep the type's defaults; `$type` picks a concrete su
 with the closest names: "no concrete type named 'BoxMsh' derives from Mesh (did you mean 'BoxMesh'?)"). Each type has a **literal
 kind**:
 
-- **value**: built from the literal (plain data, and value-like assets the host marks, such as Godot resources);
+- **value**: built from the literal (plain data, and value-like assets the host marks, such as Godot resources); in .NET a
+  record, readonly struct or class without a parameterless constructor too: its keys name constructor parameters or members,
+  parameters left out take their default, else zero;
 - **instanced**: built as a subobject of the object it is written into (Unreal `EditInlineNew` objects:
   `set Triggers = [{$type: "InputTriggerHold", HoldTimeThreshold: 0.5}]`);
 - **engine**: never built (scene objects: nodes, game objects, actors, components). Pass an existing one

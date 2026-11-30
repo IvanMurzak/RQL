@@ -25,13 +25,14 @@ namespace Rql.Execution
             Member = member; Name = member.Name; Type = type; Getter = getter; CanWrite = canWrite; Owning = owning; Order = order;
             DeclaringType = member.DeclaringType!;
             Description = member.GetCustomAttribute<RqlDescriptionAttribute>()?.Text;
+            WriteDenied = member.IsDefined(typeof(RqlReadOnlyAttribute));
         }
 
         private MemberAccessor(MemberAccessor m, Func<object, object?>? getter = null)
         {
             Member = m.Member; Name = m.Name; Type = m.Type; Getter = getter ?? m.Getter; CanWrite = m.CanWrite; Owning = m.Owning; Order = m.Order;
             DeclaringType = m.DeclaringType; Description = m.Description; ExplicitOnly = m.ExplicitOnly; Setter = m.Setter; Validate = m.Validate;
-            CopyOnRead = m.CopyOnRead;
+            CopyOnRead = m.CopyOnRead; WriteDenied = m.WriteDenied;
         }
 
         internal static MemberAccessor Virtual(string name, Type type, Type declaring, Func<object, object?> get, Action<object, object?>? set,
@@ -50,11 +51,12 @@ namespace Rql.Execution
         }
 
         internal MemberAccessor With(bool? canWrite = null, bool? owning = null, bool? explicitOnly = null, string? description = null,
-            bool? copyOnRead = null, Func<object, object?>? getter = null)
+            bool? copyOnRead = null, Func<object, object?>? getter = null, bool? writeDenied = null)
         {
             return new MemberAccessor(this, getter)
             {
                 CanWrite = canWrite ?? CanWrite,
+                WriteDenied = writeDenied ?? WriteDenied,
                 Owning = owning ?? Owning,
                 ExplicitOnly = explicitOnly ?? ExplicitOnly,
                 Description = description ?? Description,
@@ -69,6 +71,11 @@ namespace Rql.Execution
         public Type Type { get; }
         public Func<object, object?> Getter { get; }
         public bool CanWrite { get; private set; }
+        /// <summary>
+        /// Read-only by decision ([RqlReadOnly], an adapter), not by the type's shape (no public setter): such a member is not set
+        /// through a constructor parameter either (spec §4.5).
+        /// </summary>
+        internal bool WriteDenied { get; private set; }
         /// <summary>False for [RqlReference] members — not followed by generic recurse.</summary>
         public bool Owning { get; private set; }
         /// <summary>Read only when a path names it: skipped by generic recurse, inline encoding and snapshots (spec §13).</summary>
@@ -106,7 +113,9 @@ namespace Rql.Execution
 
     public sealed class TypeInfo
     {
-        internal TypeInfo(Type type) { Type = type; }
+        private readonly TypeModel _model;
+
+        internal TypeInfo(Type type, TypeModel model) { Type = type; _model = model; }
 
         public Type Type { get; }
         public TypeKind Kind { get; internal set; }
@@ -141,6 +150,37 @@ namespace Rql.Execution
         internal RqlTypeAdapter[] ArithmeticAdapters = Array.Empty<RqlTypeAdapter>();
         internal RqlTypeAdapter[] LiteralAdapters = Array.Empty<RqlTypeAdapter>();
         internal RqlTypeAdapter[] FactoryAdapters = Array.Empty<RqlTypeAdapter>();
+
+        private Construction? _construction;
+
+        /// <summary>How object literals construct the type (objects and structs), found on first use.</summary>
+        internal Construction Construction => _construction ??= new Construction(_model, this);
+
+        /// <summary>
+        /// The keys an object literal of this type may name besides <c>"$type"</c> (spec §4.5): the writable members and, for a
+        /// type built through a constructor, its parameters. A parameter that corresponds to a member appears once, by the
+        /// member's name. Empty for other kinds; whether the host builds the type at all is its literal kind.
+        /// </summary>
+        public IReadOnlyList<LiteralKey> LiteralKeys => _literalKeys ??= BuildLiteralKeys();
+
+        private IReadOnlyList<LiteralKey>? _literalKeys;
+
+        private IReadOnlyList<LiteralKey> BuildLiteralKeys()
+        {
+            var keys = new List<LiteralKey>();
+            if (!IsObject && !IsStruct) return keys;
+            var parameters = Construction.ByConstructor ? Construction.Candidates.SelectMany(c => c.Parameters).Where(p => p.Nameable).ToList() : new List<ConstructorParameter>();
+            foreach (var m in Members)
+            {
+                var p = parameters.Find(x => ReferenceEquals(x.Member, m));
+                // A type that also has a parameterless constructor assigns what it can; the constructor takes the rest.
+                if (p != null && (!m.CanWrite || !Construction.Parameterless)) keys.Add(new LiteralKey(m.Name, p.Type, m, p.Info));
+                else if (m.CanWrite) keys.Add(new LiteralKey(m.Name, m.Type, m, null));
+            }
+            foreach (var p in parameters)
+                if (p.Member == null && !keys.Any(k => string.Equals(k.Name, p.Name, StringComparison.OrdinalIgnoreCase))) keys.Add(new LiteralKey(p.Name, p.Type, null, p.Info));
+            return keys;
+        }
 
         public bool IsList => Kind == TypeKind.List;
         public bool IsMap => Kind == TypeKind.Map;
@@ -357,7 +397,7 @@ namespace Rql.Execution
         private TypeInfo Build(Type t)
         {
             var adapters = _adapters.For(t);
-            var info = new TypeInfo(t)
+            var info = new TypeInfo(t, this)
             {
                 ShortName = NameOf(t),
                 FriendlyName = FriendlyNameOf(t),

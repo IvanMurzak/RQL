@@ -322,8 +322,9 @@ unique (`syntax-error` / `invalid-plan` otherwise); `{}` is empty. It behaves as
   types the host resolves on demand (§13 "Subtype lookup") (no match or an ambiguous name → `coercion-failed`; a name
   that matches nothing ends with the closest names the lookup accepts by the §10 suggestion rules, e.g. "no concrete
   type named 'BoxMsh' derives from Mesh (did you mean 'BoxMesh'?)"); the type must be constructible (a default/parameterless constructor, a factory
-  (below) or an adapter that coerces object literals); every other key must name a writable member of that type (unknown or read-only →
-  `coercion-failed`), the host's per-member write policy applies to it exactly as to `set` (`permission-denied`), and
+  (below), a constructor whose parameters the keys name ("Constructors", below) or an adapter that coerces object
+  literals); every other key must name a writable member of that type or a parameter of that constructor (unknown or
+  read-only → `coercion-failed`), the host's per-member write policy applies to it exactly as to `set` (`permission-denied`), and
   its value is coerced recursively to the member type and validated like a `set`. Excluded types (§13) are never
   constructed. Every other object or struct type has a **literal kind** (§13 "Literal construction"), which separates
   *having an identity* from *being a live scene object*:
@@ -354,6 +355,46 @@ unique (`syntax-error` / `invalid-plan` otherwise); `{}` is empty. It behaves as
   named keep the type's defaults (numbers `0`, strings `""`, booleans `false`, empty lists/maps, null references) —
   an object literal builds a new value, it does not patch the old one (use member paths for that);
 * any other target type → `coercion-failed`.
+
+**Constructors.** In a runtime that can reflect over constructor parameters (others document the gap and use factories),
+a literal also builds a *value* type that has no parameterless constructor, or that has members only a constructor can
+set: keys are bound to the parameters of a public constructor by name, the value is built, and the remaining keys are
+assigned like any member.
+
+* *When.* A type that the rules above build is built exactly as they say: the adapters' coercion, then the factory, then
+  the parameterless constructor (every struct has one) win. A constructor with parameters is used only when no factory
+  answers and either the type has no public parameterless constructor, or a key names a member that cannot be assigned
+  (a get-only property, a readonly field, the identity member) and that some candidate constructor takes. Engine objects
+  and abstract types stay refused; *instanced* types are built only by factories and parameterless constructors.
+* *Candidates* are the public constructors with at least one parameter, except the copy constructor (one parameter of
+  the type itself that corresponds to no member) and constructors with by-reference (`ref`, `out`), pointer or stack-only
+  parameters. When exactly one is marked as the JSON constructor (.NET: an attribute named `JsonConstructorAttribute`,
+  matched by name), it is the only candidate. Types that hold resources (.NET: `IDisposable`) and classes of the
+  runtime's base library (tuples excepted) have no candidates, nor do excluded types (§13): constructors run while a
+  mutation is only planned, and one such as `FileStream(path, mode)` acts on the outside world.
+* *Binding.* A parameter **corresponds** to the member of its name (§3: exact, else the single case-insensitive match).
+  A key names the parameter that corresponds to the member it names; a key that names no member names the parameter of
+  that name (exact, else the single case-insensitive match). A parameter **cannot be named** when its type is a delegate or
+  excluded, when it corresponds to a member the host made read-only (by attribute or adapter) or that an adapter
+  defines (that member keeps its own setter and validator and is assigned), when a member of its name is hidden from RQL, when several
+  members match its name, or when a better-matching parameter corresponds to the same member.
+* *Choice.* A candidate fits when every key names one of its parameters (none twice) or a writable member. Among those that
+  fit: the one with the most keys bound to parameters, then the fewest unnamed parameters without a declared default, then
+  the fewest parameters. Of candidates that are still equal, the only one whose parameters can take the values (scalar
+  values by the coercion rules; a list or literal any non-scalar parameter) is chosen, otherwise the literal is `coercion-failed` naming the
+  equal constructors. When none fits, the message names the first failing key of the candidate that takes the most
+  keys ("no parameter or member 'k' on T (did you mean …?)", "member 'm' of T is read-only") and lists the constructors
+  and the assignable members.
+* *Values.* A parameter not named takes its declared default, else the zero value of its type (0, false, null, an
+  all-zero struct); so do `required` members that are not named. A bound value is coerced to the parameter's type. The
+  object does not exist yet, so for an object type the value has **no outer** (a struct passes its own outer on).
+* *Policy.* The per-member write policy is asked for every bound key before its value is coerced: for the corresponding
+  member, or, for a parameter that corresponds to none, for a writable stand-in member with the parameter's name and type.
+  A denial is `permission-denied`. What a constructor does with a parameter under another name is the type's
+  own code; hosts that must prevent it make the type an engine object.
+* A constructor that throws is `coercion-failed` naming the constructor and the exception's message. Overload resolution
+  chooses the constructor and checks its arguments like members, running nothing (§8). `describe` and schemas list the
+  candidates of a type built this way as `constructors`, in declaration order.
 
 ## 5. Stages
 

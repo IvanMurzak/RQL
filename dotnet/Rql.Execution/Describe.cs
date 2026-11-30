@@ -20,12 +20,14 @@ namespace Rql.Execution
                 if (types.Count >= 8) break;
             }
             var arr = new JsonArray();
-            foreach (var t in types) arr.Add(TypeDescriptor(x.Types, t, x.Engine.Mutations.Enabled));
+            foreach (var t in types) arr.Add(TypeDescriptor(x.Engine, t));
             return new QueryResult { Ok = true, Kind = ResultKind.Schema, Types = arr };
         }
 
-        public static JsonObject TypeDescriptor(TypeModel model, Type t, bool showWritable)
+        public static JsonObject TypeDescriptor(RqlEngine engine, Type t)
         {
+            var model = engine.Types;
+            bool showWritable = engine.Mutations.Enabled;
             var info = model.Info(t);
             var o = new JsonObject { ["name"] = info.ShortName };
             var baseType = t.BaseType;
@@ -55,6 +57,10 @@ namespace Rql.Execution
                 members.Add(mo);
             }
             o["members"] = members;
+            // How an object literal builds a type that has no settable form: its constructors (spec §4.5).
+            if (showWritable && (info.IsObject || info.IsStruct) && info.Construction.ByConstructor
+                && new RqlKernel(model, engine.Mutations).KindOf(t) == LiteralKind.Value)
+                o["constructors"] = new JsonArray(info.Construction.Candidates.Select(c => (JsonNode)JsonValue.Create(c.Signature(model))!).ToArray());
             if (info.Callable.Count > 0)
                 o["methods"] = new JsonArray(info.Callable.Select(mi =>
                     (JsonNode)JsonValue.Create(mi.Description == null ? mi.Signature : mi.Signature + " — " + mi.Description)!).ToArray());

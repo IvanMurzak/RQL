@@ -983,9 +983,17 @@ namespace Rql.Execution
                 return false;
             }
             object? instance = null;
+            var ci = model.Info(concrete);
+            // Only plain values: an instanced type's outer reaches factories, not constructors.
+            bool byConstructor = kind == LiteralKind.Value && ByConstructor(ci, literal);
             if (probe)
             {
-                if (!kernel.HasFactory(concrete) && !Instantiable(concrete, out why)) return false;
+                if (kernel.HasFactory(concrete))
+                {
+                    // Whether the factory answers is known only when it runs: keys it can all assign pass as they always did.
+                    byConstructor &= !literal.Keys.All(k => k == "$type" || ci.Find(k)?.CanWrite == true);
+                }
+                else if (!byConstructor && !Instantiable(concrete, out why)) return false;
             }
             else
             {
@@ -997,14 +1005,23 @@ namespace Rql.Execution
                 }
                 if (instance != null && !concrete.IsInstanceOfType(instance))
                     throw new InvalidOperationException($"the literal factory built {instance.GetType().Name}, not {concrete.Name}");
-                if (instance == null && !TryInstantiate(concrete, out instance, out why)) return false;
+                if (instance != null) byConstructor = false;
+                else if (!byConstructor && !TryInstantiate(concrete, out instance, out why)) return false;
             }
-            var ci = model.Info(concrete);
+            ConstructorCandidate? constructor = null;
+            int[]? slots = null; // per key of the literal: its constructor parameter, or -1 for an assigned member
+            if (byConstructor)
+            {
+                if (!ChooseConstructor(kernel, ci, literal, out constructor, out slots, out why)) { depth = 1; return false; }
+                if (!ConstructBound(kernel, ci, literal, constructor!, slots!, probe, outer, out instance, out why, out depth)) return false;
+            }
             // Values nested in an object literal belong to the object it builds; a struct passes its own outer on.
             var inner = ci.IsObject ? instance ?? ProbeOuter : outer;
+            int k = -1;
             foreach (var kv in literal)
             {
-                if (kv.Key == "$type") continue;
+                k++;
+                if (kv.Key == "$type" || (slots != null && slots[k] >= 0)) continue;
                 depth = 1;
                 var m = ci.Find(kv.Key);
                 if (m == null) { why = $"no member '{kv.Key}' on {ci.ShortName}"; return false; }
@@ -1020,6 +1037,150 @@ namespace Rql.Execution
             }
             depth = 0;
             result = instance;
+            return true;
+        }
+
+        // ------------------------------------------------------------ constructors (spec §4.5 "Constructors")
+
+        /// <summary>
+        /// Whether a literal is built through a constructor with parameters: a type without a parameterless one, or a key that
+        /// names a read-only member some public constructor takes.
+        /// </summary>
+        private static bool ByConstructor(TypeInfo info, ObjectValue literal)
+        {
+            var construction = info.Construction;
+            if (!construction.ByConstructor) return false;
+            if (!construction.Parameterless) return true;
+            foreach (var key in literal.Keys)
+                if (key != "$type" && info.Find(key) is MemberAccessor m && !m.CanWrite && construction.Candidates.Any(c => c.Find(key, m) >= 0)) return true;
+            return false;
+        }
+
+        /// <summary>
+        /// The constructor a literal's keys choose, and the parameter each key is bound to (-1: an assigned member). Among the
+        /// constructors that, with the writable members, take every key: the most keys bound, then the fewest parameters left
+        /// without a value or default, then the fewest parameters; a tie is broken by which take the values, else refused.
+        /// </summary>
+        private static bool ChooseConstructor(RqlKernel kernel, TypeInfo info, ObjectValue literal, out ConstructorCandidate? chosen, out int[]? slots, out string why)
+        {
+            chosen = null;
+            slots = null;
+            why = "";
+            var best = new List<(ConstructorCandidate c, int[] slots)>();
+            (int bound, int missing, int count) bestRank = default;
+            int fewest = int.MaxValue;
+            foreach (var c in info.Construction.Candidates)
+            {
+                var bound = new int[literal.Count];
+                var named = new bool[c.Parameters.Length];
+                int k = -1, known = 0, unknown = 0;
+                string? problem = null;
+                foreach (var key in literal.Keys)
+                {
+                    k++;
+                    bound[k] = -1;
+                    if (key == "$type") continue;
+                    var m = info.Find(key);
+                    int p = c.Find(key, m);
+                    if (p >= 0)
+                    {
+                        if (named[p]) { problem ??= $"parameter '{c.Parameters[p].Name}' is named twice"; unknown++; continue; }
+                        named[p] = true;
+                        bound[k] = p;
+                        known++;
+                    }
+                    else if (m == null || !m.CanWrite)
+                    {
+                        unknown++;
+                        problem ??= m != null ? $"member '{m.Name}' of {info.ShortName} is read-only" : UnknownKey(info, key);
+                    }
+                }
+                if (unknown > 0)
+                {
+                    // Reported when no constructor fits: the one that takes the most keys, the first of equals.
+                    if (best.Count == 0 && unknown < fewest) { fewest = unknown; why = problem!; }
+                    continue;
+                }
+                var rank = (-known, Enumerable.Range(0, named.Length).Count(i => !named[i] && !c.Parameters[i].HasDefault), named.Length);
+                int order = best.Count == 0 ? -1 : rank.CompareTo(bestRank);
+                if (order > 0) continue;
+                if (order < 0) best.Clear();
+                bestRank = rank;
+                best.Add((c, bound));
+            }
+            if (best.Count == 0)
+            {
+                var assigned = info.LiteralKeys.Where(x => x.Parameter == null).Select(x => x.Name).ToList();
+                why += "; constructors: " + Signatures(kernel.Types, info.Construction.Candidates) + (assigned.Count > 0 ? "; " + Suggest.MemberList(assigned) : "");
+                return false;
+            }
+            if (best.Count > 1)
+            {
+                var values = literal.Values.ToList();
+                var fit = best.Where(b => b.slots.Select((p, i) => p < 0 || MayTake(kernel, values[i], b.c.Parameters[p].Type)).All(ok => ok)).ToList();
+                if (fit.Count != 1)
+                {
+                    why = $"the keys fit {best.Count} constructors of {info.ShortName} equally well: {Signatures(kernel.Types, best.Select(b => b.c))}; name the parameters of one";
+                    return false;
+                }
+                best = fit;
+            }
+            (chosen, slots) = best[0];
+            why = "";
+            return true;
+        }
+
+        private static string Signatures(TypeModel model, IEnumerable<ConstructorCandidate> candidates) =>
+            string.Join(" | ", candidates.Select(c => c.Signature(model)));
+
+        private static string UnknownKey(TypeInfo info, string key)
+        {
+            var close = Suggest.Closest(key, info.LiteralKeys.Select(x => x.Name).ToList(), 1);
+            return $"no parameter or member '{key}' on {info.ShortName}" + (close.Count > 0 ? $" (did you mean '{close[0]}'?)" : "");
+        }
+
+        /// <summary>
+        /// Breaks a tie of constructors by the values' own kinds only: a nested literal or list is not looked into (nested ties
+        /// would multiply), and it never fits a scalar.
+        /// </summary>
+        private static bool MayTake(RqlKernel kernel, object? value, Type type)
+        {
+            if (!(value is ObjectValue) && !(value is IEnumerable && !V.IsString(value))) return Convert(kernel, value, type, probe: true, null, out _, out _, out _);
+            var info = kernel.Types.Info(Nullable.GetUnderlyingType(type) ?? type);
+            return (info.Kind != TypeKind.Scalar && info.Kind != TypeKind.Enum) || info.CoerceAdapters.Length > 0;
+        }
+
+        /// <summary>
+        /// Coerces the bound keys (policy first, as for an assigned member), runs the constructor. Bound
+        /// values are made before the object exists, so it is not their outer; members with a validator are never bound.
+        /// </summary>
+        private static bool ConstructBound(RqlKernel kernel, TypeInfo info, ObjectValue literal, ConstructorCandidate constructor, int[] slots, bool probe, object? outer,
+            out object? instance, out string why, out int depth)
+        {
+            instance = null;
+            why = "";
+            depth = 1;
+            var ps = constructor.Parameters;
+            var args = Array.ConvertAll(ps, p => p.Default);
+            int k = -1;
+            foreach (var kv in literal)
+            {
+                int slot = slots[++k];
+                if (slot < 0) continue;
+                var p = ps[slot];
+                if (kernel.WritePolicy != null && !kernel.WritePolicy(info.Type, p.PolicyMember))
+                    throw new RqlException("permission-denied", $"member '{p.Label}' of {info.ShortName} may not be written (denied by host policy)");
+                if (!Convert(kernel, kv.Value, p.Type, probe, info.IsObject ? null : outer, out var v, out var w, out var d)) { why = $"'{p.Label}': {w}"; depth = d + 1; return false; }
+                args[slot] = v;
+            }
+            if (probe) { depth = 0; return true; }
+            try { instance = constructor.Invoke(args); }
+            catch (Exception ex) when (!(ex is OutOfMemoryException))
+            {
+                why = $"the constructor {constructor.Signature(kernel.Types)} failed: {ex.Message}";
+                return false;
+            }
+            depth = 0;
             return true;
         }
 

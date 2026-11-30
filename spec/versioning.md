@@ -157,3 +157,8 @@
   raised at run time before anything is called (a plan with other stages after a `call`, or any stage after another
   terminal stage, is still refused when decoded). A mutation request may end in those read stages. Hosts mark methods
   read-only (per-runtime API: §8, `docs/feature-matrix.md`).
+* Constructors in object literals, ADR-0015 (.NET; protocol stays `0.1`; additive, no new error code, no plan change): a
+  literal builds a type without a parameterless constructor, or one with members only a constructor sets (records, readonly
+  structs, get-only members), by binding keys to the parameters of a public constructor (§4.5); parameters not named take their
+  default, else the zero value. Such a literal was `coercion-failed` before, so an overload that takes such a type may now
+  win a `call` it could not take. Type descriptors gain `constructors`.
