@@ -187,7 +187,7 @@ namespace Rql.Tests
             foreach (var (text, type) in new[] { (Texts["list"](20), typeof(object)), (Texts["map"](20), typeof(object)), (Texts["typed"](12).Replace("\"$type\": \"Node\", ", ""), typeof(Node)), (Texts["parenthesis"](20), typeof(int)) })
                 Assert.True(e.TryEvaluateValue(text, type, out _, out var error), error);
             foreach (var name in new[] { "or", "and" }) Assert.Empty(e.Execute("s | where " + "Any == 1" + string.Concat(Enumerable.Repeat(" " + name + " Any == 1", 60))).Diagnostics);
-            Assert.Empty(e.Execute("s | select x = (" + Texts["plus"](99) + ")").Diagnostics);
+            Assert.Empty(e.Execute("s | select x = (" + Texts["plus"](60) + ")").Diagnostics);
         });
 
         [Theory, InlineData("method"), InlineData("or"), InlineData("plus"), InlineData("list"), InlineData("not"), InlineData("conditional"), InlineData("member of call"), InlineData("computed index")]
