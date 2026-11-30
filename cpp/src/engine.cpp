@@ -511,7 +511,6 @@ Value Engine::search_sources(const std::string& type, const std::string& id, con
         if (depth >= 32) continue;
         const detail::TypeView tv = view_of(t, x);
         for (auto& m : tv.implicit_members()) {
-            if (!m.can_read()) continue;
             if (!m.owning || !m.type) continue;
             if (m.type->kind == TypeKind::Enum || m.type->kind == TypeKind::Struct) continue;
             if (m.type->kind == TypeKind::Scalar && m.type->scalar != ScalarKind::Any) continue;

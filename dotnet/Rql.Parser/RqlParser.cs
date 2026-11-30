@@ -631,7 +631,7 @@ namespace Rql
         {
             double d => -d,
             long l => -l,
-            ulong u => u == 1UL << 63 ? long.MinValue : (object)-(double)u,
+            ulong u => -(double)u,
             _ => null,
         };
 

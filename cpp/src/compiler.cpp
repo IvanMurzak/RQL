@@ -392,7 +392,6 @@ std::optional<bool> rql_equal(Exec& x, const Value& a, const Value& b) {
         bool unknown = false;
         size_t compared = 0;
         for (auto& m : view.implicit_members()) {
-            if (!m.can_read()) continue;
             if (m.type == a.type()) continue;
             ++compared;
             Value ma, mb;
@@ -498,7 +497,6 @@ bool distinct_equal(Exec& x, const Value& a, const Value& b) {
         DepthGuard guard(x.struct_key_depth);
         const auto view = x.view(a.type());
         for (auto& m : view.implicit_members()) {  // never hidden / explicit-only members (spec §13)
-            if (!m.can_read()) continue;
             if (m.type == a.type()) continue;      // a member of the struct's own type is a derived value (normalized)
             Value ma, mb;
             bool threw_a = false, threw_b = false;
@@ -564,7 +562,6 @@ size_t distinct_hash(Exec& x, const Value& v) {
             DepthGuard guard(x.struct_key_depth);
             const auto view = x.view(v.type());
             for (auto& m : view.implicit_members()) {
-                if (!m.can_read()) continue;
                 if (m.type == v.type()) continue;
                 try {
                     Value mv = x.live(m.getter(v.ptr()));
@@ -790,7 +787,6 @@ Value member_of(Exec& x, const Value& v, MemberSite& site) {
                 site.cached_member = m;
             }
             if (!m->can_read()) {
-                site.write_only = true;
                 site.refused = "member '" + m->name + "' of " + t->name + " is write-only: it can be set, never read";
                 if (!site.guarded) x.warn_once("writeonly-member", site.refused);
                 return Value::error("writeonly-member", site.refused);

@@ -163,7 +163,7 @@ export class Pipeline {
     // a name that no reachable type declares and no select produces is certainly a typo.
     let known: ReadonlyMap<string, string> | undefined;
     for (const site of x.sites) {
-      if (!site.bare || site.hits > 0 || site.misses > 0 || site.writeOnly || reported.has(site.name)) continue;
+      if (!site.bare || site.hits > 0 || site.misses > 0 || site.refused !== undefined || reported.has(site.name)) continue;
       // Another read of the name found it (e.g. `where X > n | set X = X + 1` on an emptied stream).
       const upper = site.name.toUpperCase();
       if (x.sites.some((o) => o.hits > 0 && o.name.toUpperCase() === upper)) continue;
@@ -181,11 +181,11 @@ export class Pipeline {
       result.diagnostics.push(typo);
     }
     for (const site of x.sites) {
-      if (site.writeOnly && site.hits === 0 && !site.guarded) {
-        const refused = x.diagnostics.find((d) => d.code === 'writeonly-member' && d.at === site.span);
-        if (refused !== undefined) this.writeOnlyReads.push(refused);
+      const refused = site.refused?.detail;
+      if (refused !== undefined && site.hits === 0 && !site.guarded && this.writeOnlyReads.every((d) => d.message !== refused)) {
+        this.writeOnlyReads.push(diagnostic('warning', 'writeonly-member', refused, undefined, site.span));
       }
-      if (site.hits > 0 || site.misses === 0 || site.writeOnly || reported.has(site.name)) continue;
+      if (site.hits > 0 || site.misses === 0 || site.refused !== undefined || reported.has(site.name)) continue;
       reported.add(site.name);
       if (site.rowColumns !== undefined && site.missTypes.size === 0) {
         result.diagnostics.push(

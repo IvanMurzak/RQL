@@ -365,11 +365,6 @@ std::unique_ptr<AdaptedType> build_adapted(TypeRegistry& registry, const TypeDes
         };
         a->id = table.identity_name().empty() ? type.id_member_in(a->members) : by_name(table.identity_name());
         a->display = table.display_name().empty() ? type.display_member_in(a->members) : by_name(table.display_name());
-        for (auto& m : a->members) {
-            if (m.explicit_only) a->has_explicit_only = true;
-            else a->implicit.push_back(m);
-        }
-        if (!a->has_explicit_only) a->implicit.clear();
     }
     return a;
 }

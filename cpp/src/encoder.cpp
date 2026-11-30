@@ -39,7 +39,6 @@ Json Encoder::inline_object(const Value& obj, int depth) {
     Json o = Json::object();
     const TypeView view = x_.view(obj.type());
     for (auto& m : view.implicit_members()) {  // explicit-only members are never read implicitly
-        if (!m.can_read()) continue;
         Value mv;
         try {
             mv = m.getter(obj.ptr());
@@ -116,26 +115,29 @@ Json Encoder::encode(const Value& v, int depth) {
             if (!enter(l.identity())) return Json(kEllipsis);
             Leave leave{open_};
             Json arr = Json::array();
-            size_t total = 0, n = 0;
-            for (size_t i = 0; i == 0 || i < n; ++i) {
-                Value el;
-                // A host adapter that throws ends the list with an error (spec §10); encoding an element is not its code.
+            // A host adapter that throws ends the list with an error (spec §10).
+            std::optional<Json> failed;
+            auto host = [&](auto&& read) {
                 try {
-                    if (i == 0) {
-                        total = l.size();
-                        n = std::min(total, static_cast<size_t>(std::max(0, x_.max_list_items)));
-                        if (n == 0) break;
-                    }
-                    el = l.at(i);
+                    read();
                 } catch (const RqlException&) {
                     throw;
                 } catch (const std::exception& ex) {
-                    Json error = encode(Value::error("getter-threw", ex.what()), depth + 1);
-                    if (arr.size() == 0) return error;
-                    arr.push(std::move(error));
-                    return arr;
+                    failed = encode(Value::error("getter-threw", ex.what()), depth + 1);
                 }
+                return !failed;
+            };
+            size_t total = 0, n = 0;
+            if (host([&] { total = l.size(); })) n = std::min(total, static_cast<size_t>(std::max(0, x_.max_list_items)));
+            for (size_t i = 0; i < n; ++i) {
+                Value el;
+                if (!host([&] { el = l.at(i); })) break;
                 arr.push(encode(el, depth + 1));
+            }
+            if (failed) {
+                if (arr.size() == 0) return *failed;
+                arr.push(std::move(*failed));
+                return arr;
             }
             if (total > n) arr.push(Json(std::string(kEllipsis) + "+" + std::to_string(total - n)));
             return arr;
@@ -163,7 +165,6 @@ Json Encoder::encode(const Value& v, int depth) {
             Json o = Json::object();
             const TypeView view = x_.view(v.type());
             for (auto& m : view.implicit_members()) {
-                if (!m.can_read()) continue;
                 Value mv;
                 try {
                     mv = m.getter(v.ptr());

@@ -19,7 +19,8 @@ crashed, lost their value or ran code nobody asked for.
    `"…+?"` instead of a number. The bounds are the existing budgets (`maxVisited` per collection, `timeoutMs`), not new ones.
    Counting for the output shares one `maxVisited` allowance, and output has its own time allowance, so a query that used its
    time still shows its values. A collection's own count is trusted for the number only: what is read never exceeds the limit.
-2. **One guard** (`V.Guard`, `guard.ts`) wraps every enumeration of host code; only arrays and `List<T>` are read directly.
+2. **One guard** (`V.Guard`, `guard.ts`) wraps every enumeration of host code; only the base library's arrays, lists, sets and
+   dictionaries (TypeScript: arrays, typed arrays, `Set`, `Map`) are read directly.
    It finds the running execution in a thread-static (a module variable in TypeScript), because comparers and the adapters'
    kernel have none at hand. A blocking `MoveNext` is out of scope: host code is not interrupted.
 3. **A failing enumeration** is `getter-threw`: it fails a query that named the collection (a `set` over half of a stream

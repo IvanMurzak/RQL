@@ -853,7 +853,6 @@ private:
         if (!v.is_object()) return;
         const TypeView view = x_.view(v.type());
         for (auto& m : view.implicit_members()) {
-            if (!m.can_read()) continue;
             if (!m.owning || !m.type) continue;
             if (m.type->kind == TypeKind::Enum || m.type->kind == TypeKind::Struct) continue;
             if (m.type->kind == TypeKind::Scalar && m.type->scalar != ScalarKind::Any) continue;
@@ -1406,7 +1405,7 @@ std::vector<Diagnostic> add_warnings(Exec& x, QueryResult& r, bool only_general)
     };
     for (auto& sp : x.sites) {
         MemberSite& site = *sp;
-        if (!site.bare || site.hits > 0 || site.misses > 0 || site.write_only || is_reported(site.name)) continue;
+        if (!site.bare || site.hits > 0 || site.misses > 0 || !site.refused.empty() || is_reported(site.name)) continue;
         // Another read of the name found it (e.g. `where X > n | set X = X + 1` on an emptied stream).
         if (std::any_of(x.sites.begin(), x.sites.end(), [&](const auto& o) { return o->hits > 0 && iequals(o->name, site.name); })) continue;
         if (is_known(site.name)) continue;
@@ -1422,10 +1421,10 @@ std::vector<Diagnostic> add_warnings(Exec& x, QueryResult& r, bool only_general)
     for (auto& sp : x.sites) {
         MemberSite& site = *sp;
         // A write-only member whose every read was refused empties a mutation like a typo (spec §3).
-        if (x.options.allow_mutation && site.write_only && site.hits == 0 && !site.guarded &&
+        if (x.options.allow_mutation && !site.refused.empty() && site.hits == 0 && !site.guarded &&
             std::none_of(typos.begin(), typos.end(), [&](const Diagnostic& d) { return d.message == site.refused; }))
             typos.push_back(Diagnostic::warning("writeonly-member", site.refused));
-        if (site.hits > 0 || site.misses == 0 || site.write_only) continue;
+        if (site.hits > 0 || site.misses == 0 || !site.refused.empty()) continue;
         if (is_reported(site.name)) continue;
         reported.push_back(site.name);
         if (!site.row_columns.empty() && site.miss_types.empty()) {

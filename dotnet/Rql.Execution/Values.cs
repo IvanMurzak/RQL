@@ -32,13 +32,6 @@ namespace Rql.Execution
         public override string ToString() => "error(" + Code + ")";
     }
 
-    /// <summary>Stands for the old value of a write-only member in a planned change (spec §8): there is none.</summary>
-    internal sealed class WriteOnlyOld
-    {
-        public static readonly WriteOnlyOld Value = new WriteOnlyOld();
-        private WriteOnlyOld() { }
-    }
-
     /// <summary>A key/value pair yielded when iterating a map (spec §4.4).</summary>
     public sealed class MapEntry
     {
@@ -74,7 +67,7 @@ namespace Rql.Execution
 
         public static bool IsAbsent(object? v) => v is Missing || v is RqlError || v is Unknown;
 
-        public static bool IsNumber(object? v) => v != null && (IsNumericType(v.GetType()) || IsWideNumber(v.GetType()));
+        public static bool IsNumber(object? v) => TryNumber(v, out _, out _);
 
         public static bool IsNumericType(Type t)
         {
@@ -143,7 +136,7 @@ namespace Rql.Execution
         /// </summary>
         public static BigInteger? Exact(object? v)
         {
-            const long max = 1L << 53;
+            const long max = (long)MaxExactInteger;
             switch (v)
             {
                 case long x when x > max || x < -max: return x;
@@ -157,14 +150,17 @@ namespace Rql.Execution
             }
         }
 
-        /// <summary>The order of two numbers when at least one is an <see cref="Exact"/> integer and the other an integer too; null: compare as doubles.</summary>
-        public static int? CompareExact(object? a, object? b)
+        /// <summary>The largest integer up to which every integer has a double of its own (2^53).</summary>
+        public const double MaxExactInteger = 9007199254740992;
+
+        /// <summary>The order of two numbers whose doubles are equal (<paramref name="d"/>): integers that share it by their own values.</summary>
+        public static int ExactOrder(object? a, object? b, double d)
         {
+            if (Math.Abs(d) < MaxExactInteger) return 0;
             var ea = Exact(a);
             var eb = Exact(b);
-            if (ea == null && eb == null) return null;
-            if ((ea ?? Integer(a)) is BigInteger ia && (eb ?? Integer(b)) is BigInteger ib) return ia.CompareTo(ib);
-            return null;
+            if (ea == null && eb == null) return 0;
+            return (ea ?? Integer(a)) is BigInteger ia && (eb ?? Integer(b)) is BigInteger ib ? ia.CompareTo(ib) : 0;
         }
 
         /// <summary>The value of any integral number (a double within 2^53 included, which is exactly an integer); null otherwise.</summary>
@@ -294,7 +290,7 @@ namespace Rql.Execution
         }
 
         /// <summary>
-        /// Elements of a list value. Arrays, <c>List&lt;T&gt;</c> and <c>HashSet&lt;T&gt;</c> are read directly (lists index-based: no
+        /// Elements of a list value. One-dimensional arrays, <c>List&lt;T&gt;</c> and <c>HashSet&lt;T&gt;</c> are read directly (lists index-based: no
         /// boxed enumerator, no LINQ); anything else may be endless or throw, so it is read through <see cref="Guard"/> (spec §10 "Reading collections").
         /// </summary>
         public static IEnumerable<object?> Iterate(object list) =>
@@ -454,11 +450,6 @@ namespace Rql.Execution
         {
             if (v is IDictionary d)
             {
-                if (info.IsStored)
-                {
-                    foreach (DictionaryEntry e in d) yield return new MapEntry(e.Key, e.Value);
-                    yield break;
-                }
                 foreach (var e in Entries(d)) yield return new MapEntry(e.Key, e.Value);
                 yield break;
             }
@@ -479,6 +470,11 @@ namespace Rql.Execution
         /// <summary>The entries of a non-generic dictionary, bounded like <see cref="Iterate"/>.</summary>
         public static IEnumerable<DictionaryEntry> Entries(IDictionary d)
         {
+            if (TypeModel.Get(d.GetType()).IsStored)
+            {
+                foreach (DictionaryEntry e in d) yield return e;
+                yield break;
+            }
             foreach (var e in Guard(d, d.GetEnumerator)) yield return (DictionaryEntry)e!;
         }
 

@@ -152,28 +152,24 @@ namespace Rql.Execution
             int? known = V.KnownCount(v);
             long total = 0;
             int taken = 0;
-            var e = elements.GetEnumerator();
-            try
+            using var e = elements.GetEnumerator();
+            while (true)
             {
-                while (true)
+                try { if (!e.MoveNext()) break; }
+                catch (RqlException ex)
                 {
-                    try { if (!e.MoveNext()) break; }
-                    catch (RqlException ex)
-                    {
-                        if (ex.Code == "getter-threw") failed = ex;
-                        return failed != null ? null : "?";
-                    }
-                    total++;
-                    if (taken < _x.MaxListItems)
-                    {
-                        if (add(e.Current)) taken++;
-                        else if (!Countable()) return "?";
-                    }
-                    else if (known >= total) { total = known.Value; break; }
+                    if (ex.Code == "getter-threw") failed = ex;
+                    return failed != null ? null : "?";
+                }
+                total++;
+                if (taken < _x.MaxListItems)
+                {
+                    if (add(e.Current)) taken++;
                     else if (!Countable()) return "?";
                 }
+                else if (known >= total) { total = known.Value; break; }
+                else if (!Countable()) return "?";
             }
-            finally { e.Dispose(); }
             return total > taken ? (total - taken).ToString(CultureInfo.InvariantCulture) : null;
         }
 
@@ -250,8 +246,8 @@ namespace Rql.Execution
             }
             if (V.Exact(v) is BigInteger exact) return JsonNode.Parse(exact.ToString(CultureInfo.InvariantCulture))!;
             if (V.TryNumber(v, out var num)) return Number(num);
-            if (TypeModel.IsReflection(v.GetType())) return JsonValue.Create(v is Type type ? type.FullName ?? type.Name : v.ToString());
             var info = _x.Types.Info(v.GetType());
+            if (info.IsReflection) return JsonValue.Create(v is Type type ? type.FullName ?? type.Name : v.ToString());
             if (info.Kind != TypeKind.Scalar && info.Kind != TypeKind.Enum && ++_values > MaxValues) return JsonValue.Create("…");
             switch (info.Kind)
             {
@@ -343,7 +339,7 @@ namespace Rql.Execution
                         obj[m.Name] = JsonValue.Create(TypeModel.FriendlyName(mv.GetType()) + "[" + SizeText(mv) + "]");
                         continue;
                     }
-                    if (mi.IsObject && !TypeModel.IsReflection(mi.Type)) { obj[m.Name] = mi.IdMember == null && (mi.DisplayMember == null || _expand > 0) && depth < Math.Max(1, _expand) ? Inline(mv, mi, depth + 1) : Summary(mv, mi); continue; }
+                    if (mi.IsObject && !mi.IsReflection) { obj[m.Name] = mi.IdMember == null && (mi.DisplayMember == null || _expand > 0) && depth < Math.Max(1, _expand) ? Inline(mv, mi, depth + 1) : Summary(mv, mi); continue; }
                 }
                 obj[m.Name] = Encode(mv, depth + 1);
             }
@@ -354,17 +350,7 @@ namespace Rql.Execution
         private string SizeText(object v)
         {
             if (V.KnownCount(v) is int known) return known.ToString(CultureInfo.InvariantCulture);
-            long n = 0;
-            try
-            {
-                foreach (var _ in V.Iterate(v))
-                {
-                    if (!Countable()) return "?";
-                    n++;
-                }
-            }
-            catch (RqlException) { return "?"; }
-            return n.ToString(CultureInfo.InvariantCulture);
+            return Read(v, V.Enumerate(v), _ => false, out var failed) ?? (failed != null ? "?" : "0");
         }
 
         private static string KeyText(object? key)

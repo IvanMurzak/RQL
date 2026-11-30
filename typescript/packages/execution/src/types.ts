@@ -670,7 +670,9 @@ export class TypeInfo {
    * distinct keys): never explicit-only ones (spec §13).
    */
   implicitMembersOf(o: unknown): readonly MemberAccessor[] {
-    return this.dynamic !== undefined ? this.dynamic(o).filter((m) => m.implicit) : this.implicitMembers;
+    if (this.dynamic === undefined) return this.implicitMembers;
+    const ms = this.dynamic(o);
+    return ms.every((m) => m.implicit) ? ms : ms.filter((m) => m.implicit);
   }
 
   /** Exact ordinal match, then a unique case-insensitive match (spec §3). */

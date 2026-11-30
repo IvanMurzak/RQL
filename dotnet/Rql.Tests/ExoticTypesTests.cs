@@ -14,6 +14,7 @@ using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using Rql.Execution;
 using Xunit;
+using static Rql.Tests.Shown;
 
 namespace Rql.Tests
 {
@@ -50,16 +51,6 @@ namespace Rql.Tests
             public int Id { get { Reads++; return 1; } }
             public int Value { get { Reads++; return 2; } set { } }
             public Watched? Next { get { Reads++; return null; } set { } }
-        }
-
-        private static string Json(System.Text.Json.Nodes.JsonNode? n) => n == null ? "null"
-            : n.ToJsonString(new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
-
-        private static T InTime<T>(string what, Func<T> f)
-        {
-            var t = Task.Run(f);
-            Assert.True(t.Wait(TimeSpan.FromSeconds(30)), what + " hung");
-            return t.Result;
         }
 
         private static readonly Type Opened = typeof(Of<>);
@@ -113,12 +104,12 @@ namespace Rql.Tests
                 foreach (var (name, make, json) in Results)
                 {
                     var e = new RqlEngine(mode);
-                    Assert.Equal((name, $"{{\"V\":{json}}}"), (name, InTime(name, () => Json(e.Present(new Box { V = make() }, 5).Items![0]))));
+                    Assert.Equal((name, $"{{\"V\":{json}}}"), (name, InTime(() => Json(e.Present(new Box { V = make() }, 5).Items![0]))));
                     // As a query result, streamed, as a key, described and compared: no crash, whatever the answer.
                     e.AddSource("b", () => new Box { V = make() });
                     foreach (var query in new[] { "b | select V", "b | get V", "b | distinct V", "b | group-by V", "b | describe", "b | get V | describe", "b | where V == V", "b | sort V", "b | recurse", "b | select V.Count V[0] len(V)", "b | where V > 1" })
                     {
-                        var r = InTime(name + ": " + query, () => e.Execute(query));
+                        var r = InTime(() => e.Execute(query));
                         Assert.True(r.Ok || r.Diagnostics[0].Code == "getter-threw", $"{name}: {query}: {r.Diagnostics.FirstOrDefault()?.Message}");
                     }
                 }
@@ -161,14 +152,14 @@ namespace Rql.Tests
                     var e = new RqlEngine(mode);
                     e.Mutations.Enabled = true;
                     string what = $"{TypeModel.FriendlyName(type)} {text}";
-                    var actual = InTime(what, () => e.TryEvaluateValue(text, type, out var v, out var error) ? Json(e.Present(new Box { V = v }, 5).Items![0]).Substring(5).TrimEnd('}') : "!" + error);
+                    var actual = InTime(() => e.TryEvaluateValue(text, type, out var v, out var error) ? Json(e.Present(new Box { V = v }, 5).Items![0]).Substring(5).TrimEnd('}') : "!" + error);
                     if (expected[0] == '!') Assert.True(actual.StartsWith(expected, StringComparison.Ordinal), what + " => " + actual);
                     else Assert.Equal((what, expected.TrimEnd('}')), (what, actual));
                     // The same through a member write: what was refused stays refused and changes nothing.
                     var of = Activator.CreateInstance(typeof(Of<>).MakeGenericType(type))!;
                     e.AddSource("of", () => of);
                     var before = of.GetType().GetProperty("V")!.GetValue(of);
-                    var set = InTime(what, () => e.Execute("of | set V = " + text, options: new QueryOptions { AllowMutation = true }));
+                    var set = InTime(() => e.Execute("of | set V = " + text, options: new QueryOptions { AllowMutation = true }));
                     Assert.Equal((what, expected[0] != '!'), (what, set.Ok));
                     if (!set.Ok) Assert.True(Equals(before, of.GetType().GetProperty("V")!.GetValue(of)), what + " changed the member");
                 }
@@ -253,7 +244,7 @@ namespace Rql.Tests
             Assert.Equal("\"String\"", Json(e.Execute("t | select V.Name").Rows![0][0]));
             Assert.Equal("1", Json(e.Execute("k | select V.Result.N").Rows![0][0]));
             e.AddSource("p", () => new Box { V = new TaskCompletionSource<Self>().Task });
-            Assert.True(InTime("pending task", () => e.Execute("p | recurse")).Ok);
+            Assert.True(InTime(() => e.Execute("p | recurse")).Ok);
         }
     }
 }

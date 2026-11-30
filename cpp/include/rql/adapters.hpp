@@ -139,23 +139,7 @@ public:
     /// Typed write-only virtual member (spec §3): set(T&, R), validate as for property (nullptr for none). Nothing reads it.
     template <class T, class R, class S, class V>
     MemberTable& write_only(std::string name, S set, V validate, std::string description = {}) {
-        TypeRegistry* r = &registry_;
-        Validator val;
-        if constexpr (!std::is_same_v<V, std::nullptr_t>) {
-            val = [r, validate](void* self, const Value& v) -> std::string {
-                R tmp{};
-                Traits<R>::set(*r, tmp, v);
-                return validate(*static_cast<T*>(self), tmp);
-            };
-        }
-        return add(
-            std::move(name), Traits<R>::type(*r), {},
-            [r, set](void* self, const Value& v) {
-                R tmp{};
-                Traits<R>::set(*r, tmp, v);
-                set(*static_cast<T*>(self), std::move(tmp));
-            },
-            std::move(val), std::move(description), false, Traits<R>::nullable);
+        return add_settable<T, R>(std::move(name), {}, std::move(set), std::move(validate), std::move(description));
     }
 
     /// Typed writable virtual member: get(T&) -> R, set(T&, R) (may throw → rollback),
@@ -164,26 +148,13 @@ public:
     MemberTable& property(std::string name, G get, S set, V validate, std::string description = {}) {
         using R = std::decay_t<decltype(get(std::declval<T&>()))>;
         TypeRegistry* r = &registry_;
-        Validator val;
-        if constexpr (!std::is_same_v<V, std::nullptr_t>) {
-            val = [r, validate](void* self, const Value& v) -> std::string {
-                R tmp{};
-                Traits<R>::set(*r, tmp, v);
-                return validate(*static_cast<T*>(self), tmp);
-            };
-        }
-        return add(
-            std::move(name), Traits<R>::type(*r),
+        return add_settable<T, R>(
+            std::move(name),
             [r, get](void* self) -> Value {
                 R tmp = get(*static_cast<T*>(self));
                 return snapshot(Traits<R>::get(*r, tmp));
             },
-            [r, set](void* self, const Value& v) {
-                R tmp{};
-                Traits<R>::set(*r, tmp, v);
-                set(*static_cast<T*>(self), std::move(tmp));
-            },
-            std::move(val), std::move(description), false, Traits<R>::nullable);
+            std::move(set), std::move(validate), std::move(description));
     }
 
     /// Remove members entirely (unreadable AND unwritable). Every name must exist (else internal-error).
@@ -285,6 +256,21 @@ public:
     void set_current_target(const TypeDescriptor* target) { current_target_ = target; }
 
 private:
+    template <class T, class R, class S, class V>
+    MemberTable& add_settable(std::string name, Getter get, S set, V validate, std::string description) {
+        TypeRegistry* r = &registry_;
+        Validator val;
+        if constexpr (!std::is_same_v<V, std::nullptr_t>) {
+            val = [r, validate](void* self, const Value& v) -> std::string {
+                R tmp{};
+                Traits<R>::set(*r, tmp, v);
+                return validate(*static_cast<T*>(self), tmp);
+            };
+        }
+        return add(std::move(name), Traits<R>::type(*r), std::move(get), detail::typed_setter<T, R>(*r, std::move(set)), std::move(val),
+                   std::move(description), false, Traits<R>::nullable);
+    }
+
     TypeRegistry& registry_;
     const TypeDescriptor& type_;
     std::vector<MemberDescriptor>& members_;

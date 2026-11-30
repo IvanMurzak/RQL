@@ -642,6 +642,18 @@ struct Traits<std::unordered_map<K, V, H, E, A>, void> : MapTraits<std::unordere
 
 // ---------------------------------------------------------------- builders
 
+namespace detail {
+/// The setter of a typed property: converts the value, then s(T&, R).
+template <class T, class R, class S>
+Setter typed_setter(TypeRegistry& registry, S s) {
+    return [r = &registry, s = std::move(s)](void* self, const Value& v) {
+        R tmp{};
+        Traits<R>::set(*r, tmp, v);
+        s(*static_cast<T*>(self), std::move(tmp));
+    };
+}
+}  // namespace detail
+
 template <class T>
 class ClassBuilder {
 public:
@@ -731,11 +743,7 @@ public:
         property(name, g);
         TypeRegistry* r = r_;
         MemberDescriptor& m = d_->members.back();
-        m.setter = [r, s](void* self, const Value& v) {
-            R tmp{};
-            Traits<R>::set(*r, tmp, v);
-            s(*static_cast<T*>(self), std::move(tmp));
-        };
+        m.setter = detail::typed_setter<T, R>(*r, std::move(s));
         m.assignable = [r]() { return Traits<R>::assignable(*r); };
         return *this;
     }
@@ -748,11 +756,7 @@ public:
         m.name = std::move(name);
         m.type = Traits<R>::type(*r);
         m.nullable = Traits<R>::nullable;
-        m.setter = [r, s](void* self, const Value& v) {
-            R tmp{};
-            Traits<R>::set(*r, tmp, v);
-            s(*static_cast<T*>(self), std::move(tmp));
-        };
+        m.setter = detail::typed_setter<T, R>(*r, std::move(s));
         m.assignable = [r]() { return Traits<R>::assignable(*r); };
         add(std::move(m));
         return *this;

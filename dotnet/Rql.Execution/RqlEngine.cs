@@ -34,13 +34,12 @@ namespace Rql.Execution
     public sealed class MutationRecord
     {
         internal MutationRecord(object item, object owner, string member, object? oldValue, object? newValue, CallableMethod? method,
-                                IReadOnlyList<object>? owners = null, IReadOnlyList<object?>? args = null)
+                                IReadOnlyList<object>? owners = null, IReadOnlyList<object?>? args = null, bool oldKnown = true)
         {
             Item = item; Owner = owner; Member = member; Old = oldValue; New = newValue; Method = method;
             Owners = owners ?? new[] { owner };
             Args = args ?? Array.Empty<object?>();
-            OldKnown = !(oldValue is WriteOnlyOld);
-            if (!OldKnown) Old = null;
+            OldKnown = oldKnown;
         }
 
         /// <summary>The coerced arguments of a <c>call</c> (defaults filled in); empty for <c>set</c>.</summary>
@@ -1168,8 +1167,8 @@ namespace Rql.Execution
         public bool GroupRows;
         /// <summary>First segment of a relative bare path (eligible for the static never-evaluated check).</summary>
         public bool Bare;
-        /// <summary>A write-only member was named (spec §3): its reads are errors.</summary>
-        public bool WriteOnly;
+        /// <summary>The error of a write-only member that was named (spec §3).</summary>
+        public RqlError? Refused;
         /// <summary>Read inside has(): a miss is the guard's answer, never the cause of an empty mutation (spec §8).</summary>
         public bool Guarded;
         public Type? CachedType;

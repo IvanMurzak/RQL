@@ -155,17 +155,8 @@ export class Encoder {
   private sizeText(v: object, info: TypeInfo): string {
     const known = knownSize(v);
     if (known !== undefined) return String(known);
-    let n = 0;
-    try {
-      for (const _ of elements(v, info)) {
-        if (!this.countable()) return '?';
-        n++;
-      }
-    } catch (e) {
-      if (!(e instanceof RqlError)) throw e;
-      return '?';
-    }
-    return String(n);
+    const { rest, failed } = this.read(v, elements(v, info), () => false);
+    return rest ?? (failed !== undefined ? '?' : '0');
   }
 
   encode(v: unknown, depth = 0): JsonValue {

@@ -736,10 +736,10 @@ export function member(x: Exec, v: unknown, site: MemberSite): unknown {
     }
   }
   if (!m.canRead) {
-    site.writeOnly = true;
-    const refused = `member '${m.name}' of ${info.shortName} is write-only: it can be set, never read`;
-    if (!site.guarded) x.warnOnce('writeonly-member', refused, undefined, site.span);
-    return new ErrorValue('writeonly-member', refused);
+    const text = `member '${m.name}' of ${info.shortName} is write-only: it can be set, never read`;
+    if (site.refused?.detail === text) return site.refused;
+    if (!site.guarded) x.warnOnce('writeonly-member', text, undefined, site.span);
+    return (site.refused = new ErrorValue('writeonly-member', text));
   }
   site.hits++;
   x.membersRead++;

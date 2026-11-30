@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Numerics;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
@@ -326,16 +327,10 @@ namespace Rql
         public static object? ExactInteger(string text, double d)
         {
             if (!(Math.Abs(d) >= 9007199254740992d)) return null;
-            const System.Globalization.NumberStyles digits = System.Globalization.NumberStyles.AllowLeadingSign;
-            var culture = System.Globalization.CultureInfo.InvariantCulture;
-            if (long.TryParse(text, digits, culture, out var l)) return (decimal)l == Integral(d) ? (object?)null : l;
-            if (ulong.TryParse(text, digits, culture, out var u)) return u == Integral(d) ? (object?)null : u;
-            return null;
+            if (!BigInteger.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) || n == new BigInteger(d)) return null;
+            if (n >= long.MinValue && n <= long.MaxValue) return (long)n;
+            return n > long.MaxValue && n <= ulong.MaxValue ? (object)(ulong)n : null;
         }
-
-        /// <summary>The exact value of an integral double within the 64-bit range (a decimal conversion would round to 15 digits).</summary>
-        private static decimal Integral(double d) =>
-            d < 0 ? -(decimal)(ulong)-d : d >= 18446744073709551616d ? decimal.MaxValue : (ulong)d;
 
         private static object? ReadLiteral(JsonElement v, string ctx)
         {

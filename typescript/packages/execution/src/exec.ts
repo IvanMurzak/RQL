@@ -1,4 +1,5 @@
 /** Per-query execution state (evaluation scope, budgets, counters, diagnostics). */
+import type { ErrorValue } from './values.js';
 import { RqlError, diagnostic, formatNumber, type Budgets, type Diagnostic, type QueryOptions, type QueryPlan, type TextSpan } from '@rql/contracts';
 import type { RqlEngine } from './engine.js';
 import { EnumValue, type MemberAccessor, type TypeInfo, type TypeModel } from './types.js';
@@ -47,8 +48,8 @@ export class MemberSite {
   rowColumns: readonly string[] | undefined;
   /** The rows that lacked the member were group-by rows (hint: aggregate their items). */
   groupRows = false;
-  /** A write-only member was named (spec §3): its reads are errors. */
-  writeOnly = false;
+  /** The error of a write-only member that was named (spec §3). */
+  refused: ErrorValue | undefined;
   cachedInfo: TypeInfo | undefined;
   cachedMember: MemberAccessor | undefined;
 

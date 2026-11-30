@@ -54,8 +54,6 @@ struct AdaptedType {
     const MemberDescriptor* id = nullptr;                                   // valid when owns_members
     const MemberDescriptor* display = nullptr;                              // valid when owns_members
     std::vector<MethodDescriptor> methods;                                  // valid when owns_members (host + adapter methods)
-    bool has_explicit_only = false;
-    std::vector<MemberDescriptor> implicit;                                 // members minus explicit-only (when any)
     bool writes_through = false;                                            // handle struct: no write-back (spec §13)
     std::optional<Json> literal_schema;                                     // from the most specific adapter providing one
 };
@@ -68,9 +66,36 @@ public:
     const TypeDescriptor* type() const { return t_; }
     const AdaptedType* adapted() const { return a_; }
     const std::vector<MemberDescriptor>& members() const { return a_ && a_->owns_members ? a_->members : t_->members; }
-    /// Members read implicitly (generic recurse, inline/struct encoding, ref search, distinct): no explicit-only.
-    /// Skip those that are not can_read() (write-only members).
-    const std::vector<MemberDescriptor>& implicit_members() const { return a_ && a_->has_explicit_only ? a_->implicit : members(); }
+    /// Members read implicitly (generic recurse, inline/struct encoding, ref search, distinct): no explicit-only, no write-only.
+    class ImplicitMembers {
+    public:
+        class iterator {
+        public:
+            iterator(const MemberDescriptor* m, const MemberDescriptor* end) : m_(m), end_(end) { skip(); }
+            const MemberDescriptor& operator*() const { return *m_; }
+            iterator& operator++() {
+                ++m_;
+                skip();
+                return *this;
+            }
+            bool operator!=(const iterator& o) const { return m_ != o.m_; }
+
+        private:
+            void skip() {
+                while (m_ != end_ && !m_->implicit()) ++m_;
+            }
+            const MemberDescriptor* m_;
+            const MemberDescriptor* end_;
+        };
+        explicit ImplicitMembers(const std::vector<MemberDescriptor>& all) : begin_(all.data()), end_(all.data() + all.size()) {}
+        iterator begin() const { return {begin_, end_}; }
+        iterator end() const { return {end_, end_}; }
+
+    private:
+        const MemberDescriptor* begin_;
+        const MemberDescriptor* end_;
+    };
+    ImplicitMembers implicit_members() const { return ImplicitMembers(members()); }
     const MemberDescriptor* find(const std::string& name) const { return find_member_in(members(), name); }
     const MemberDescriptor* id() const { return a_ && a_->owns_members ? a_->id : t_->id_member(); }
     const MemberDescriptor* display() const { return a_ && a_->owns_members ? a_->display : t_->display_member(); }
@@ -125,8 +150,7 @@ struct MemberSite {
     std::vector<std::string> row_columns;  // columns of a multi-column row that lacked the member
     bool group_rows = false;               // those rows were group-by rows (hint: aggregate their items)
     bool bare = false;                     // first segment of a relative path (no `on`)
-    bool write_only = false;               // a write-only member was named (spec §3): its reads are errors
-    std::string refused;                   // that error's text
+    std::string refused;                   // the error text of a write-only member that was named (spec §3)
     bool guarded = false;                  // read inside has(): never the cause of an empty mutation (spec §8)
     const TypeDescriptor* cached_type = nullptr;
     const MemberDescriptor* cached_member = nullptr;

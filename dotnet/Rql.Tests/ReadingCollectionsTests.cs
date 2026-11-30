@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Rql.Execution;
 using Xunit;
+using static Rql.Tests.Shown;
 
 namespace Rql.Tests
 {
@@ -82,13 +83,6 @@ namespace Rql.Tests
             for (int i = 0; ; i++) { Thread.Sleep(20); yield return i; }
         }
 
-        private static T InTime<T>(Func<T> f)
-        {
-            var t = Task.Run(f);
-            Assert.True(t.Wait(TimeSpan.FromSeconds(30)), "hung");
-            return t.Result;
-        }
-
         private static RqlEngine Engine(object? v)
         {
             var e = new RqlEngine();
@@ -99,14 +93,11 @@ namespace Rql.Tests
             return e;
         }
 
-        private static string Json(System.Text.Json.Nodes.JsonNode? n) =>
-            n!.ToJsonString(new System.Text.Json.JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
-
         private static readonly string Twenty = string.Join(",", Enumerable.Range(0, 20));
         private const string Failed = "{\"$error\":\"getter-threw\"}";
 
         // Written out: up to maxListItems elements and the number of the others, "?" where it is not known.
-        public static IEnumerable<object[]> Shown => new (string name, Func<object> make, string json, string size)[]
+        public static IEnumerable<object[]> Cases => new (string name, Func<object> make, string json, string size)[]
         {
             ("endless", () => new Endless(), $"[{Twenty},\"…+?\"]", "?"),
             ("endless map", () => new EndlessMap(), "{" + string.Join(",", Enumerable.Range(0, 20).Select(i => $"\"k{i}\":{i}")) + ",\"…\":\"+?\"}", "?"),
@@ -122,7 +113,7 @@ namespace Rql.Tests
             ("default immutable array", () => default(System.Collections.Immutable.ImmutableArray<int>), Failed, "?"),
         }.Select(c => new object[] { c.name, c.make, c.json, c.size });
 
-        [Theory, MemberData(nameof(Shown))]
+        [Theory, MemberData(nameof(Cases))]
         public void Output(string name, Func<object> make, string json, string size)
         {
             var e = Engine(make());

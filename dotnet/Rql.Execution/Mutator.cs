@@ -148,11 +148,12 @@ namespace Rql.Execution
             public object? Planned;
             public object Owner = null!;
             public IReadOnlyList<object> Owners = null!;
-            public bool WriteOnly => Old is WriteOnlyOld;
+            /// <summary>The member is write-only: there is no old value (spec §8).</summary>
+            public bool WriteOnly;
         }
 
         private IReadOnlyList<MutationRecord> Records(IEnumerable<PlannedWrite> writes) =>
-            writes.Select(w => new MutationRecord(w.Target, w.Owner, w.Label, w.Old, w.New, null, w.Owners)).ToList();
+            writes.Select(w => new MutationRecord(w.Target, w.Owner, w.Label, w.Old, w.New, null, w.Owners, oldKnown: !w.WriteOnly)).ToList();
 
         /// <summary>
         /// Runs a host hook (never on dry-run). Before-write failures veto the mutation (nothing written yet);
@@ -251,7 +252,7 @@ namespace Rql.Execution
                         throw new RqlException("invalid-value", $"invalid value {ValueText(nv)} for '{label}' on {itemRef}: {rejected}");
                     writes.Add(new PlannedWrite
                     {
-                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = segments, Label = label, Old = slot.CanRead ? SafeGet(slot, container, label) : WriteOnlyOld.Value, New = coerced, Planned = coerced,
+                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = segments, Label = label, Old = slot.CanRead ? SafeGet(slot, container, label) : null, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced,
                         Owner = owner, Owners = owners,
                     });
                 }

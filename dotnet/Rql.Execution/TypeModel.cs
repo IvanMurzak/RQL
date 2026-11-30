@@ -146,6 +146,8 @@ namespace Rql.Execution
         public Type? ElementType { get; internal set; }
         public Type? KeyType { get; internal set; }
         internal Func<object, int>? CountGetter { get; set; }
+        /// <summary>One of reflection's own types (<see cref="TypeModel.IsReflectionType"/>).</summary>
+        internal bool IsReflection { get; set; }
         /// <summary>An array, <c>List&lt;T&gt;</c>, <c>HashSet&lt;T&gt;</c> or <c>Dictionary&lt;K, V&gt;</c>: finite, and reading it runs no code of the host.</summary>
         internal bool IsStored { get; set; }
         /// <summary>Methods the <c>call</c> stage may invoke: [RqlCallable] plus adapter-defined / exposed methods (spec §13).</summary>
@@ -403,14 +405,13 @@ namespace Rql.Execution
                 var kind = b.GetCustomAttribute<RqlKindAttribute>(inherit: false);
                 if (kind != null) return kind.IsObject;
             }
-            if (t.IsArray || typeof(ICollection).IsAssignableFrom(t) || typeof(IEnumerator).IsAssignableFrom(t)
-                || typeof(IDictionary).IsAssignableFrom(t)) return false;
-            foreach (var g in new[] { typeof(ICollection<>), typeof(IReadOnlyCollection<>), typeof(IDictionary<,>), typeof(IReadOnlyDictionary<,>) })
-                if (FindGeneric(t, g) != null) return false;
+            // The dictionary interfaces are collections too.
+            if (typeof(ICollection).IsAssignableFrom(t) || typeof(IEnumerator).IsAssignableFrom(t)
+                || FindGeneric(t, typeof(ICollection<>)) != null || FindGeneric(t, typeof(IReadOnlyCollection<>)) != null) return false;
             const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance;
             if (t.GetMember("Add", MemberTypes.Method, flags).Length > 0) return false;
             if (t.GetProperties(flags).Any(p => p.GetIndexParameters() is ParameterInfo[] ps && ps.Length == 1 && ps[0].ParameterType == typeof(int))) return false;
-            return DeclaredMembers(t).Any(m => Writable(m));
+            return DeclaredMembers(t).Any(Writable);
         }
 
         // Cached delegate: a method-group argument would allocate a new delegate on every lookup.
@@ -444,7 +445,7 @@ namespace Rql.Execution
         /// Reflection's own objects (types, methods, assemblies): shown as text and never walked, since through them everything
         /// loaded is reachable (spec §6). Their members can still be named.
         /// </summary>
-        internal static bool IsReflection(Type t) =>
+        private static bool IsReflectionType(Type t) =>
             typeof(MemberInfo).IsAssignableFrom(t) || typeof(Assembly).IsAssignableFrom(t) || typeof(Module).IsAssignableFrom(t) || typeof(ParameterInfo).IsAssignableFrom(t);
 
         public static bool IsScalarType(Type t)
@@ -545,26 +546,14 @@ namespace Rql.Execution
             return chain;
         }
 
-        /// <summary>Field members of one declaring type: non-public ones an adapter includes.</summary>
-        private void AddFields(Type decl, List<MemberAccessor> members, HashSet<string> seen, Func<FieldInfo, bool> include, ref int order)
-        {
-            foreach (var f in decl.GetFields(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly).OrderBy(f => f.MetadataToken))
-            {
-                // Compiler-generated backing fields ("<Name>k__BackingField") are no value members.
-                if (!IsValueMember(f) || !include(f)) continue;
-                if (!seen.Add(f.Name)) continue;
-                members.Add(Accessor(f, order++));
-            }
-        }
-
-        private MemberAccessor Accessor(MemberInfo m, int order)
+        private MemberAccessor Accessor(MemberInfo m, int order, bool reflection = false)
         {
             bool owning = !m.IsDefined(typeof(RqlReferenceAttribute));
             bool readable = !(m is PropertyInfo p) || HasPublicGetter(p);
-            return new MemberAccessor(m, TypeOf(m), readable ? MakeGetter(m) : MemberAccessor.Unreadable(m.Name), Writable(m), owning, order) 
+            return new MemberAccessor(m, TypeOf(m), readable ? MakeGetter(m) : MemberAccessor.Unreadable(m.Name), Writable(m), owning, order)
             {
                 CanRead = readable,
-                ExplicitOnly = IsReflection(m.ReflectedType!) || HasEffect(m),
+                ExplicitOnly = reflection || HasEffect(m),
             };
         }
 
@@ -659,7 +648,8 @@ namespace Rql.Execution
         private void BuildMembers(TypeInfo info, Type t, RqlTypeAdapter[] adapters)
         {
             var members = new List<MemberAccessor>();
-            foreach (var m in DeclaredMembers(t)) members.Add(Accessor(m, members.Count));
+            info.IsReflection = IsReflectionType(t);
+            foreach (var m in DeclaredMembers(t)) members.Add(Accessor(m, members.Count, info.IsReflection));
 
             string? identityName = null, displayName = null;
             var methods = t.GetMethods(BindingFlags.Public | BindingFlags.Instance)
@@ -731,7 +721,10 @@ namespace Rql.Execution
         {
             var seen = new HashSet<string>(members.Select(m => m.Name), StringComparer.Ordinal);
             int order = members.Count == 0 ? 0 : members.Max(m => m.Order) + 1;
-            foreach (var decl in Chain(t)) AddFields(decl, members, seen, include, ref order);
+            foreach (var decl in Chain(t))
+                foreach (var f in decl.GetFields(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly).OrderBy(f => f.MetadataToken))
+                    // Compiler-generated backing fields ("<Name>k__BackingField") are no value members.
+                    if (IsValueMember(f) && include(f) && seen.Add(f.Name)) members.Add(Accessor(f, order++));
         }
 
         /// <summary>The loadable types of an assembly (partial on load failures, which <paramref name="onError"/> reports).</summary>
@@ -775,7 +768,7 @@ namespace Rql.Execution
         /// compiling getters of internal engine types, ADR-0016).
         /// </summary>
         internal static bool IsCompilable(MemberInfo m) =>
-            m.DeclaringType is Type d && d.IsVisible && TypeOf(m).IsVisible && !d.ContainsGenericParameters && !d.IsPointer && !d.IsByRef && !Construction.IsByRefLike(d);
+            m.DeclaringType is Type d && d.IsVisible && TypeOf(m).IsVisible && !d.ContainsGenericParameters && !Construction.IsByRefLike(d);
 
         /// <summary>Compiles only when a value is read: describing or enumerating types never runs the expression compiler.</summary>
         private static Func<object, object?> CompileOnFirstRead(MemberInfo m)
@@ -784,7 +777,7 @@ namespace Rql.Execution
             return o => (compiled ??= Compile(m))(o);
         }
 
-        internal static Func<object, object?> Compile(MemberInfo m)
+        private static Func<object, object?> Compile(MemberInfo m)
         {
             try
             {

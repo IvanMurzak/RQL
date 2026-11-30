@@ -319,13 +319,7 @@ namespace Rql.Execution
                 site.CachedType = type;
                 site.CachedMember = m;
             }
-            if (!m!.CanRead)
-            {
-                site.WriteOnly = true;
-                var refused = WriteOnlyError(x.Types.NameOf(type), m);
-                if (!site.Guarded) x.WarnOnce("writeonly-member", refused.Detail!, site.Span);
-                return refused;
-            }
+            if (!m!.CanRead) return WriteOnly(x, type, m, site);
             site.Hits++;
             x.MembersRead++;
             try
@@ -339,9 +333,15 @@ namespace Rql.Execution
             }
         }
 
-        /// <summary>The value of a write-only member that is read by name (spec §3).</summary>
-        internal static RqlError WriteOnlyError(string typeName, MemberAccessor m) =>
-            new RqlError("writeonly-member", $"member '{m.Name}' of {typeName} is write-only: it can be set, never read");
+        /// <summary>The value of a write-only member that is read by name (spec §3): an error, with one warning.</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static RqlError WriteOnly(Exec x, Type type, MemberAccessor m, MemberSite site)
+        {
+            var text = $"member '{m.Name}' of {x.Types.NameOf(type)} is write-only: it can be set, never read";
+            if (site.Refused?.Detail == text) return site.Refused;
+            if (!site.Guarded) x.WarnOnce("writeonly-member", text, site.Span);
+            return site.Refused = new RqlError("writeonly-member", text);
+        }
 
         private static object? MapLookup(Exec x, object map, TypeInfo info, object? key, MemberSite? site) =>
             x.Types.Live(MapLookupRaw(x, map, info, key, site));
@@ -624,7 +624,7 @@ namespace Rql.Execution
                 if (V.TryNumber(b, out var db, out var sb))
                 {
                     if (sa || sb) return (float)da == (float)db;
-                    return da == db && (Math.Abs(da) < Exactly || V.CompareExact(a, b) is null || V.CompareExact(a, b) == 0);
+                    return da == db && V.ExactOrder(a, b, da) == 0;
                 }
                 if (b is Enum eb) return Convert.ToDouble(eb, CultureInfo.InvariantCulture) == da;
                 return null;
@@ -752,9 +752,6 @@ namespace Rql.Execution
             return null;
         }
 
-        /// <summary>From here on integers share doubles (2^53): equal doubles say nothing about them.</summary>
-        internal const double Exactly = 9007199254740992;
-
         /// <summary>Ordering comparison; null = incomparable.</summary>
         internal static int? Compare(TypeModel? model, object? a, object? b) => Compare(model, model?.ReadKernel, a, b);
 
@@ -769,7 +766,7 @@ namespace Rql.Execution
                 if (V.TryNumber(b, out var db, out var sb))
                 {
                     if (sa || sb) return ((float)da).CompareTo((float)db);
-                    return da == db && Math.Abs(da) >= Exactly ? V.CompareExact(a, b) ?? 0 : da.CompareTo(db);
+                    return da == db ? V.ExactOrder(a, b, da) : da.CompareTo(db);
                 }
                 if (b is Enum eb) return da.CompareTo(Convert.ToDouble(eb, CultureInfo.InvariantCulture));
                 return null;
@@ -1559,13 +1556,10 @@ namespace Rql.Execution
             return sb.ToString();
         }
 
-        /// <summary>The largest integer a double holds exactly (2^53): integral arguments up to it are accepted.</summary>
-        private const double MaxExactInteger = 9007199254740992;
-
         private static bool Integral(object? v, out long n)
         {
             n = 0;
-            if (!V.TryNumber(v, out var d) || double.IsNaN(d) || Math.Floor(d) != d || Math.Abs(d) > MaxExactInteger) return false; // positions beyond the text are clamped
+            if (!V.TryNumber(v, out var d) || double.IsNaN(d) || Math.Floor(d) != d || Math.Abs(d) > V.MaxExactInteger) return false; // positions beyond the text are clamped
             n = (long)d;
             return true;
         }

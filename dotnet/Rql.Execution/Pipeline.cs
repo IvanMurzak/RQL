@@ -97,7 +97,7 @@ namespace Rql.Execution
             HashSet<string>? known = null;
             foreach (var site in _x.Sites)
             {
-                if (!site.Bare || site.Hits > 0 || site.Misses > 0 || site.WriteOnly || reported.Contains(site.Name)) continue;
+                if (!site.Bare || site.Hits > 0 || site.Misses > 0 || site.Refused != null || reported.Contains(site.Name)) continue;
                 // Another read of the name found it (e.g. `where X > n | set X = X + 1` on an emptied stream).
                 if (_x.Sites.Any(o => o.Hits > 0 && string.Equals(o.Name, site.Name, StringComparison.OrdinalIgnoreCase))) continue;
                 known ??= KnownNames();
@@ -111,9 +111,9 @@ namespace Rql.Execution
             }
             foreach (var site in _x.Sites)
             {
-                if (site.WriteOnly && site.Hits == 0 && !site.Guarded && _x.Diagnostics.FirstOrDefault(d => d.Code == "writeonly-member" && Equals(d.At, site.Span)) is Diagnostic refused)
-                    _writeOnlyReads.Add(refused);
-                if (site.Hits > 0 || site.Misses == 0 || site.WriteOnly || !reported.Add(site.Name)) continue;
+                if (site.Refused != null && site.Hits == 0 && !site.Guarded && _writeOnlyReads.All(d => d.Message != site.Refused.Detail))
+                    _writeOnlyReads.Add(new Diagnostic(DiagnosticSeverity.Warning, site.Refused.Code, site.Refused.Detail!, site.Span));
+                if (site.Hits > 0 || site.Misses == 0 || site.Refused != null || !reported.Add(site.Name)) continue;
                 if (site.RowColumns != null && site.MissTypes.Count == 0)
                 {
                     result.Diagnostics.Add(new Diagnostic(DiagnosticSeverity.Warning, "unknown-member",
@@ -1175,7 +1175,7 @@ namespace Rql.Execution
         private bool Equals(object? a, object? b, int depth)
         {
             if (a == null || b == null) return a == null && b == null;
-            if (V.TryNumber(a, out var da) && V.TryNumber(b, out var db)) return da.Equals(db) && (V.CompareExact(a, b) ?? 0) == 0; // NaN groups with NaN
+            if (V.TryNumber(a, out var da) && V.TryNumber(b, out var db)) return da.Equals(db) && V.ExactOrder(a, b, da) == 0; // NaN groups with NaN
             if (a is Enum && b is Enum) return a.Equals(b);
             if (V.IsString(a) && V.IsString(b)) return V.AsString(a) == V.AsString(b);
             if (a is bool ba && b is bool bb) return ba == bb;
