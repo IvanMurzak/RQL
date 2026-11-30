@@ -23,7 +23,7 @@
       "properties": {
         "name": { "type": "string" },
         "base": { "type": "string" },
-        "kind": { "enum": ["object", "struct", "enum"] },
+        "kind": { "enum": ["object", "struct", "enum", "scalar"] },
         "description": { "type": "string", "description": "host/adapter description, e.g. how to write literals of the type (spec §13)" },
         "literal": { "description": "JSON Schema of the literals the type accepts (adapter-provided, spec §13)" },
         "constructors": { "type": "array", "items": { "type": "string" }, "description": "signatures of the constructors an object literal binds by parameter name (spec §4.5); only for types not built by assigning members alone, when mutations are enabled" },

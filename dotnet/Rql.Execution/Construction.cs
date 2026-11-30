@@ -190,7 +190,7 @@ namespace Rql.Execution
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { return; }
             var found = new List<ConstructorCandidate>();
-            foreach (var c in constructors.OrderBy(c => c.MetadataToken))
+            foreach (var c in TypeModel.InDeclarationOrder(constructors))
             {
                 try
                 {

@@ -52,6 +52,14 @@ crashed, lost their value or ran code nobody asked for.
    decide where nothing else fits, so an overload or constructor that takes the text keeps it.
 10. **The schema lists constructor parameter types** only for types a literal builds through a constructor
     (`BuiltByConstructor`), as `describe` and `LiteralShapes` do.
+11. **Text scalars** (dates, times, ids, URIs, versions) have one text, used in cells, map keys and concatenation and accepted
+   where one is written; `describe` shows kind `scalar` with the accepted literal. `Version`, `DateOnly` and `TimeOnly` were
+   objects / structs with members before; like `DateTime` they have none now.
+12. **Mutual references do not multiply**: presented objects are cut at themselves and at 2 000 per item, and schemas do not
+   follow generic types nested deeper than 6 (`class N<T> { N<(T, T)> Next; }` reaches types whose names double per step).
+13. **No metadata tokens needed**: NativeAOT has none and throws, so members and constructors then keep the order reflection
+   lists them in. A published NativeAOT program was run: present, literals (constructors included), set, schema, in both
+   accessor modes.
 
 ## The Mono crash
 

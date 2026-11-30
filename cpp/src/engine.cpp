@@ -654,7 +654,7 @@ Json Engine::describe_type_impl(const TypeDescriptor& t) const {
     Json o = Json::object();
     o.set("name", t.name);
     if (t.base) o.set("base", t.base->name);
-    o.set("kind", t.kind == TypeKind::Enum ? "enum" : t.kind == TypeKind::Struct ? "struct" : "object");
+    o.set("kind", t.kind == TypeKind::Enum ? "enum" : t.kind == TypeKind::Struct ? "struct" : t.kind == TypeKind::Scalar ? "scalar" : "object");
     if (!tv.description().empty()) o.set("description", tv.description());
     if (const Json* literal = tv.literal_schema()) o.set("literal", *literal);
     if (t.kind == TypeKind::Enum) {

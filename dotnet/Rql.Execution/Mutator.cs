@@ -987,6 +987,13 @@ namespace Rql.Execution
                     if (!TryInstantiate(concreteMap, out var mapObj, out why)) return false;
                     map = (IDictionary)mapObj;
                 }
+                if (kernel.ConversionsOff && literal.Count > 0 && (V.TextExample(keyType) != null || V.IsWideNumber(keyType)))
+                {
+                    kernel.ConversionSkipped = true;
+                    why = $"invalid key '{literal.Keys.First()}' for {TypeModel.FriendlyName(target)}";
+                    depth = 1;
+                    return false;
+                }
                 foreach (var kv in literal)
                 {
                     if (!Compiler.TryCoerceKey(kv.Key, keyType, out var key, kernel.Types) || key == null) { why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}"; depth = 1; return false; }

@@ -432,9 +432,12 @@ namespace Rql.Execution
         private static readonly HashSet<Type> ScalarTypes = new HashSet<Type>
         {
             typeof(string), typeof(char), typeof(bool), typeof(decimal), typeof(DateTime), typeof(DateTimeOffset),
-            typeof(TimeSpan), typeof(Guid), typeof(Uri), typeof(System.Numerics.BigInteger),
+            typeof(TimeSpan), typeof(Guid), typeof(Uri), typeof(Version), typeof(System.Numerics.BigInteger),
 #if NET7_0_OR_GREATER
             typeof(Half), typeof(Int128), typeof(UInt128),
+#endif
+#if NET6_0_OR_GREATER
+            typeof(DateOnly), typeof(TimeOnly),
 #endif
         };
 
@@ -601,8 +604,8 @@ namespace Rql.Execution
                 // A level whose signatures do not load (a missing assembly) has no members; the others keep theirs.
                 try { (fields, properties) = (decl.GetFields(flags), decl.GetProperties(flags)); }
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { continue; }
-                foreach (var f in fields.OrderBy(f => f.MetadataToken)) Put(f, null);
-                foreach (var p in properties.OrderBy(p => p.MetadataToken))
+                foreach (var f in InDeclarationOrder(fields)) Put(f, null);
+                foreach (var p in InDeclarationOrder(properties))
                     if (IsProperty(p)) Put(p, byName.TryGetValue(p.Name, out var b) ? Other(b, p) : null);
             }
             return names.Select(n => byName[n]).Where(m => IsValueMember(m.member)).ToList();
@@ -612,6 +615,15 @@ namespace Rql.Execution
                 if (!byName.ContainsKey(m.Name)) names.Add(m.Name);
                 byName[m.Name] = (m, overridden);
             }
+        }
+
+        /// <summary>
+        /// Members in declaration order; a runtime without metadata tokens (NativeAOT throws for them) keeps the order it lists them in.
+        /// </summary>
+        internal static IReadOnlyList<T> InDeclarationOrder<T>(IReadOnlyList<T> members) where T : MemberInfo
+        {
+            try { return members.OrderBy(m => m.MetadataToken).ToArray(); }
+            catch (Exception ex) when (ex is InvalidOperationException || ex is NotSupportedException || ex is NotImplementedException) { return members; }
         }
 
         private static bool IsProperty(PropertyInfo p) => (HasPublicGetter(p) || HasPublicSetter(p)) && p.GetIndexParameters().Length == 0;
@@ -744,7 +756,7 @@ namespace Rql.Execution
             var seen = new HashSet<string>(members.Select(m => m.Name), StringComparer.Ordinal);
             int order = members.Count == 0 ? 0 : members.Max(m => m.Order) + 1;
             foreach (var decl in Chain(t))
-                foreach (var f in decl.GetFields(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly).OrderBy(f => f.MetadataToken))
+                foreach (var f in InDeclarationOrder(decl.GetFields(BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly)))
                     // Compiler-generated backing fields ("<Name>k__BackingField") are no value members.
                     if (IsValueMember(f) && include(f) && seen.Add(f.Name)) members.Add(Accessor(f, order++));
         }

@@ -403,6 +403,7 @@ namespace Rql.Execution
             }
             if (key is string s)
             {
+                if (V.TextExample(keyType) != null) return V.TryText(s, keyType, out result);
                 if (keyType.IsEnum)
                     return EnumNames.Resolve(keyType, s, model.AliasesOf(keyType), out result, out _) == EnumNames.Outcome.Found;
                 if (V.IsNumericType(keyType) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var dv))
@@ -654,11 +655,11 @@ namespace Rql.Execution
             var ta = a.GetType();
             bool la = V.IsList(a), lb = V.IsList(b);
             if (la && lb) return ListEqual(model, kernel, a, b, depth);
+            if (ta == b.GetType() && TypeModel.IsScalarType(ta)) return a.Equals(b); // also classes: Uri, Version
             if (ta.IsValueType || b.GetType().IsValueType)
             {
-                // DateTime / Guid etc: same-type equality; structs of one type member by member (spec §4.1).
+                // Structs of one type compare member by member (spec §4.1).
                 if (ta != b.GetType()) return null;
-                if (TypeModel.IsScalarType(ta)) return a.Equals(b);
                 var info = model?.Info(ta);
                 return info != null && info.IsStruct ? StructEqual(model!, kernel, info, a, b, depth) : null;
             }
@@ -1106,6 +1107,7 @@ namespace Rql.Execution
             bool b => b ? "true" : "false",
             _ when V.Exact(v) is BigInteger exact => exact.ToString(CultureInfo.InvariantCulture),
             _ when V.TryNumber(v, out var d) => V.FormatNumber(d),
+            _ when V.ScalarText(v) is string text => text,
             _ => Convert.ToString(v, CultureInfo.InvariantCulture) ?? "",
         };
 

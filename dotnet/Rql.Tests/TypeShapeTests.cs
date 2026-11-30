@@ -207,6 +207,27 @@ namespace Rql.Tests
             Assert.Equal(5, d.Getter(a));
         }
 
+        /// <summary>A member of a runtime without metadata tokens (NativeAOT).</summary>
+        private sealed class Tokenless : MemberInfo
+        {
+            public Tokenless(string name) { Name = name; }
+            public override string Name { get; }
+            public override int MetadataToken => throw new InvalidOperationException("There is no metadata token available for the given member.");
+            public override Type? DeclaringType => null;
+            public override Type? ReflectedType => null;
+            public override MemberTypes MemberType => MemberTypes.Custom;
+            public override object[] GetCustomAttributes(bool inherit) => Array.Empty<object>();
+            public override object[] GetCustomAttributes(Type attributeType, bool inherit) => Array.Empty<object>();
+            public override bool IsDefined(Type attributeType, bool inherit) => false;
+        }
+
+        [Fact]
+        public void DeclarationOrderNeedsNoMetadataTokens()
+        {
+            Assert.Equal("b a", string.Join(" ", TypeModel.InDeclarationOrder(new MemberInfo[] { new Tokenless("b"), new Tokenless("a") }).Select(m => m.Name)));
+            Assert.Equal("V Shadowed HalfGet HalfSet Gone Wide", string.Join(" ", TypeModel.InDeclarationOrder(typeof(Base).GetProperties().Cast<MemberInfo>().Reverse().ToArray()).Select(m => m.Name)));
+        }
+
         /// <summary>
         /// Enumerating types (schemas, hosts that walk every type of an engine) runs neither a getter nor the expression compiler,
         /// whatever the type: on Mono compiling some getters of internal engine types has crashed the process.

@@ -171,4 +171,6 @@
   hidden name, an override of one accessor keeps the other, by-reference members are gone, base-library getters with effects
   and reflection objects are explicit-only (§3, §6). Multi-dimensional arrays are lists of rows, dates / time spans / ids / URIs
   are written as the text they are shown as, integers beyond 2^53 are exact (§1.1, §8, §12; .NET) — **behaviour change**: the
-  last were rounded to a double without a word.
+  last were rounded to a double without a word. Text scalars gain `DateOnly`, `TimeOnly` and `Version` — **behaviour change**: these had
+  members, which are gone, and read as objects — and one text everywhere (map keys and concatenation used the culture's
+  date form); scalar types describe as kind `scalar` (was `object`), with their literal in .NET.

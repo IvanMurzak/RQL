@@ -439,7 +439,7 @@ assigned like any member.
 | `sum/min/max/avg e` | terminal aggregate, same rules as the collection methods (`sum` of nothing → `0`). |
 | `group-by e` | replaces the stream by rows `{key, count}` (members `key`, `count`) in order of first appearance of the key; `null`/`missing` keys form one `null` group. Can be followed by `sort count desc`, `where count > 1`, etc. **Group items**: every group row also has the member `items`, the list of the group's items in stream order, so per-group aggregates are collection methods (§4.3): `group-by Category \| select key, count, avg = items.avg(Weight)`, `items.sum(Mass)`, `items.count(Enabled)`, `items.first().Name`. `items` is not a column (not encoded with the row); a key column named `items` takes precedence. Runtimes MAY keep the items only when the plan reads a member named `items`. A member missing on group rows gets a hint that shows `items.avg(…)` with the rows' own key columns (`group-by mat=(…) | select key` → `select mat, count, avg = items.avg(…)`; a missing key column is never offered as the member to aggregate). |
 | `group-by [n=]e, [n=]e ...` | several keys, or a named key: one row per distinct **combination** of key values, in order of first appearance, with one column per key — named like `select` columns (alias, or the key's source text: `group-by Folder, $type` → columns `Folder`, `$type`, `count`) — then `count`. Key values compare like `distinct` (lists by their elements: `group-by Tags` merges equal tag lists); `null`/`missing` values group as `null` per column. Keys are separated by commas or whitespace like `select` fields; computed keys need parentheses (`group-by Kind, big=(Mass > 10)`). Column names must be distinct (case-insensitive) and none may be `count` (`syntax-error` / `invalid-plan`). A single key without a name keeps the `{key, count}` form above. |
-| `describe` | terminal: schema of the distinct runtime types of the items (members, kinds, writability). |
+| `describe` | terminal: schema of the distinct runtime types of the items (members, kinds, writability). A scalar type has kind `scalar`, no members and, in .NET, as `literal` the JSON Schema of the literals it takes, text scalars (§8) with an example. |
 | `set p = e, ...` | mutation (§8). |
 | `call m(args)` | mutation: invoke an allowlisted method on each item (§8); a call of read-only methods may be followed by read stages over its rows (§8 "Reading call results"). |
 | `call q.m(args)` | mutation: invoke the method `m` of the one object the source expression `q` yields, once per item (source-qualified call, §8). |
@@ -502,7 +502,9 @@ marker says so: `"…+?"`, `"…": "+?"`, `"<Type>[?]"`. A collection whose enum
 and then `{"$error": "getter-threw"}` (in a map under the key `"…"`), or that error alone when there is none. One encoded
 item or cell writes out at most 100 000 collections, structs and objects (nested lists of fresh lists multiply per level); the rest
 of it is `"…"`. A value of the runtime's reflection (a type, method, assembly) encodes as its name and its members are
-explicit-only (§13): through it everything loaded is reachable. Integers encode exactly (§12).
+explicit-only (§13): through it everything loaded is reachable. Where a host presents a value with plain objects written out
+several levels deep (.NET `RqlEngine.Present`), an object inside itself, and every object after the first 2 000 of one item,
+is a summary, so objects that refer to each other do not multiply. Integers encode exactly (§12).
 Numbers: integral values without fraction; floats in shortest round-trip form of the *runtime's
 own precision* (a C# `float` 0.1f encodes as `0.1`, not `0.10000000149`; `(float)Math.PI / 2` as `1.5707964`, the
 shortest of the 9-digit forms, not `1.57079637`). Non-finite numbers encode as the strings `"NaN"`, `"Infinity"` and
@@ -579,9 +581,10 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   (number→integral only if integral and in range, number→floating-point only if the result is finite or the number was not; string→enum by enum name resolution, below; null only for nullable /
   reference types; a list → list/array type, element by element with the element coercion and validation of a list
   literal: list literals, computed lists and any other list value (a host array or collection, another member's list;
-  never a string, a map or an enumerable object, §1.1; a value that is no list is never filled from one); text → date, time span, id or URI in the form
-  it is encoded (.NET `DateTime` / `DateTimeOffset` in ISO 8601 only, the latter with its offset, `TimeSpan` as
-  `[d.]hh:mm:ss[.fffffff]`, `Guid`, `Uri`), and an integer's digits → an integer type wider than 64 bits; object literal → map / constructed object, §4.5), then write. Writing through value types
+  never a string, a map or an enumerable object, §1.1; a value that is no list is never filled from one); text → a **text scalar** in the form
+  it is encoded (.NET: `DateTime` / `DateTimeOffset` in ISO 8601 only, the latter with its offset, `DateOnly` as `yyyy-MM-dd`,
+  `TimeOnly` as `HH:mm[:ss[.fffffff]]`, `TimeSpan` as `[d.]hh:mm:ss[.fffffff]`, `Guid`, `Uri`, `Version`; also as map keys
+  and in text), and an integer's digits → an integer type wider than 64 bits; object literal → map / constructed object, §4.5), then write. Writing through value types
   (`Transform.Position.x = 1`) MUST write back the modified copy to every enclosing value-type
   member up to the first reference object. Target member must be writable and allowed by
   policy (`readonly-member`, `permission-denied`). An indexed target (`set Tags[1] = "x"`) replaces an existing
@@ -619,7 +622,7 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
      binding by name; a literal next to other arguments is never bound by name.
 
   Both steps first run without constructors that bind arguments (§4.5 "Constructors") and without the conversions of text to
-  dates, time spans, ids and URIs and to numbers wider than 64 bits; when no overload fits and a value needed one of them,
+  text scalars (map keys too) and to numbers wider than 64 bits; when no overload fits and a value needed one of them,
   they run again with them. The same order decides between equal constructors (§4.5).
 
   Validators, batch validation, the before-write hook, receipts (`method` is the chosen overload's signature) and

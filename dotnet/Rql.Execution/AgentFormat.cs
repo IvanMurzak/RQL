@@ -294,6 +294,15 @@ namespace Rql.Execution
                 sb.Append("enum ").Append(name).Append(": ").Append(string.Join(" ", ((JsonArray)t["values"]!).Select(v => v!.GetValue<string>()))).Append('\n');
                 return;
             }
+            if (kind == "scalar")
+            {
+                sb.Append("scalar ").Append(name);
+                if (t["literal"] is JsonObject literal && literal["type"] is JsonValue lt && lt.TryGetValue<string>(out var type))
+                    sb.Append(": ").Append(type == "string" ? "text" : type).Append(literal["examples"] is JsonArray ex && ex.Count > 0 ? ", e.g. " + Quote(ex[0]!.GetValue<string>()) : "");
+                if (t.TryGetPropertyValue("description", out var sd) && sd != null) sb.Append(" — ").Append(sd.GetValue<string>());
+                sb.Append('\n');
+                return;
+            }
             sb.Append(kind == "struct" ? "struct " : "").Append(name);
             if (t.TryGetPropertyValue("base", out var b) && b != null) sb.Append(" : ").Append(b.GetValue<string>());
             sb.Append(" {");

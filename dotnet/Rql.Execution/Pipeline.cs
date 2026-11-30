@@ -1208,7 +1208,7 @@ namespace Rql.Execution
                 var info = _model.Info(a.GetType());
                 return info.IsStruct ? StructEquals(info, a, b, depth) : a.Equals(b);
             }
-            return ReferenceEquals(a, b);
+            return ReferenceEquals(a, b) || (a.GetType() == b.GetType() && TypeModel.IsScalarType(a.GetType()) && a.Equals(b)); // Uri, Version
         }
 
         /// <summary>Struct levels a key looks into: the struct and two nested levels (spec §5 "Struct keys"), like encoding.</summary>
@@ -1305,7 +1305,7 @@ namespace Rql.Execution
                 finally { _structDepth--; }
                 return h;
             }
-            return System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
+            return TypeModel.IsScalarType(o.GetType()) ? o.GetHashCode() : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
         }
     }
 

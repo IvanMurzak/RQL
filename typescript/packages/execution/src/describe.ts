@@ -20,7 +20,7 @@ export function describeRun(x: Exec, values: Iterable<unknown>): QueryResult {
 export function typeDescriptor(model: TypeModel, info: TypeInfo, showWritable: boolean, sample?: unknown): JsonObject {
   const o: JsonObject = { name: info.shortName };
   if (info.base !== undefined) o.base = info.base.shortName;
-  o.kind = info.kind === 'enum' ? 'enum' : info.kind === 'struct' ? 'struct' : 'object';
+  o.kind = info.kind === 'enum' ? 'enum' : info.kind === 'struct' || info.kind === 'scalar' ? info.kind : 'object';
   if (info.description !== undefined) o.description = info.description;
   if (info.literalSchema !== undefined) o.literal = JSON.parse(JSON.stringify(info.literalSchema)) as JsonValue;
   if (info.enumType !== undefined) {

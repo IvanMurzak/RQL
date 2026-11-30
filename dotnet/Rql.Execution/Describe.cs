@@ -26,6 +26,7 @@ namespace Rql.Execution
 
         public static JsonObject TypeDescriptor(RqlEngine engine, Type t)
         {
+            t = Nullable.GetUnderlyingType(t) ?? t;
             var model = engine.Types;
             bool showWritable = engine.Mutations.Enabled;
             var info = model.Info(t);
@@ -37,10 +38,12 @@ namespace Rql.Execution
             {
                 TypeKind.Enum => "enum",
                 TypeKind.Struct => "struct",
+                TypeKind.Scalar => "scalar",
                 _ => "object",
             };
             if (info.Description != null) o["description"] = info.Description;
             if (info.LiteralSchema != null) o["literal"] = info.LiteralSchema.DeepClone();
+            else if (info.Kind == TypeKind.Scalar && ScalarLiteral(t) is JsonObject literal) o["literal"] = literal;
             if (info.Kind == TypeKind.Enum)
             {
                 o["values"] = new JsonArray(Enum.GetNames(t).Select(n => (JsonNode)JsonValue.Create(n)!).ToArray());
@@ -67,6 +70,34 @@ namespace Rql.Execution
             return o;
         }
 
+        /// <summary>The JSON Schema of the literals a scalar type takes (spec §8); null for one that takes none (native integers).</summary>
+        private static JsonObject? ScalarLiteral(Type t)
+        {
+            if (V.TextExample(t) is string example) return new JsonObject { ["type"] = "string", ["examples"] = new JsonArray(JsonValue.Create(example)) };
+            if (t == typeof(string)) return new JsonObject { ["type"] = "string" };
+            if (t == typeof(char)) return new JsonObject { ["type"] = "string", ["minLength"] = 1, ["maxLength"] = 1 };
+            if (t == typeof(bool)) return new JsonObject { ["type"] = "boolean" };
+            if (!V.IsNumericType(t) && !V.IsWideNumber(t)) return null;
+            var code = Type.GetTypeCode(t);
+            bool fraction = code == TypeCode.Single || code == TypeCode.Double || code == TypeCode.Decimal || V.IsHalf(t);
+            return new JsonObject { ["type"] = fraction ? "number" : "integer" };
+        }
+
+        /// <summary>
+        /// A generic type nested deeper than this is not followed: <c>class N&lt;T&gt; { N&lt;(T, T)&gt; Next; }</c> reaches ever larger
+        /// types, whose names double per step.
+        /// </summary>
+        private const int MaxGenericDepth = 6;
+
+        private static bool TooDeep(Type t, int depth = 0)
+        {
+            if (depth > MaxGenericDepth) return true;
+            if (t.HasElementType) return TooDeep(t.GetElementType()!, depth);
+            if (!t.IsGenericType) return false;
+            foreach (var a in t.GetGenericArguments()) if (TooDeep(a, depth + 1)) return true;
+            return false;
+        }
+
         /// <summary>
         /// All types statically reachable from the given roots through member types, element types and
         /// concrete subclasses defined in the same assembly (polymorphic collections); and the parameters of the constructors
@@ -81,7 +112,7 @@ namespace Rql.Execution
             {
                 var t = queue.Dequeue();
                 t = Nullable.GetUnderlyingType(t) ?? t;
-                if (!seen.Add(t)) continue;
+                if (!seen.Add(t) || TooDeep(t)) continue;
                 var info = model.Info(t);
                 if (info.Kind == TypeKind.List || info.Kind == TypeKind.Map)
                 {

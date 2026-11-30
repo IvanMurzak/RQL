@@ -274,3 +274,9 @@ test('undeclared objects: a setter without a getter is write-only', () => {
   assert.deepEqual(run(e, 's | select target').rows, [[{ $error: 'writeonly-member' }]]);
   assert.equal(run(e, 's | set target = 3').ok, true);
 });
+
+test('scalars are described as scalars', () => {
+  const e = new RqlEngine();
+  e.addSource('v', () => [1, 'x', new Date(0)]);
+  assert.deepEqual(run(e, 'v | describe').types?.map((d) => (d as { kind: string }).kind), ['scalar', 'scalar', 'scalar']);
+});

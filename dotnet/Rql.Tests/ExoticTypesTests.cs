@@ -66,6 +66,8 @@ namespace Rql.Tests
             ("DateTime", () => new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc), "\"2020-01-02T03:04:05.0000000Z\""),
             ("DateTimeOffset", () => new DateTimeOffset(2020, 1, 2, 3, 4, 5, TimeSpan.FromHours(2)), "\"2020-01-02T03:04:05.0000000+02:00\""),
             ("TimeSpan", () => TimeSpan.FromSeconds(61), "\"00:01:01\""), ("Guid", () => Guid.Empty, "\"00000000-0000-0000-0000-000000000000\""), ("Uri", () => new Uri("http://a/b"), "\"http://a/b\""),
+            ("Version", () => new Version(1, 2, 3), "\"1.2.3\""), ("DateOnly", () => new DateOnly(2020, 1, 2), "\"2020-01-02\""), ("TimeOnly", () => new TimeOnly(3, 4, 5), "\"03:04:05.0000000\""),
+            ("relative Uri", () => new Uri("a b/c", UriKind.Relative), "\"a b/c\""), ("scalar keys", () => new Dictionary<DateOnly, int> { [new DateOnly(2020, 1, 2)] = 3 }, "{\"2020-01-02\":3}"),
             ("BigInteger", () => BigInteger.Pow(10, 30), "1" + new string('0', 30)), ("small BigInteger", () => new BigInteger(5), "5"),
             ("Half", () => (Half)1.5, "1.5"), ("Half NaN", () => Half.NaN, "\"NaN\""), ("Int128", () => Int128.MaxValue, Int128.MaxValue.ToString()), ("UInt128", () => UInt128.MaxValue, UInt128.MaxValue.ToString()),
             ("long", () => long.MinValue, "-9223372036854775808"), ("ulong", () => ulong.MaxValue, "18446744073709551615"), ("long past 2^53", () => 9007199254740993L, "9007199254740993"),
@@ -128,6 +130,9 @@ namespace Rql.Tests
             (typeof(DateTime), "\"2020-01-02T03:04:05Z\"", "\"2020-01-02T03:04:05.0000000Z\""), (typeof(DateTime), "\"2020-01-02T03:04:05.5\"", "\"2020-01-02T03:04:05.5000000\""), (typeof(DateTime), "\"2020-01-02\"", "\"2020-01-02T00:00:00.0000000\""), (typeof(DateTime), "\"01/02/2020\"", "!expected DateTime as text, e.g. "), (typeof(DateTime?), "null", "null"),
             (typeof(DateTimeOffset), "\"2020-01-02T03:04:05+02:00\"", "\"2020-01-02T03:04:05.0000000+02:00\""), (typeof(DateTimeOffset), "\"2020-01-02T03:04:05Z\"", "\"2020-01-02T03:04:05.0000000+00:00\""), (typeof(DateTimeOffset), "\"2020-01-02T03:04:05\"", "!expected DateTimeOffset"),
             (typeof(TimeSpan), "\"1.00:01:01.5\"", "\"1.00:01:01.5000000\""), (typeof(TimeSpan), "61", "!expected TimeSpan"), (typeof(TimeSpan), "\"30\"", "!expected TimeSpan as text"), (typeof(Guid), "\"00000000-0000-0000-0000-000000000001\"", "\"00000000-0000-0000-0000-000000000001\""), (typeof(Guid), "\"x\"", "!expected Guid"), (typeof(Uri), "\"http://a/b\"", "\"http://a/b\""), (typeof(Uri), "\"\"", "!expected Uri"),
+            (typeof(Version), "\"1.2.3\"", "\"1.2.3\""), (typeof(Version), "\"1\"", "!expected Version as text, e.g. \"1.2.3\""), (typeof(Version), "1.2", "!expected Version"), (typeof(DateOnly), "\"2020-01-02\"", "\"2020-01-02\""), (typeof(DateOnly), "\"01/02/2020\"", "!expected DateOnly"), (typeof(DateOnly?), "null", "null"),
+            (typeof(TimeOnly), "\"03:04\"", "\"03:04:00.0000000\""), (typeof(TimeOnly), "\"3 pm\"", "!expected TimeOnly"), (typeof(Guid[]), "[\"00000000-0000-0000-0000-000000000001\"]", "[\"00000000-0000-0000-0000-000000000001\"]"),
+            (typeof(Dictionary<Guid, int>), "{\"00000000-0000-0000-0000-000000000001\": 2}", "{\"00000000-0000-0000-0000-000000000001\":2}"), (typeof(Dictionary<Guid, int>), "{x: 2}", "!invalid key 'x'"),
             (typeof(int[,]), "[[1, 2], [3, 4]]", "[[1,2],[3,4]]"), (typeof(int[,]), "[[1], [2, 3]]", "!the rows differ in length"), (typeof(int[,]), "[1]", "![0]: expected int[]"), (typeof(int[,]), "[]", "[]"), (typeof(int[,,]), "[[[1], [2]]]", "[[[1],[2]]]"), (typeof(int[][]), "[[1], [2, 3]]", "[[1],[2,3]]"),
             (typeof(HashSet<int>), "[1, 1]", "[1]"), (typeof(IReadOnlyList<int>), "[1]", "[1]"), (typeof(Collection<int>), "[1]", "[1]"), (typeof(Queue<int>), "[1]", "!collection has no Add"), (typeof(ISet<int>), "[1]", "!unsupported collection type"), (typeof(ImmutableArray<int>), "[1]", "!adding to ImmutableArray<int> failed"), (typeof(ImmutableList<int>), "[1]", "!cannot construct ImmutableList<int>"),
             (typeof(ReadOnlyCollection<int>), "[1]", "!cannot construct"), (typeof(ArraySegment<int>), "[1]", "!collection has no Add"), (typeof(Memory<int>), "[1]", "!expected Memory"), (typeof(ConcurrentBag<int>), "[1]", "[1]"), (typeof(List<List<List<List<int>>>>), "[[[[1]]]]", "[[[[1]]]]"),
@@ -244,6 +249,8 @@ namespace Rql.Tests
             [RqlCallable] public void Uri(Uri u) => Called = "Uri";
             [RqlCallable] public void F(Uri u) => Called = "Uri";
             [RqlCallable] public void F(string s) => Called = "string";
+            [RqlCallable] public void K(Dictionary<Guid, int> m) => Called = "Guid keys";
+            [RqlCallable] public void K(Dictionary<string, int> m) => Called = "string keys";
             [RqlCallable] public void G(BigInteger b) => Called = "BigInteger";
             [RqlCallable] public void G(int i) => Called = "int";
         }
@@ -275,7 +282,7 @@ namespace Rql.Tests
             e.AddSource("t", () => t);
             e.AddSource("o", () => of);
             e.AddFunction("x.nodes", _ => new List<Node> { new Node(), new Node() });
-            foreach (var (call, called) in new[] { ("F(\"abc\")", "string"), ("G(5)", "int"), ("G(9007199254740993)", "BigInteger"), ("Uri(\"a\")", "Uri") })
+            foreach (var (call, called) in new[] { ("F(\"abc\")", "string"), ("G(5)", "int"), ("G(9007199254740993)", "BigInteger"), ("Uri(\"a\")", "Uri"), ("K({\"00000000-0000-0000-0000-000000000001\": 1})", "string keys") })
             {
                 var r = e.Execute("t | call " + call, options: new QueryOptions { AllowMutation = true });
                 Assert.True(r.Ok, r.Diagnostics.FirstOrDefault()?.Message);
@@ -302,6 +309,95 @@ namespace Rql.Tests
             Assert.True(Set("g | set V = [[7]]").Ok);
             Assert.Equal(7, grid.V[0, 0]);
             Assert.Equal("int[,]", TypeModel.FriendlyName(typeof(int[,])));
+        }
+
+        // Scalars are described as what they take, not as objects without members.
+        [Theory]
+        [InlineData(typeof(Guid), "scalar Guid: text, e.g. \"00000000-0000-0000-0000-000000000000\"")]
+        [InlineData(typeof(Guid?), "scalar Guid: text, e.g. \"00000000-0000-0000-0000-000000000000\"")]
+        [InlineData(typeof(DateTime), "scalar DateTime: text, e.g. \"2026-01-31T12:30:00Z\"")]
+        [InlineData(typeof(DateTimeOffset), "scalar DateTimeOffset: text, e.g. \"2026-01-31T12:30:00+02:00\"")]
+        [InlineData(typeof(TimeSpan), "scalar TimeSpan: text, e.g. \"1.02:30:00\"")]
+        [InlineData(typeof(Uri), "scalar Uri: text, e.g. \"https://example.com/\"")]
+        [InlineData(typeof(Version), "scalar Version: text, e.g. \"1.2.3\"")]
+        [InlineData(typeof(DateOnly), "scalar DateOnly: text, e.g. \"2026-01-31\"")]
+        [InlineData(typeof(TimeOnly), "scalar TimeOnly: text, e.g. \"12:30:00\"")]
+        [InlineData(typeof(string), "scalar String: text")]
+        [InlineData(typeof(char), "scalar Char: text")]
+        [InlineData(typeof(bool), "scalar Boolean: boolean")]
+        [InlineData(typeof(int), "scalar Int32: integer")]
+        [InlineData(typeof(BigInteger), "scalar BigInteger: integer")]
+        [InlineData(typeof(Half), "scalar Half: number")]
+        [InlineData(typeof(double?), "scalar Double: number")]
+        [InlineData(typeof(IntPtr), "scalar IntPtr")]
+        [InlineData(typeof(Bits?), "enum Bits: None A B")]
+        public void ScalarsAreDescribed(Type type, string schema)
+        {
+            var e = new RqlEngine();
+            Assert.Equal(schema, AgentFormat.TypeSchema(e, type));
+            // The example is a value of the type, and what it is shown as is one again.
+            if (schema.IndexOf("e.g. ", StringComparison.Ordinal) is int at && at < 0) return;
+            Assert.True(e.TryEvaluateValue(schema.Substring(at + 5), type, out var v, out var error), error);
+            Assert.True(e.TryEvaluateValue(Json(e.Present(v).Value), type, out var again, out error), error);
+            Assert.Equal(v, again);
+        }
+
+        // The same text wherever a scalar becomes text: cells, map keys (read and written), concatenation; values compare by value.
+        [Fact]
+        public void ScalarTextIsOne()
+        {
+            var id = Guid.Parse("00000000-0000-0000-0000-000000000001");
+            var day = new DateTime(2020, 1, 2, 0, 0, 0, DateTimeKind.Utc);
+            var of = new Of<Dictionary<Guid, int>> { V = new Dictionary<Guid, int> { [id] = 3 } };
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            e.AddSource("o", () => of);
+            e.AddSource("d", () => new Box { V = day });
+            e.AddSource("u", () => new[] { new Box { V = new Uri("http://a/b") }, new Box { V = new Uri("http://a/b") }, new Box { V = new Version(1, 2) }, new Box { V = new Version(1, 2) } });
+            Assert.Equal("3", Json(e.Execute($"o | select V[\"{id}\"]").Rows![0][0]));
+            Assert.True(e.Execute($"o | set V[\"{id}\"] = 4", options: new QueryOptions { AllowMutation = true }).Ok);
+            Assert.Equal(4, of.V[id]);
+            Assert.Equal("\"at 2020-01-02T00:00:00.0000000Z\"", Json(e.Execute("d | select r = (\"at \" + V)").Rows![0][0]));
+            Assert.Equal(2, e.Execute("u | distinct V").Total);
+            Assert.True(e.Types.ReadKernel.Equal(new Version(1, 2), new Version(1, 2)));
+            Assert.Equal(-1, e.Types.ReadKernel.Compare(new Version(1, 2), new Version(1, 10)));
+        }
+
+        public class Left { public Right A = null!, B = null!, C = null!, D = null!, E = null!, F = null!, G = null!, H = null!; public int N = 1; }
+        public class Right { public Left A = null!, B = null!, C = null!, D = null!, E = null!, F = null!, G = null!, H = null!; public Right Fresh => new Right { A = A }; }
+        public class Growing<T> { public Growing<(T, T)>? Next { get; set; } public T V { get; set; } = default!; }
+
+        // Objects and types that refer to each other cost what there is of them, not what the paths through them multiply to.
+        [Fact]
+        public void MutualReferencesDoNotMultiply()
+        {
+            Left Mutual(int levels)
+            {
+                var l = new Left();
+                var r = new Right();
+                foreach (var f in typeof(Left).GetFields().Where(f => f.FieldType == typeof(Right))) f.SetValue(l, r);
+                // Fresh children: nothing is shared, so identity alone would not stop it.
+                foreach (var f in typeof(Right).GetFields()) f.SetValue(r, levels == 0 ? l : Mutual(levels - 1));
+                return l;
+            }
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            foreach (var expand in new[] { 3, 12 })
+                foreach (var value in new[] { Mutual(0), Mutual(3) })
+                {
+                    var text = InTime(() => Json(e.Present(value, expand).Items![0]));
+                    Assert.True(text.Length < 500_000, $"{expand}: {text.Length}");
+                }
+            var self = new Self();
+            self.Me = self;
+            Assert.StartsWith("{\"Me\":{\"$ref\":\"Self@", Json(e.Present(self).Items![0]));
+            e.AddSource("l", () => new Left());
+            e.AddSource("g", () => new Growing<int>());
+            var schema = InTime(() => AgentFormat.Schema(e));
+            Assert.True(schema.Length < 200_000, schema.Length.ToString());
+            Assert.Contains("Left {", schema);
+            Assert.Contains("Right {", schema);
+            Assert.True(InTime(() => e.Execute("g | where Nxet == 1 | describe")).Ok);
         }
 
         [Fact]

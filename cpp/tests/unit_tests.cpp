@@ -3092,6 +3092,9 @@ void write_only_tests() {
         check(r.ok && g2.Level == 9 && g2.code == "c", "override: the setter belongs to the overridden member");
         check(r2.descriptor<Gate>()->find("Code")->description == "text", "override: modifiers too");
     }
+    auto scalars = run(e, R"J({"rql":"0.1","source":{"list":[{"lit":1},{"lit":"x"}]},"stages":[{"op":"describe"}]})J");
+    const std::string dump = scalars.types ? scalars.types->dump() : "";
+    check(scalars.ok && dump.find(R"J("kind":"scalar")J") != std::string::npos && dump.find(R"J("kind":"object")J") == std::string::npos, "describe: scalars");
     // Fresh lists in fresh lists: one cell is bounded.
     {
         e.add_function("t.nest", [](const std::vector<rql::Value>&) { return rql::Value::list(std::make_shared<NestedList>()); });

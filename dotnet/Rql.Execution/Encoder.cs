@@ -188,7 +188,7 @@ namespace Rql.Execution
             if (depth == 0)
             {
                 _x.BeginOutput();
-                _values = 0;
+                _values = _inlined = 0;
             }
             if (v != null && _x.Types.IsDead(v)) return null; // final guard: destroyed objects encode as null
             if (v != null && (_x.Types.Caps & AdapterCaps.Encode) != 0)
@@ -231,14 +231,6 @@ namespace Rql.Execution
                     return JsonValue.Create(m);
                 case Enum en:
                     return JsonValue.Create(en.ToString());
-                case DateTime dt:
-                    return JsonValue.Create(dt.ToString("o", CultureInfo.InvariantCulture));
-                case DateTimeOffset dto:
-                    return JsonValue.Create(dto.ToString("o", CultureInfo.InvariantCulture));
-                case TimeSpan ts:
-                    return JsonValue.Create(ts.ToString("c", CultureInfo.InvariantCulture));
-                case Guid g:
-                    return JsonValue.Create(g.ToString());
                 case RowValue row:
                 {
                     var o = new JsonObject();
@@ -312,10 +304,9 @@ namespace Rql.Execution
                 }
                 case TypeKind.Object:
                     // A display member only shapes summaries; whole values (expand > 0) write plain objects out in full.
-                    if (info.IdMember == null && (info.DisplayMember == null || _expand > 0) && depth <= Math.Max(1, _expand)) return Inline(v, info, depth);
-                    return Summary(v, info);
+                    return info.IdMember == null && (info.DisplayMember == null || _expand > 0) && depth <= Math.Max(1, _expand) ? Inline(v, info, depth) : Summary(v, info);
                 default:
-                    return JsonValue.Create(Convert.ToString(v, CultureInfo.InvariantCulture));
+                    return JsonValue.Create(V.ScalarText(v) ?? Convert.ToString(v, CultureInfo.InvariantCulture));
             }
         }
 
@@ -324,6 +315,20 @@ namespace Rql.Execution
         /// members inline; nested objects become summaries and collections only report their size.
         /// </summary>
         private JsonObject Inline(object o, TypeInfo info, int depth)
+        {
+            if (_expand == 0) return Members(o, info, depth); // one level below the item: nothing multiplies
+            // Objects that refer to each other multiply per level: one inside itself, and any past the limit, is a summary.
+            if (++_inlined > MaxInlined || !Open(o)) return Summary(o, info);
+            try { return Members(o, info, depth); }
+            finally { _open.Remove(o); }
+        }
+
+        /// <summary>Objects written out in full for one presented item (spec §6).</summary>
+        private const int MaxInlined = 2_000;
+
+        private int _inlined;
+
+        private JsonObject Members(object o, TypeInfo info, int depth)
         {
             var obj = new JsonObject();
             foreach (var m in info.ImplicitMembers)

@@ -259,10 +259,35 @@ namespace Rql.Execution
             : t == typeof(TimeSpan) ? "1.02:30:00"
             : t == typeof(Guid) ? "00000000-0000-0000-0000-000000000000"
             : t == typeof(Uri) ? "https://example.com/"
+            : t == typeof(Version) ? "1.2.3"
+#if NET6_0_OR_GREATER
+            : t == typeof(DateOnly) ? "2026-01-31"
+            : t == typeof(TimeOnly) ? "12:30:00"
+#endif
             : null;
+
+        /// <summary>The text a scalar of <see cref="TextExample"/> is shown as, in results, as a map key and in text (spec §6); null for other values.</summary>
+        public static string? ScalarText(object? v) => v switch
+        {
+            DateTime d => d.ToString("o", CultureInfo.InvariantCulture),
+            DateTimeOffset d => d.ToString("o", CultureInfo.InvariantCulture),
+            TimeSpan t => t.ToString("c", CultureInfo.InvariantCulture),
+            Guid g => g.ToString(),
+            Uri u => u.OriginalString,
+            Version n => n.ToString(),
+#if NET6_0_OR_GREATER
+            DateOnly d => d.ToString("o", CultureInfo.InvariantCulture),
+            TimeOnly t => t.ToString("o", CultureInfo.InvariantCulture),
+#endif
+            _ => null,
+        };
 
         // ISO 8601 only: a culture's date order would silently swap day and month.
         private static readonly string[] DateFormats = { "yyyy-MM-dd", "yyyy-MM-dd'T'HH:mmK", "yyyy-MM-dd'T'HH:mm:ssK", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK" };
+
+#if NET6_0_OR_GREATER
+        private static readonly string[] TimeFormats = { "HH:mm", "HH:mm:ss", "HH:mm:ss.FFFFFFF" };
+#endif
 
         public static bool TryText(string s, Type t, out object? value)
         {
@@ -276,6 +301,11 @@ namespace Rql.Execution
             else if (t == typeof(TimeSpan) && s.IndexOf(':') >= 0 && TimeSpan.TryParseExact(s, "c", culture, out var ts)) value = ts;
             else if (t == typeof(Guid) && Guid.TryParse(s, out var g)) value = g;
             else if (t == typeof(Uri) && s.Length > 0 && Uri.TryCreate(s, UriKind.RelativeOrAbsolute, out var uri)) value = uri;
+            else if (t == typeof(Version) && Version.TryParse(s, out var version)) value = version;
+#if NET6_0_OR_GREATER
+            else if (t == typeof(DateOnly) && DateOnly.TryParseExact(s, "yyyy-MM-dd", culture, DateTimeStyles.None, out var day)) value = day;
+            else if (t == typeof(TimeOnly) && TimeOnly.TryParseExact(s, TimeFormats, culture, DateTimeStyles.None, out var time)) value = time;
+#endif
             return value != null;
         }
 
