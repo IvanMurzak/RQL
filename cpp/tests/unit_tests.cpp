@@ -13,6 +13,9 @@
 #include <string>
 #include <unordered_map>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 #include "conformance_graph.hpp"
 
 using rql::Json;
@@ -3352,6 +3355,54 @@ void host_tests() {
     check(r.ok && script.One.Text == "nil", "host: an adapter may take null for its struct: " + (r.ok ? script.One.Text : r.diagnostics[0].message));
 }
 
+/// Nothing nested may overflow the stack (spec §11): plans and values of every depth on the 256 KB of an engine's worker thread.
+void depth_run() {
+    auto repeat = [](const std::string& s, int n) { std::string out; for (int i = 0; i < n; ++i) out += s; return out; };
+    const std::pair<const char*, const char*> shapes[] = {
+        {R"({"op":"not","args":[)", "]}"}, {R"({"op":"neg","args":[)", "]}"}, {R"({"call":"len","args":[)", "]}"}, {R"({"call":"b","args":[],"on":)", "}"},
+        {R"({"path":["a"],"on":)", "}"}, {R"({"list":[)", "]}"}, {R"({"object":[{"key":"a","value":)", "}]}"}, {R"({"op":"or","args":[{"lit":true},)", "]}"},
+        {R"({"op":"+","args":[{"lit":1},)", "]}"}, {R"({"call":"if","args":[{"lit":true},{"lit":1},)", "]}"}, {R"({"op":"==","args":[{"lit":1},)", "]}"}, {"[", "]"}, {R"({"on":)", "}"}, {"[", ""},
+    };
+    conformance::Graph g;
+    rql::TypeRegistry reg;
+    conformance::register_types(reg);
+    rql::Engine e(reg);
+    e.mutations().enabled = true;
+    e.add_object_source("g", &g);
+    e.add_function("f.deep", [](const std::vector<rql::Value>&) {
+        rql::Value v = rql::Value::number(1);
+        for (int i = 0; i < 300; ++i) v = rql::Value::list_of({v});
+        return v;
+    });
+    for (auto& [open, close] : shapes)
+        for (int n : {1, 60, 120, 127, 128, 200, 1000, 20000}) {
+            const std::string expr = repeat(open, n) + R"({"lit":1})" + repeat(close, n);
+            for (const std::string& stage : {R"({"op":"where","pred":)" + expr + "}", R"({"op":"select","fields":[{"name":"v","expr":)" + expr + "}]}", R"({"op":"set","assign":[{"target":{"path":["Name"]},"value":)" + expr + "}]}"}) {
+                auto r = arun(e, R"({"rql":"0.1","source":{"path":["g"]},"stages":[)" + stage + "]}", true);
+                r.to_json();
+                if (n >= 200) check(!r.ok, "depth: refused");
+            }
+        }
+    for (const char* stage : {R"({"op":"select","fields":[{"name":"v","expr":{"call":"f.deep","args":[]}}]})", R"({"op":"select","fields":[{"name":"v","expr":{"path":["X"],"on":{"call":"f.deep","args":[]}}}]})",
+                              R"({"op":"distinct","expr":{"call":"f.deep","args":[]}})", R"({"op":"where","pred":{"op":"==","args":[{"call":"f.deep","args":[]},{"call":"f.deep","args":[]}]}})",
+                              R"({"op":"set","assign":[{"target":{"path":["Name"]},"value":{"call":"f.deep","args":[]}}]})"})
+        arun(e, std::string(R"({"rql":"0.1","source":{"path":["g"]},"stages":[)") + stage + "]}", true).to_json();
+}
+
+void depth_tests() {
+#if defined(__unix__) || defined(__APPLE__)
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    pthread_t thread;
+    if (pthread_create(&thread, &attr, [](void*) -> void* { depth_run(); return nullptr; }, nullptr) == 0) pthread_join(thread, nullptr);
+    else check(false, "depth: no thread");
+    pthread_attr_destroy(&attr);
+#else
+    depth_run();
+#endif
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) repo_root = argv[1];
     try {
@@ -3376,6 +3427,7 @@ int main(int argc, char** argv) {
         argument_tests();
         wrap_tests();
         host_tests();
+        depth_tests();
     } catch (const std::exception& ex) {
         std::cout << "FATAL " << ex.what() << "\n";
         return 2;

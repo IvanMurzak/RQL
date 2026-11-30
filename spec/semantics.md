@@ -994,8 +994,9 @@ alias produces it, no other read of the name found it and the host's known-membe
 
 ## 11. Lexical conveniences (normative)
 
-Parsers MUST bound expression nesting (reference: 100 levels) and operator count (reference: 1000) and
-report `syntax-error` beyond them; numeric literals must be finite; select aliases may not start with `$`.
+Parsers MUST bound expression nesting (reference: 64 levels), operator count and path length (reference: 1000) and the depth of the expression itself, which
+chains of operators and calls add to (128 levels), and report `syntax-error` beyond them; codecs and executors take plans of at most 128 levels, too (`invalid-plan`). No recursion over a text, a plan or a value may overflow the stack of a
+256 KB thread; numeric literals must be finite; select aliases may not start with `$`.
 
 Numbers in RQL text use ASCII digits only. In QueryPlan JSON an integer field accepts any JSON number with an integral value (`2` and `2.0`), never `2.5`.
 

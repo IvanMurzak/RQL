@@ -607,6 +607,8 @@ namespace Rql.Execution
 
         public QueryResult Execute(QueryPlan plan, Budgets? budgets = null, QueryOptions? options = null)
         {
+            var deep = PlanScan.AllExprs(plan).FirstOrDefault(e => e.Depth > Expr.MaxDepth);
+            if (deep != null) return QueryResult.Fail(new[] { Diagnostic.Error("invalid-plan", $"expression deeper than {Expr.MaxDepth} levels") });
             var x = new Exec(this, budgets ?? new Budgets(), options ?? new QueryOptions(), plan);
             QueryResult result;
             try

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Rql
 {
@@ -29,6 +30,19 @@ namespace Rql
         /// <summary>Source span in the query text, when produced by a parser. Not serialized.</summary>
         public TextSpan? Span { get; set; }
 
+        /// <summary>The levels of an expression that parsers, codecs and executors take: deeper ones are refused, not followed (spec §11).</summary>
+        public const int MaxDepth = 128;
+
+        /// <summary>Levels of expressions in this one, itself included.</summary>
+        internal int Depth { get; private protected set; } = 1;
+
+        private protected void Above(IEnumerable<Expr> parts, Expr? on = null)
+        {
+            int below = on?.Depth ?? 0;
+            foreach (var e in parts) below = Math.Max(below, e.Depth);
+            Depth = below + 1;
+        }
+
         public override string ToString() => PlanCodec.SerializeExpr(this);
     }
 
@@ -41,28 +55,28 @@ namespace Rql
 
     public sealed class ListExpr : Expr
     {
-        public ListExpr(IReadOnlyList<Expr> items) { Items = items; }
+        public ListExpr(IReadOnlyList<Expr> items) { Items = items; Above(items); }
         public IReadOnlyList<Expr> Items { get; }
     }
 
     /// <summary>Object literal <c>{ key: expr, … }</c>: an ordered string-keyed map; keys are unique (spec §4.5).</summary>
     public sealed class ObjectExpr : Expr
     {
-        public ObjectExpr(IReadOnlyList<KeyValuePair<string, Expr>> entries) { Entries = entries; }
+        public ObjectExpr(IReadOnlyList<KeyValuePair<string, Expr>> entries) { Entries = entries; Above(entries.Select(e => e.Value)); }
         public IReadOnlyList<KeyValuePair<string, Expr>> Entries { get; }
     }
 
     /// <summary>Navigation from the current item, or from <see cref="On"/>. Empty path = the item itself.</summary>
     public sealed class PathExpr : Expr
     {
-        public PathExpr(IReadOnlyList<Segment> segments, Expr? on = null) { Segments = segments; On = on; }
+        public PathExpr(IReadOnlyList<Segment> segments, Expr? on = null) { Segments = segments; On = on; Above(Array.Empty<Expr>(), on); }
         public IReadOnlyList<Segment> Segments { get; }
         public Expr? On { get; }
     }
 
     public sealed class OpExpr : Expr
     {
-        public OpExpr(string op, IReadOnlyList<Expr> args) { Op = op; Args = args; }
+        public OpExpr(string op, IReadOnlyList<Expr> args) { Op = op; Args = args; Above(args); }
         public string Op { get; }
         public IReadOnlyList<Expr> Args { get; }
     }
@@ -70,7 +84,7 @@ namespace Rql
     /// <summary>Function call (On == null) or method call on the value of <see cref="On"/>.</summary>
     public sealed class CallExpr : Expr
     {
-        public CallExpr(string name, IReadOnlyList<Expr> args, Expr? on = null) { Name = name; Args = args; On = on; }
+        public CallExpr(string name, IReadOnlyList<Expr> args, Expr? on = null) { Name = name; Args = args; On = on; Above(args, on); }
         public string Name { get; }
         public IReadOnlyList<Expr> Args { get; }
         public Expr? On { get; }

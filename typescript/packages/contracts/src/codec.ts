@@ -5,6 +5,7 @@
 import { RqlError } from './errors.js';
 import { formatNumber } from './numbers.js';
 import {
+  MAX_EXPR_DEPTH,
   RQL_VERSION,
   groupByProblem,
   isExprOp,
@@ -48,6 +49,20 @@ function literalToJson(v: LiteralValue): JsonValue {
     throw new RqlError('invalid-plan', `literal ${formatNumber(v)} cannot be represented in JSON`);
   }
   return v;
+}
+
+/** Whether some expression in a plan (or a part of it) is deeper than parsers and codecs take; never recurses. */
+export function isTooDeep(root: unknown): boolean {
+  const open: [unknown, number][] = [[root, 0]];
+  for (let next = open.pop(); next !== undefined; next = open.pop()) {
+    const [v, depth] = next;
+    if (typeof v !== 'object' || v === null) continue;
+    const kind = (v as { kind?: unknown }).kind;
+    const here = kind === 'lit' || kind === 'list' || kind === 'object' || kind === 'path' || kind === 'op' || kind === 'call' ? depth + 1 : depth;
+    if (here > MAX_EXPR_DEPTH) return true;
+    for (const [k, part] of Object.entries(v)) if (k !== 'span') open.push([part, here]);
+  }
+  return false;
 }
 
 export function exprToJson(e: Expr): JsonObject {
@@ -272,7 +287,19 @@ function readLiteral(v: Json, ctx: string): LiteralValue {
   throw invalid(`${ctx} must be a scalar literal`);
 }
 
+let exprDepth = 0;
+
 export function readExpr(e: Json): Expr {
+  if (exprDepth >= MAX_EXPR_DEPTH) throw invalid(`expression deeper than ${MAX_EXPR_DEPTH} levels`);
+  exprDepth++;
+  try {
+    return readExprNode(e);
+  } finally {
+    exprDepth--;
+  }
+}
+
+function readExprNode(e: Json): Expr {
   if (!isObject(e)) throw invalid('expression must be an object');
   if (has(e, 'lit')) {
     allowOnly(e, 'lit expression', 'lit');

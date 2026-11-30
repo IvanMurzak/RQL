@@ -2,7 +2,7 @@
  * Host-facing RQL runtime over live JS objects (port of dotnet/Rql.Execution/RqlEngine.cs):
  * sources, extension functions/stages, mutation policy, budgets, stable references.
  */
-import { diagnostic, failResult, formatNumber, RqlError, type Budgets, type JsonObject, type QueryOptions, type QueryPlan, type QueryResult } from '@rql/contracts';
+import { diagnostic, failResult, formatNumber, isTooDeep, MAX_EXPR_DEPTH, RqlError, type Budgets, type JsonObject, type QueryOptions, type QueryPlan, type QueryResult } from '@rql/contracts';
 import { isIdentStart, splitStatements, tryParse } from '@rql/parser';
 import { reachableTypes, typeDescriptor } from './describe.js';
 import { firstAnswer, type ClassAdapter, type InterfaceAdapter, type LiteralKind, type TypeAdapter } from './adapters.js';
@@ -423,6 +423,7 @@ export class RqlEngine {
       plan = parsed.plan;
     } else {
       plan = query;
+      if (isTooDeep(plan)) return failResult([diagnostic('error', 'invalid-plan', `expression deeper than ${MAX_EXPR_DEPTH} levels`)]);
     }
     const x = new Exec(this, budgets, options, plan);
     let result: QueryResult;

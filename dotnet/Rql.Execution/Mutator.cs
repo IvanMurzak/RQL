@@ -2034,6 +2034,7 @@ namespace Rql.Execution
             result = null;
             depth = 0;
             if (v is Missing || v is Unknown || v is RqlError) { why = "value is " + V.Describe(v); return false; }
+            if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack()) { why = "the value is nested too deep for the stack of this thread"; return false; }
             if (v != null && model.IsDead(v))
             {
                 if (RefusesDead(kernel, v, out why)) return false;

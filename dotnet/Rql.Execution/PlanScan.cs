@@ -45,7 +45,7 @@ namespace Rql.Execution
                 case ExprStage e when e.Expr != null: yield return e.Expr; break;
                 case RecurseStage r when r.Via != null: foreach (var v in r.Via) yield return v; break;
                 case SetStage s: foreach (var a in s.Assignments) { yield return a.Target; yield return a.Value; } break;
-                case CallStage c: foreach (var a in c.Args) yield return a; break;
+                case CallStage c: if (c.On != null) yield return c.On; foreach (var a in c.Args) yield return a; break;
                 case GenericStage g: foreach (var a in g.Args.Concat(g.Named.Values)) yield return a; break;
             }
         }

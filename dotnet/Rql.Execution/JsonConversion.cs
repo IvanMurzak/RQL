@@ -310,7 +310,7 @@ namespace Rql.Execution
                 case char c: return JsonValue.Create(c.ToString());
                 case JsonElement e: return JsonNode.Parse(e.GetRawText());
                 case JsonDocument document: return JsonNode.Parse(document.RootElement.GetRawText());
-                case JsonNode n: return n.DeepClone();
+                case JsonNode n: return JsonNode.Parse(n.ToJsonString()); // not a copy level by level: it may be of any depth
                 case ObjectValue o:
                 {
                     var obj = new JsonObject();
@@ -347,17 +347,20 @@ namespace Rql.Execution
         }
 
         /// <summary>JSON as the literal it is (spec §4.5).</summary>
-        public static object? Literal(JsonElement e)
+        public static object? Literal(JsonElement e) => Literal(e, 0);
+
+        private static object? Literal(JsonElement e, int depth)
         {
+            if (depth > RqlParser.MaxNesting) throw Refused($"JSON nested deeper than {RqlParser.MaxNesting} levels");
             switch (e.ValueKind)
             {
                 case JsonValueKind.Object:
                 {
                     var o = new ObjectValue();
-                    foreach (var p in e.EnumerateObject()) o[p.Name] = Literal(p.Value);
+                    foreach (var p in e.EnumerateObject()) o[p.Name] = Literal(p.Value, depth + 1);
                     return o;
                 }
-                case JsonValueKind.Array: return e.EnumerateArray().Select(Literal).ToList();
+                case JsonValueKind.Array: return e.EnumerateArray().Select(part => Literal(part, depth + 1)).ToList();
                 case JsonValueKind.String: return e.GetString();
                 case JsonValueKind.Number: return e.TryGetDouble(out var d) && !double.IsInfinity(d) ? PlanCodec.NumberLiteral(e.GetRawText(), d) : e.GetRawText();
                 case JsonValueKind.True: return true;

@@ -44,6 +44,8 @@ namespace Rql.Execution
 
         public Eval Compile(Expr e)
         {
+            // Evaluation nests as deep as compilation, with smaller frames.
+            if (!RuntimeHelpers.TryEnsureSufficientExecutionStack()) throw new RqlException("invalid-plan", "the expression is nested too deep for the stack of this thread", e.Span);
             switch (e)
             {
                 case LitExpr l:

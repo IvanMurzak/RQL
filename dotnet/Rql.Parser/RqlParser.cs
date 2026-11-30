@@ -154,8 +154,9 @@ namespace Rql
         private RqlException Error(string message, Token at, string? hint = null) =>
             new RqlException("syntax-error", message + " at " + at.Start, at.Span, hint);
 
-        private static T At<T>(T node, int start, int end) where T : Expr
+        private T At<T>(T node, int start, int end) where T : Expr
         {
+            if (node.Depth > Expr.MaxDepth) throw TooDeep();
             node.Span = new TextSpan(start, end);
             return node;
         }
@@ -465,7 +466,7 @@ namespace Rql
         }
 
         /// <summary>Maximum expression nesting; deeper input is rejected instead of overflowing the stack.</summary>
-        public const int MaxNesting = 100;
+        public const int MaxNesting = 64;
         private int _nesting;
         /// <summary>Operator count cap: left-deep chains (a+a+a…) would otherwise build arbitrarily deep trees.</summary>
         public const int MaxOperators = 1000;
@@ -491,47 +492,74 @@ namespace Rql
             finally { _nesting--; }
         }
 
-        private Expr ParseOrCore()
+        // Operators by precedence, loosest first. One method for all of them: a level of nesting costs a few stack frames, not one per precedence.
+        private const int Or = 0, And = 1, Compare = 2, Add = 3, Multiply = 4, Operand = 5;
+
+        private static int PrecedenceOf(Token t) =>
+            t.IsWord("or") || t.Is("||") ? Or : t.IsWord("and") || t.Is("&&") ? And
+            : t.Is("+") || t.Is("-") ? Add : t.Is("*") || t.Is("/") || t.Is("%") ? Multiply : -1;
+
+        private Expr ParseOrCore() => ParseBinary(Or);
+
+        /// <summary>An operand and the operators on it that bind at least as tightly as <paramref name="least"/>.</summary>
+        private Expr ParseBinary(int least)
         {
-            int start = Peek().Start;
-            var left = ParseAnd();
-            while (Peek().IsWord("or") || Peek().Is("||"))
+            int start = Peek().Start, bound = Operand; // how tightly what is read so far is bound
+            Expr left;
+            if (least <= Compare && (Peek().IsWord("not") || Peek().Is("!")))
             {
+                left = ParseNot();
+                bound = Compare;
+            }
+            else left = ParseUnary();
+            while (true)
+            {
+                var t = Peek();
+                if (bound > Compare && least <= Compare && IsComparisonOperator(t))
+                {
+                    left = ParseComparison(left, start);
+                    bound = Compare;
+                    if (IsComparisonOperator(Peek())) throw Chained(Peek(), start);
+                    continue;
+                }
+                int precedence = PrecedenceOf(t);
+                if (precedence < least || precedence > bound) return left;
                 Next();
                 CountOperator();
-                var right = ParseAnd();
-                left = At(new OpExpr("or", new[] { left, right }), start, PrevEnd);
+                left = Combine(precedence == Or ? "or" : precedence == And ? "and" : t.Text, left, Right(precedence + 1), start);
+                bound = precedence;
             }
-            return left;
         }
 
-        private Expr ParseAnd()
+        // Operators whose right side is being read: the expression is at least that deep.
+        private int _pending;
+
+        private Expr Right(int least)
         {
-            int start = Peek().Start;
-            var left = ParseNot();
-            while (Peek().IsWord("and") || Peek().Is("&&"))
-            {
-                Next();
-                CountOperator();
-                var right = ParseNot();
-                left = At(new OpExpr("and", new[] { left, right }), start, PrevEnd);
-            }
-            return left;
+            if (++_pending > Expr.MaxDepth) throw TooDeep();
+            var right = least > Multiply ? ParseUnary() : ParseBinary(least);
+            _pending--;
+            return right;
         }
+
+        private Expr Combine(string op, Expr left, Expr right, int start) => At(new OpExpr(op, new[] { left, right }), start, PrevEnd);
+
+        private RqlException TooDeep() =>
+            Error($"expression deeper than {Expr.MaxDepth} levels", Peek(), "use fewer operators or calls on one another, e.g. x in [a, b, …] for x == a or x == b …");
+
+        private RqlException Chained(Token t, int start) =>
+            Error($"unexpected {t.Describe()}: comparisons do not chain", t,
+                $"contains / starts-with / ends-with / matches / in / is and == < > … take one operand on each side; to negate write not ({Slice(start, PrevEnd)}), to combine use and / or");
 
         private Expr ParseNot()
         {
             int start = Peek().Start;
-            if (Peek().IsWord("not") || Peek().Is("!"))
-            {
-                Next();
-                Enter();
-                Expr inner;
-                try { inner = ParseNot(); }
-                finally { _nesting--; }
-                return At(new OpExpr("not", new[] { inner }), start, PrevEnd);
-            }
-            return ParseComparison();
+            Next();
+            Enter();
+            Expr inner;
+            try { inner = ParseBinary(Compare); }
+            finally { _nesting--; }
+            return At(new OpExpr("not", new[] { inner }), start, PrevEnd);
         }
 
         private static readonly Dictionary<string, string> CompareOps = new Dictionary<string, string>
@@ -544,40 +572,23 @@ namespace Rql
             "contains", "starts-with", "ends-with", "matches",
         };
 
-        /// <summary>A comparison followed by another comparison operator: they do not chain (spec §11), so say how to write it.</summary>
-        private Expr ParseComparison()
-        {
-            int start = Peek().Start;
-            var e = ParseComparisonCore();
-            var t = Peek();
-            if (IsComparisonOperator(t))
-            {
-                var left = Slice(start, PrevEnd);
-                throw Error($"unexpected {t.Describe()}: comparisons do not chain", t,
-                    $"contains / starts-with / ends-with / matches / in / is and == < > … take one operand on each side; to negate write not ({left}), to combine use and / or");
-            }
-            return e;
-        }
-
         private bool IsComparisonOperator(Token t) =>
             (t.Kind == TokenKind.Punct && CompareOps.ContainsKey(t.Text))
             || (t.Kind == TokenKind.Ident && (WordOps.Contains(t.Text) || t.IsWord("is") || t.IsWord("in") || (t.IsWord("not") && Peek(1).IsWord("in"))));
 
-        private Expr ParseComparisonCore()
+        private Expr ParseComparison(Expr left, int start)
         {
-            int start = Peek().Start;
-            var left = ParseAdditive();
             var t = Peek();
             if (t.Kind == TokenKind.Punct && CompareOps.TryGetValue(t.Text, out var op))
             {
                 Next();
-                var right = ParseAdditive();
+                var right = Right(Add);
                 return At(new OpExpr(op, new[] { left, right }), start, PrevEnd);
             }
             if (t.Kind == TokenKind.Ident && WordOps.Contains(t.Text))
             {
                 Next();
-                var right = ParseAdditive();
+                var right = Right(Add);
                 return At(new OpExpr(t.Text.ToLowerInvariant(), new[] { left, right }), start, PrevEnd);
             }
             if (t.IsWord("is"))
@@ -604,37 +615,9 @@ namespace Rql
                 bool negate = t.IsWord("not");
                 Next();
                 if (negate) Next();
-                var right = ParseAdditive();
+                var right = Right(Add);
                 Expr result = At(new OpExpr("in", new[] { left, right }), start, PrevEnd);
                 return negate ? At(new OpExpr("not", new[] { result }), start, PrevEnd) : result;
-            }
-            return left;
-        }
-
-        private Expr ParseAdditive()
-        {
-            int start = Peek().Start;
-            var left = ParseMultiplicative();
-            while (Peek().Is("+") || Peek().Is("-"))
-            {
-                var op = Next().Text;
-                CountOperator();
-                var right = ParseMultiplicative();
-                left = At(new OpExpr(op, new[] { left, right }), start, PrevEnd);
-            }
-            return left;
-        }
-
-        private Expr ParseMultiplicative()
-        {
-            int start = Peek().Start;
-            var left = ParseUnary();
-            while (Peek().Is("*") || Peek().Is("/") || Peek().Is("%"))
-            {
-                var op = Next().Text;
-                CountOperator();
-                var right = ParseUnary();
-                left = At(new OpExpr(op, new[] { left, right }), start, PrevEnd);
             }
             return left;
         }
@@ -675,35 +658,43 @@ namespace Rql
                     {
                         Next();
                         if (m.Kind == TokenKind.Ident && Peek().Is("(") && !Peek().SpaceBefore)
-                        {
-                            var args = ParseArgs();
-                            expr = At(new CallExpr(m.Text, args, expr), start, PrevEnd);
-                        }
+                            expr = Call(m.Text, expr, start);
                         else expr = Extend(expr, Segment.Member(m.Text), start);
                     }
                     else throw Error($"expected a member name after '.', found {m.Describe()}", m);
                 }
                 else if (Peek().Is("[") && !Peek().SpaceBefore)
                 {
-                    Next();
-                    var inner = ParseExpr();
-                    Expect("]", "to close index");
-                    if (inner is LitExpr l && l.Value is double d && Math.Floor(d) == d && Math.Abs(d) <= int.MaxValue)
-                        expr = Extend(expr, Segment.At((long)d), start);
-                    else if (inner is LitExpr ls && ls.Value is string s)
-                        expr = Extend(expr, Segment.ForKey(s), start);
-                    else
-                        expr = At(new OpExpr("index", new[] { expr, inner }), start, PrevEnd);
+                    expr = ParseIndex(expr, start);
                 }
                 else break;
             }
             return expr;
         }
 
+        private Expr ParseIndex(Expr expr, int start)
+        {
+            Next();
+            var inner = ParseExpr();
+            Expect("]", "to close index");
+            if (inner is LitExpr l && l.Value is double d && Math.Floor(d) == d && Math.Abs(d) <= int.MaxValue)
+                return Extend(expr, Segment.At((long)d), start);
+            if (inner is LitExpr ls && ls.Value is string s)
+                return Extend(expr, Segment.ForKey(s), start);
+            return At(new OpExpr("index", new[] { expr, inner }), start, PrevEnd);
+        }
+
+        private Expr Call(string name, Expr? on, int start)
+        {
+            var args = ParseArgs();
+            return At(new CallExpr(name, args, on), start, PrevEnd);
+        }
+
         private Expr Extend(Expr baseExpr, Segment seg, int start)
         {
             if (baseExpr is PathExpr p)
             {
+                if (p.Segments.Count >= MaxOperators) throw Error($"more than {MaxOperators} members in one path", Peek());
                 var segs = new List<Segment>(p.Segments) { seg };
                 return At(new PathExpr(segs, p.On), start, PrevEnd);
             }
@@ -749,65 +740,68 @@ namespace Rql
                     if (Reserved.Contains(t.Text))
                         throw Error($"unexpected keyword '{t.Text}'", t, "use backticks to address a member named like a keyword: `in`");
                     Next();
-                    if (Peek().Is("(") && !Peek().SpaceBefore)
-                    {
-                        var args = ParseArgs();
-                        return At(new CallExpr(t.Text, args), start, PrevEnd);
-                    }
+                    if (Peek().Is("(") && !Peek().SpaceBefore) return Call(t.Text, null, start);
                     return At(new PathExpr(new[] { Segment.Member(t.Text) }), start, t.End);
                 case TokenKind.Punct:
-                    if (t.Is("("))
-                    {
-                        Next();
-                        var inner = ParseExpr();
-                        if (Peek().Is(","))
-                            throw Error($"expected ')' to close '(', found {Peek().Describe()}", Peek(),
-                                "parentheses group one expression, they are not a tuple: write a struct as an object literal {X: 0, Y: 0} or a list [0, 0]");
-                        Expect(")", "to close '('");
-                        inner.Span = new TextSpan(start, PrevEnd);
-                        return inner;
-                    }
-                    if (t.Is("["))
-                    {
-                        Next();
-                        var items = new List<Expr>();
-                        if (!Accept("]"))
-                        {
-                            do items.Add(ParseExpr());
-                            while (Accept(","));
-                            Expect("]", "to close list");
-                        }
-                        return At(new ListExpr(items), start, PrevEnd);
-                    }
-                    if (t.Is("{"))
-                    {
-                        Next();
-                        var entries = new List<KeyValuePair<string, Expr>>();
-                        var keys = new HashSet<string>(StringComparer.Ordinal);
-                        if (!Accept("}"))
-                        {
-                            do
-                            {
-                                var k = Peek();
-                                // `$name` keys (`{$type: "PlaneMesh"}`) read like their quoted form (spec §4.5).
-                                bool metaKey = k.Kind == TokenKind.Meta && k.Text.Length > 0;
-                                if (k.Kind != TokenKind.Ident && k.Kind != TokenKind.QuotedIdent && k.Kind != TokenKind.String && !metaKey)
-                                    throw Error($"expected an object key (name, $name or string), found {k.Describe()}", k, "keys are names or strings: {Name: \"x\", \"$type\": \"T\"}");
-                                Next();
-                                var key = k.Kind == TokenKind.String ? (string)k.Value! : metaKey ? "$" + k.Text : k.Text;
-                                if (key.Length == 0) throw Error("object keys must not be empty", k);
-                                if (!keys.Add(key)) throw Error($"duplicate object key '{key}'", k);
-                                Expect(":", "after an object key");
-                                entries.Add(new KeyValuePair<string, Expr>(key, ParseExpr()));
-                            }
-                            while (Accept(","));
-                            Expect("}", "to close the object");
-                        }
-                        return At(new ObjectExpr(entries), start, PrevEnd);
-                    }
+                    if (t.Is("(")) return ParseParenthesis(t.Start);
+                    if (t.Is("[")) return ParseList(t.Start);
+                    if (t.Is("{")) return ParseObject(t.Start);
                     break;
             }
             throw Error($"expected an expression, found {t.Describe()}", t);
+        }
+
+        // Each of its own: what one of them needs is not on the stack of every level of the others.
+        private Expr ParseParenthesis(int start)
+        {
+            Next();
+            var inner = ParseExpr();
+            if (Peek().Is(","))
+                throw Error($"expected ')' to close '(', found {Peek().Describe()}", Peek(),
+                    "parentheses group one expression, they are not a tuple: write a struct as an object literal {X: 0, Y: 0} or a list [0, 0]");
+            Expect(")", "to close '('");
+            inner.Span = new TextSpan(start, PrevEnd);
+            return inner;
+        }
+
+        private Expr ParseList(int start)
+        {
+            Next();
+            var items = new List<Expr>();
+            if (!Accept("]"))
+            {
+                do items.Add(ParseExpr());
+                while (Accept(","));
+                Expect("]", "to close list");
+            }
+            return At(new ListExpr(items), start, PrevEnd);
+        }
+
+        private Expr ParseObject(int start)
+        {
+            Next();
+            var entries = new List<KeyValuePair<string, Expr>>();
+            var keys = new HashSet<string>(StringComparer.Ordinal);
+            if (!Accept("}"))
+            {
+                do
+                {
+                    var k = Peek();
+                    // `$name` keys (`{$type: "PlaneMesh"}`) read like their quoted form (spec §4.5).
+                    bool metaKey = k.Kind == TokenKind.Meta && k.Text.Length > 0;
+                    if (k.Kind != TokenKind.Ident && k.Kind != TokenKind.QuotedIdent && k.Kind != TokenKind.String && !metaKey)
+                        throw Error($"expected an object key (name, $name or string), found {k.Describe()}", k, "keys are names or strings: {Name: \"x\", \"$type\": \"T\"}");
+                    Next();
+                    var key = k.Kind == TokenKind.String ? (string)k.Value! : metaKey ? "$" + k.Text : k.Text;
+                    if (key.Length == 0) throw Error("object keys must not be empty", k);
+                    if (!keys.Add(key)) throw Error($"duplicate object key '{key}'", k);
+                    Expect(":", "after an object key");
+                    entries.Add(new KeyValuePair<string, Expr>(key, ParseExpr()));
+                }
+                while (Accept(","));
+                Expect("}", "to close the object");
+            }
+            return At(new ObjectExpr(entries), start, PrevEnd);
         }
     }
 }

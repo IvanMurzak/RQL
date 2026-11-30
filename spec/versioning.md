@@ -211,4 +211,5 @@
   rounded or cut. Excluded types are built by no literal (§4.5; .NET) — **behaviour change**; `"$type"` names no generic type over the runtime's own objects. Members of text buffers are not set
   (§13; .NET) — **behaviour change**. Integer texts past 2 000 digits are no integers (.NET). An adapter that fails to encode a value shows `error(getter-threw)` (it failed the query),
   destroyed keys show as `null`, records used as keys show their `$ref` or members, not the compiler's text (it listed ignored members) — **behaviour change** (.NET). `TryEvaluateValue` / `TryConvertValue`
-  give what a host's code throws as the error (it escaped; a denial by `CanWrite` still does). Enums order by their exact numbers (.NET).
+  give what a host's code throws as the error (it escaped; a denial by `CanWrite` still does). Enums order by their exact numbers (.NET). Expressions nest at most 64 levels (it was 100) and are at most 128 levels deep (a chain of 1 000 `or`s, or of calls on one another without any limit, overflowed
+  small stacks) — **behaviour change**: deeper ones are `syntax-error` / `invalid-plan` (§11).

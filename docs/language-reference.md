@@ -355,5 +355,5 @@ included), sources, stages, functions, types (an object literal's `$type` too) a
 
 Spec: [§11](../spec/semantics.md#11-lexical-conveniences-normative). The parser accepts and canonicalizes away:
 keywords and stage names in any case, `=` for `==`, `&&` `||` `!`, `limit N` for `first N`, `expr as name` in
-`select`, `cond ? a : b` for `if(…)`, `x is not null`, `x not in L`, `x is not T`. Expression nesting is capped at 100
-levels and 1000 operators; there are no comments.
+`select`, `cond ? a : b` for `if(…)`, `x is not null`, `x not in L`, `x is not T`. Expression nesting is capped at 64
+levels, 1000 operators and 128 operators or calls on one another; there are no comments.
