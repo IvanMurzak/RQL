@@ -9,6 +9,9 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
@@ -80,7 +83,14 @@ namespace Rql.Tests
             ("HashSet", () => new HashSet<int> { 1, 2 }, "[1,2]"), ("Queue", () => new Queue<int>(new[] { 1, 2 }), "[1,2]"), ("LinkedList", () => new LinkedList<int>(new[] { 1 }), "[1]"),
             ("ImmutableArray", () => ImmutableArray.Create(1, 2), "[1,2]"), ("default ImmutableArray", () => default(ImmutableArray<int>), "{\"$error\":\"getter-threw\"}"),
             ("ReadOnlyCollection", () => new ReadOnlyCollection<int>(new[] { 1 }), "[1]"), ("ArraySegment", () => new ArraySegment<int>(new[] { 1, 2, 3 }, 1, 2), "[2,3]"), ("default ArraySegment", () => default(ArraySegment<int>), "{\"$error\":\"getter-threw\"}"),
-            ("Memory", () => new Memory<int>(new[] { 1 }), "{\"Length\":1,\"IsEmpty\":false}"), ("lookup", () => new[] { 1, 2, 3 }.ToLookup(x => x % 2), "[[1,3],[2]]"), ("BitArray", () => new BitArray(2), "[false,false]"),
+            // Text, JSON and memory by their content, bounded.
+            ("JsonElement", () => JsonDocument.Parse("{\"a\":[1,null,true,{\"b\":1.50}],\"c\":\"x\"}").RootElement, "{\"a\":[1,null,true,{\"b\":1.50}],\"c\":\"x\"}"), ("default JsonElement", () => default(JsonElement), "null"), ("JSON number", () => JsonDocument.Parse("1e999").RootElement, "\"1e999\""),
+            ("long JSON", () => JsonDocument.Parse("{\"a\":[" + string.Join(",", Enumerable.Repeat("1", 25)) + "]}"), "{\"a\":[" + string.Join(",", Enumerable.Repeat("1", 25)) + "]}"),
+            ("wide JSON", () => JsonSerializer.SerializeToElement(Enumerable.Range(0, 22).ToDictionary(i => "k" + i)), "{" + string.Join(",", Enumerable.Range(0, 22).Select(i => $"\"k{i}\":{i}")) + "}"), ("wide JsonObject", () => JsonSerializer.SerializeToNode(Enumerable.Range(0, 22).ToDictionary(i => "k" + i)), "{" + string.Join(",", Enumerable.Range(0, 22).Select(i => $"\"k{i}\":{i}")) + "}"),
+            ("deep JSON", () => JsonDocument.Parse(new string('[', 40) + new string(']', 40)), new string('[', 32) + "\"…\"" + new string(']', 32)),
+            ("closed JsonDocument", () => Cyclic(() => JsonDocument.Parse("1"), o => ((IDisposable)o).Dispose()), "{\"$error\":\"getter-threw\"}"), ("JsonValue", () => JsonValue.Create(5), "5"), ("JsonNode", () => JsonNode.Parse("{\"a\":[\"x\",2]}"), "{\"a\":[\"x\",2]}"), ("JsonArray", () => new JsonArray(1, null), "[1,null]"),
+            ("StringBuilder", () => new StringBuilder("a\"b"), "\"a\\\"b\""), ("long text", () => new StringBuilder(new string('x', 70_000)), "\"" + new string('x', 65_536) + "…\""), ("chars", () => "abc".AsMemory(1), "\"bc\""), ("Memory of chars", () => new Memory<char>(new[] { 'a' }), "\"a\""), ("bytes", () => new ReadOnlyMemory<byte>(Enumerable.Repeat((byte)7, 25).ToArray()), "[" + string.Join(",", Enumerable.Repeat("7", 25)) + "]"), ("default Memory", () => default(Memory<int>), "[]"),
+            ("Memory", () => new Memory<int>(new[] { 1 }), "[1]"), ("lookup", () => new[] { 1, 2, 3 }.ToLookup(x => x % 2), "[[1,3],[2]]"), ("BitArray", () => new BitArray(2), "[false,false]"),
             ("Expando", () => Expando(), "{\"a\":1,\"b\":\"x\"}"), ("anonymous", () => new { a = 1, b = new { c = 2 } }, "{\"a\":1,\"b\":{\"c\":2}}"),
             ("record", () => new Rec(1), "{\"A\":1,\"B\":\"b\"}"), ("record struct", () => new RecStruct(1, 2), "{\"X\":1,\"Y\":2}"), ("Tuple", () => Tuple.Create(1, "a"), "{\"Item1\":1,\"Item2\":\"a\"}"), ("ValueTuple", () => (1, (2, "x")), "{\"Item1\":1,\"Item2\":{\"Item1\":2,\"Item2\":\"x\"}}"),
             ("nullables", () => new Nullables(), "{\"A\":1,\"B\":null,\"S\":{\"X\":1,\"Y\":2},\"E\":\"A\",\"D\":null,\"T\":{\"Item1\":1,\"Item2\":2},\"I\":null}"),
@@ -135,7 +145,11 @@ namespace Rql.Tests
             (typeof(Dictionary<Guid, int>), "{\"00000000-0000-0000-0000-000000000001\": 2}", "{\"00000000-0000-0000-0000-000000000001\":2}"), (typeof(Dictionary<Guid, int>), "{x: 2}", "!invalid key 'x'"),
             (typeof(int[,]), "[[1, 2], [3, 4]]", "[[1,2],[3,4]]"), (typeof(int[,]), "[[1], [2, 3]]", "!the rows differ in length"), (typeof(int[,]), "[1]", "![0]: expected int[]"), (typeof(int[,]), "[]", "[]"), (typeof(int[,,]), "[[[1], [2]]]", "[[[1],[2]]]"), (typeof(int[][]), "[[1], [2, 3]]", "[[1],[2,3]]"),
             (typeof(HashSet<int>), "[1, 1]", "[1]"), (typeof(IReadOnlyList<int>), "[1]", "[1]"), (typeof(Collection<int>), "[1]", "[1]"), (typeof(Queue<int>), "[1]", "!collection has no Add"), (typeof(ISet<int>), "[1]", "!unsupported collection type"), (typeof(ImmutableArray<int>), "[1]", "!adding to ImmutableArray<int> failed"), (typeof(ImmutableList<int>), "[1]", "!cannot construct ImmutableList<int>"),
-            (typeof(ReadOnlyCollection<int>), "[1]", "!cannot construct"), (typeof(ArraySegment<int>), "[1]", "!collection has no Add"), (typeof(Memory<int>), "[1]", "!expected Memory"), (typeof(ConcurrentBag<int>), "[1]", "[1]"), (typeof(List<List<List<List<int>>>>), "[[[[1]]]]", "[[[[1]]]]"),
+            (typeof(ReadOnlyCollection<int>), "[1]", "!cannot construct"), (typeof(ArraySegment<int>), "[1]", "!collection has no Add"), (typeof(Memory<int>), "[1]", "[1]"),
+            (typeof(Memory<int>), "[\"x\"]", "![0]: expected a number"), (typeof(Memory<int>), "{a: 1}", "!an object literal cannot become int[]"), (typeof(ReadOnlyMemory<Guid>), "[\"00000000-0000-0000-0000-000000000001\"]", "[\"00000000-0000-0000-0000-000000000001\"]"), (typeof(ReadOnlyMemory<char>), "\"abc\"", "\"abc\""), (typeof(Memory<char>), "\"abc\"", "\"abc\""), (typeof(Memory<char>), "[\"a\"]", "!expected a text"),
+            (typeof(StringBuilder), "\"abc\"", "\"abc\""), (typeof(StringBuilder), "{Capacity: 5}", "!expected a text"), (typeof(StringBuilder), "5", "!expected a text"), (typeof(List<StringBuilder>), "[\"a\", null]", "[\"a\",null]"),
+            (typeof(JsonElement), "{a: [1, 2.5, \"x\", null, true]}", "{\"a\":[1,2.5,\"x\",null,true]}"), (typeof(JsonElement), "null", "null"), (typeof(JsonElement?), "null", "null"), (typeof(JsonElement), "9007199254740993", "9007199254740993"), (typeof(JsonNode), "[1]", "[1]"), (typeof(JsonNode), "\"x\"", "\"x\""), (typeof(JsonObject), "{a: 1}", "{\"a\":1}"), (typeof(JsonObject), "[1]", "!expected JsonObject"), (typeof(JsonArray), "[{a: 1}]", "[{\"a\":1}]"), (typeof(JsonArray), "1", "!expected JsonArray"), (typeof(JsonDocument), "{a: 1}", "{\"a\":1}"), (typeof(Dictionary<string, JsonElement>), "{a: [1]}", "{\"a\":[1]}"), (typeof(JsonElement[]), "[1, \"a\"]", "[1,\"a\"]"),
+            (typeof(JsonElement), "range(0, 3)", "[0,1,2]"), (typeof(ConcurrentBag<int>), "[1]", "[1]"), (typeof(List<List<List<List<int>>>>), "[[[[1]]]]", "[[[[1]]]]"),
             (typeof(Dictionary<RecStruct, int>), "{a: 1}", "!invalid key 'a'"), (typeof(Dictionary<Bits, int>), "{A: 1}", "{\"A\":1}"), (typeof(Dictionary<Bits, int>), "{Z: 1}", "!invalid key 'Z'"), (typeof(Dictionary<int, int>), "{\"1\": 2}", "{\"1\":2}"), (typeof(SortedDictionary<object, int>), "{a: 1, b: 2}", "{\"a\":1,\"b\":2}"), (typeof(ExpandoObject), "{a: 1}", "!unsupported map type"), (typeof(ImmutableDictionary<string, int>), "{a: 1}", "!cannot construct"),
             (typeof(Bits), "\"A, B\"", "\"A, B\""), (typeof(Bits), "64", "!expected one of"), (typeof(Small), "200", "\"X\""), (typeof(Small), "1", "!expected one of"),
             (typeof(Rec), "{A: 1}", "{\"A\":1,\"B\":\"b\"}"), (typeof(RecStruct?), "{X: 1}", "{\"X\":1,\"Y\":0}"), (typeof(Frozen), "{X: 1}", "{\"X\":1}"), (typeof((int, string)), "{Item2: \"a\"}", "{\"Item1\":0,\"Item2\":\"a\"}"), (typeof(Tuple<int, string>), "{Item1: 1, Item2: \"a\"}", "{\"Item1\":1,\"Item2\":\"a\"}"), (typeof(Of<Of<Of<int>>>), "{V: {V: {V: 1}}}", "{\"V\":{\"V\":{\"V\":1,\"L\":null},\"L\":null},\"L\":null}"),
@@ -462,6 +476,54 @@ namespace Rql.Tests
             Assert.Equal("1", Json(e.Execute("k | select V.Result.N").Rows![0][0]));
             e.AddSource("p", () => new Box { V = new TaskCompletionSource<Self>().Task });
             Assert.True(InTime(() => e.Execute("p | recurse")).Ok);
+        }
+
+        [Fact]
+        public void ContentIsPresentedAsTheValue()
+        {
+            string Show(object v) { var r = new RqlEngine().Present(v); return !r.Ok ? "!" + r.Diagnostics[0].Code : r.HasValue ? "=" + Json(r.Value) : r.Total + ":" + string.Join(" ", r.Items!.Select(Json)); }
+            foreach (var (value, expected) in new (object, string)[]
+            {
+                (JsonDocument.Parse("[1,{\"a\":[2]}]").RootElement, "2:1 {\"a\":[2]}"), (JsonDocument.Parse("[]"), "0:"), (JsonDocument.Parse("{\"a\":1}"), "={\"a\":1}"), (JsonValue.Create("x")!, "=\"x\""), (new JsonArray(1, 2), "2:1 2"), (default(JsonElement), "=null"),
+                (JsonSerializer.SerializeToElement(Enumerable.Range(0, 300)), "300:" + string.Join(" ", Enumerable.Range(0, 300))),
+                (new StringBuilder("x"), "=\"x\""), ("abc".AsMemory(), "=\"abc\""), (new Memory<int>(Enumerable.Range(0, 30).ToArray()), "30:" + string.Join(" ", Enumerable.Range(0, 30))), (Cyclic(() => JsonDocument.Parse("1"), o => ((IDisposable)o).Dispose()), "!getter-threw"),
+            })
+                Assert.Equal(expected, Show(value));
+        }
+
+        private class Timed
+        {
+            public DateTime At { get; set; } = new DateTime(2020, 1, 2, 0, 0, 0, DateTimeKind.Utc);
+            public DateTime Local { get; set; } = new DateTime(2020, 1, 2, 3, 0, 0, DateTimeKind.Utc).ToLocalTime();
+            public DateTime? Maybe { get; set; } = new DateTime(2020, 1, 2, 3, 4, 5);
+            public DateTimeOffset Off { get; set; } = new DateTimeOffset(2020, 1, 2, 0, 0, 0, TimeSpan.FromHours(2));
+            public DateOnly Day { get; set; } = new DateOnly(2020, 1, 2);
+            public TimeOnly Time { get; set; } = new TimeOnly(3, 4);
+            public TimeSpan Span { get; set; } = new TimeSpan(1, 2, 30, 0);
+            public Guid Id { get; set; } = new Guid("0f8fad5b-d9cb-469f-a165-70867728950e");
+            public Uri Uri { get; set; } = new Uri("https://a.b/#x");
+            public Version Version { get; set; } = new Version(1, 2, 3);
+            public List<DateOnly> Days { get; set; } = new List<DateOnly> { new DateOnly(2020, 1, 2) };
+            public string Text { get; set; } = "2020-01-02";
+        }
+
+        [Theory]
+        [InlineData("At == \"2020-01-02\"", true), InlineData("At == \"2020-01-02T00:00:00.0000000Z\"", true), InlineData("\"2020-01-02\" == At", true), InlineData("At != \"2020-01-02\"", false), InlineData("At == \"2020-01-03\"", false), InlineData("At == \"02/01/2020\"", false), InlineData("At != \"02/01/2020\"", true)]
+        [InlineData("At < \"2020-01-03\"", true), InlineData("\"2020-01-03\" < At", false), InlineData("At >= \"2020-01-02\"", true), InlineData("At < \"soon\"", null), InlineData("\"soon\" < At", null), InlineData("At in [\"x\", \"2020-01-02\"]", true), InlineData("At == 5", null), InlineData("At == Off", null)]
+        // An offset makes an instant, on any machine; a date of no kind is compared by the clock time written.
+        [InlineData("At == \"2020-01-02T02:00:00+02:00\"", true), InlineData("At == \"2020-01-02T00:00:00+02:00\"", false), InlineData("Local == \"2020-01-02T05:00:00+02:00\"", true), InlineData("Local < \"2020-01-02T03:00:01Z\"", true), InlineData("Maybe == \"2020-01-02T03:04:05+09:00\"", true), InlineData("Maybe == \"2020-01-02T03:04:05Z\"", true)]
+        [InlineData("Maybe == \"2020-01-02T03:04:05\"", true), InlineData("Maybe < \"2020-01-02\"", false)]
+        [InlineData("Off == \"2020-01-01T22:00:00Z\"", true), InlineData("Off == \"2020-01-02\"", false), InlineData("Off > \"2020-01-01T22:00:00+01:00\"", true)]
+        [InlineData("Day == \"2020-01-02\"", true), InlineData("Day > \"2019-12-31\"", true), InlineData("Days contains \"2020-01-02\"", true), InlineData("Days == [\"2020-01-02\"]", true), InlineData("Days.any($ < \"2021-01-01\")", true)]
+        [InlineData("Time == \"03:04\"", true), InlineData("Time < \"03:05\"", true), InlineData("Span == \"1.02:30:00\"", true), InlineData("Span > \"00:01:00\"", true), InlineData("Span == \"30\"", false)]
+        [InlineData("Id == \"0F8FAD5B-D9CB-469F-A165-70867728950E\"", true), InlineData("Id == \"x\"", false), InlineData("Uri == \"https://a.b/#x\"", true), InlineData("Uri == \"https://a.b/#y\"", false), InlineData("Uri < \"z\"", null), InlineData("Version == \"1.2.3\"", true), InlineData("Version < \"1.10\"", true)]
+        [InlineData("Text == \"2020-01-02\"", true), InlineData("Text == Day", true), InlineData("Day == Text", true), InlineData("Day == null", false)]
+        public void TextScalarsCompareWithTheirText(string condition, bool? expected)
+        {
+            var e = new RqlEngine();
+            e.AddSource("t", () => new Timed());
+            bool Keeps(string c) { var r = e.Execute("t | where " + c); Assert.True(r.Ok, r.Diagnostics.FirstOrDefault()?.Message); return r.Items!.Count == 1; }
+            Assert.Equal((expected == true, expected == false), (Keeps(condition), Keeps($"not ({condition})")));
         }
     }
 }

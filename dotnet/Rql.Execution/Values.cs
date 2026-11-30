@@ -294,6 +294,20 @@ namespace Rql.Execution
         private static readonly string[] TimeFormats = { "HH:mm", "HH:mm:ss", "HH:mm:ss.FFFFFFF" };
 #endif
 
+        /// <summary>
+        /// The text of a scalar as a value to compare <paramref name="of"/> with. A date's text with an offset is an instant: compared as
+        /// one with a UTC or local DateTime, by the clock time it is written in with one of neither kind, never by this machine's time zone.
+        /// </summary>
+        public static bool TryTextFor(string s, object of, out object? value)
+        {
+            if (!TryText(s, of.GetType(), out value)) return false;
+            if (!(of is DateTime date) || ((DateTime)value!).Kind == DateTimeKind.Unspecified) return true;
+            if (!TryText(s, typeof(DateTimeOffset), out var instant)) return false;
+            var at = (DateTimeOffset)instant!;
+            value = date.Kind == DateTimeKind.Utc ? at.UtcDateTime : date.Kind == DateTimeKind.Local ? at.LocalDateTime : at.DateTime;
+            return true;
+        }
+
         public static bool TryText(string s, Type t, out object? value)
         {
             var culture = CultureInfo.InvariantCulture;

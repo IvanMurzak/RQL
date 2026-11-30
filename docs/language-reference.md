@@ -136,8 +136,8 @@ Spec: [§4.1](../spec/semantics.md#41-comparison), [§4.2](../spec/semantics.md#
 
 | Operator | Meaning |
 |---|---|
-| `==` `!=` | numbers numerically, strings case-sensitively, enums by name (see enum names below) or number, objects by identity, **lists by value** (in order), **structs of one type member by member** (recursively; type adapters may answer first, e.g. vectors within a tolerance) |
-| `<` `<=` `>` `>=` | numbers, strings (ordinal), enums (underlying value) |
+| `==` `!=` | numbers numerically, strings case-sensitively, enums by name (see enum names below) or number, dates / times / ids / URIs / versions with their text (`Born == "2020-01-02"`), objects by identity, **lists by value** (in order), **structs of one type member by member** (recursively; type adapters may answer first, e.g. vectors within a tolerance) |
+| `<` `<=` `>` `>=` | numbers, strings (ordinal), enums (underlying value), dates / times / versions (with each other or with their text) |
 | `contains` · `starts-with` · `ends-with` | case-insensitive on strings; `contains` on a list is membership |
 | `matches "regex"` | case-insensitive regex (portable subset: literals, `. * + ? ^ $ [] () \|`, `\d \w \s`) |
 | `in [a, b]` · `not in` | `==` against each element (`x in [[1, 2], [3, 4]]` works) |

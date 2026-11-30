@@ -987,7 +987,10 @@ namespace Rql.Execution
                     if (!TryInstantiate(concreteMap, out var mapObj, out why)) return false;
                     map = (IDictionary)mapObj;
                 }
-                if (kernel.ConversionsOff && literal.Count > 0 && (V.TextExample(keyType) != null || V.IsWideNumber(keyType)))
+                // A key's converter is run neither while a value is only checked nor before every overload without it was tried.
+                bool converted = model.Info(keyType).ReadConversion != null && kernel.KindOf(keyType) != LiteralKind.Engine;
+                bool convert = converted && !probe && (!kernel.ConversionsOff || keyType.IsEnum);
+                if (kernel.ConversionsOff && literal.Count > 0 && ((converted && !keyType.IsEnum) || V.TextExample(keyType) != null || V.IsWideNumber(keyType)))
                 {
                     kernel.ConversionSkipped = true;
                     why = $"invalid key '{literal.Keys.First()}' for {TypeModel.FriendlyName(target)}";
@@ -996,9 +999,13 @@ namespace Rql.Execution
                 }
                 foreach (var kv in literal)
                 {
-                    if (!Compiler.TryCoerceKey(kv.Key, keyType, out var key, kernel.Types) || key == null) { why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}"; depth = 1; return false; }
+                    if (!Compiler.TryCoerceKey(kv.Key, keyType, out var key, kernel.Types, convert) || key == null)
+                    {
+                        if (converted && probe && !kernel.ConversionsOff) key = kv.Key; // its converter may take it
+                        else { kernel.ConversionSkipped |= converted; why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}"; depth = 1; return false; }
+                    }
                     if (!Convert(kernel, kv.Value, valueType, probe, outer, out var mv, out var w, out var d)) { why = $"'{kv.Key}': {w}"; depth = d + 1; return false; }
-                    try { if (map != null) map[key] = mv; }
+                    try { if (map != null) map[key!] = mv; }
                     catch (Exception ex) when (!(ex is OutOfMemoryException)) { why = $"'{kv.Key}': {ex.Message}"; return false; }
                 }
                 result = map;
@@ -1007,7 +1014,16 @@ namespace Rql.Execution
             if (info.Kind != TypeKind.Object && info.Kind != TypeKind.Struct) { why = $"an object literal cannot become {TypeModel.FriendlyName(target)}"; return false; }
 
             var concrete = target;
-            if (literal.TryGetValue("$type", out var typeName))
+            var discriminators = info.Discriminators;
+            // The author's name for "$type" (spec §13 "Serializer attributes").
+            if (discriminators?.Key is string typeKey && literal.ContainsKey(typeKey) && !literal.ContainsKey("$type") && info.Find(typeKey) == null)
+            {
+                var named = new ObjectValue();
+                foreach (var kv in literal) named[kv.Key == typeKey ? "$type" : kv.Key] = kv.Value;
+                literal = named;
+            }
+            if (literal.TryGetValue("$type", out var typeName) && discriminators?.Find(Compiler.ToText(typeName)) is Type derived && !model.IsExcludedType(derived)) concrete = derived;
+            else if (typeName != null || literal.ContainsKey("$type"))
             {
                 if (!(typeName is string tn)) { why = "\"$type\" must be a type name string"; return false; }
                 int loaded = AppDomain.CurrentDomain.GetAssemblies().Length;
@@ -1035,6 +1051,12 @@ namespace Rql.Execution
                 why = $"{model.Info(concrete).ShortName} is an engine object and cannot be built from an object literal; {kernel.RefusalAdvice(concrete)}";
                 return false;
             }
+            if (concrete != target && model.Info(concrete).ReadConversion is JsonConversion conversion)
+            {
+                var given = new ObjectValue();
+                foreach (var kv in literal) if (kv.Key != "$type") given[kv.Key] = kv.Value;
+                return ReadJson(kernel, conversion, given, concrete, probe, out result, out why);
+            }
             if (concrete.IsAbstract || concrete.IsInterface)
             {
                 why = $"{TypeModel.FriendlyName(concrete)} is abstract; add \"$type\" to choose a concrete type";
@@ -1060,7 +1082,7 @@ namespace Rql.Execution
             bool factory = probe && kernel.HasFactory(concrete);
             if (probe)
             {
-                if (factory) byConstructor &= !literal.Keys.All(k => k == "$type" || ci.Find(k)?.CanWrite == true);
+                if (factory) byConstructor &= !literal.Keys.All(k => k == "$type" || ci.FindKey(k)?.InLiterals == true);
                 else if (!byConstructor && !Instantiable(concrete, out why)) return false;
             }
             else
@@ -1094,12 +1116,12 @@ namespace Rql.Execution
                 k++;
                 if (kv.Key == "$type" || (slots != null && slots[k] >= 0)) continue;
                 depth = 1;
-                var m = ci.Find(kv.Key);
+                var m = ci.FindKey(kv.Key);
                 if (m == null) { why = $"no member '{kv.Key}' on {ci.ShortName}"; return false; }
-                if (!m.CanWrite) { why = $"member '{m.Name}' of {ci.ShortName} is read-only"; return false; }
+                if (!m.InLiterals) { why = NotInLiterals(m, ci); return false; }
                 // Building a value assigns members, so the host's per-member write policy applies as for `set`.
                 if (kernel.WritePolicy != null) CheckWritePolicy(kernel, ci, m);
-                if (!Convert(kernel, kv.Value, m.Type, probe, inner, out var mv, out var w, out var d)) { why = $"'{m.Name}': {w}"; depth = d + 1; return false; }
+                if (!Convert(kernel, kv.Value, m.Type, probe, inner, out var mv, out var w, out var d, m.Conversion)) { why = $"'{m.Name}': {w}"; depth = d + 1; return false; }
                 if (probe) continue;
                 if (m.Validate?.Invoke(instance!, mv) is string rejected) { why = $"'{m.Name}': {rejected}"; return false; }
                 try { m.SetValue(instance!, mv); }
@@ -1109,6 +1131,10 @@ namespace Rql.Execution
             result = instance;
             return true;
         }
+
+        private static string NotInLiterals(MemberAccessor m, TypeInfo info) => m.IgnoredBy != null
+            ? $"member '{m.Name}' of {info.ShortName} is marked {m.IgnoredBy}: a literal cannot set it"
+            : $"member '{m.Name}' of {info.ShortName} is read-only";
 
         private static void CheckWritePolicy(RqlKernel kernel, TypeInfo info, MemberAccessor member)
         {
@@ -1127,7 +1153,7 @@ namespace Rql.Execution
             if (!info.Parameterless) return info.Construction.ByConstructor;
             // Its other constructors are looked up only when a key needs one: such types are built as fast as ever.
             foreach (var key in literal.Keys)
-                if (key != "$type" && info.Find(key) is MemberAccessor m && !m.CanWrite && info.Construction.Candidates.Any(c => c.Find(key, m) >= 0)) return true;
+                if (key != "$type" && info.FindKey(key) is MemberAccessor m && !m.InLiterals && info.Construction.Candidates.Any(c => c.Find(key, m) >= 0)) return true;
             return false;
         }
 
@@ -1157,8 +1183,7 @@ namespace Rql.Execution
                     k++;
                     bound[k] = -1;
                     if (key == "$type") continue;
-                    var m = info.Find(key);
-                    int p = c.Find(key, m);
+                    int p = c.FindKey(info, key, out var m);
                     if (p >= 0)
                     {
                         if (!named[p])
@@ -1169,7 +1194,7 @@ namespace Rql.Execution
                             continue;
                         }
                     }
-                    else if (m != null && m.CanWrite) continue;
+                    else if (m != null && m.InLiterals) continue;
                     unknown++;
                     failing ??= key;
                 }
@@ -1188,7 +1213,7 @@ namespace Rql.Execution
             }
             if (best.Count == 0)
             {
-                var assigned = info.Members.Where(m => m.CanWrite).Select(m => m.Name).ToList();
+                var assigned = info.Members.Where(m => m.InLiterals).Select(m => m.Name).ToList();
                 why = FailingKey(info, nearest!, nearestKey) + "; constructors: "+ Signatures(kernel.Types, info.Construction.Candidates) + (assigned.Count > 0 ? "; " + Suggest.MemberList(assigned) : "");
                 return false;
             }
@@ -1220,12 +1245,11 @@ namespace Rql.Execution
 
         private static string FailingKey(TypeInfo info, ConstructorCandidate c, string key)
         {
-            var m = info.Find(key);
-            int p = c.Find(key, m);
+            int p = c.FindKey(info, key, out var m);
             if (p >= 0) return $"parameter '{c.Parameters[p].Name}' is named twice";
-            if (m != null) return $"member '{m.Name}' of {info.ShortName} is read-only";
+            if (m != null) return NotInLiterals(m, info);
             var names = info.Construction.Candidates.SelectMany(x => x.Parameters).Where(x => x.Nameable).Select(x => x.Label)
-                .Concat(info.Members.Where(x => x.CanWrite).Select(x => x.Name)).Distinct().ToList();
+                .Concat(info.Members.Where(x => x.InLiterals).Select(x => x.Name)).Distinct().ToList();
             var close = Suggest.Closest(key, names, 1);
             return $"no parameter or member '{key}' on {info.ShortName}" + (close.Count > 0 ? $" (did you mean '{close[0]}'?)" : "");
         }
@@ -1263,7 +1287,7 @@ namespace Rql.Execution
                 if (slot < 0) continue;
                 var p = ps[slot];
                 if (kernel.WritePolicy != null) CheckWritePolicy(kernel, info, p.PolicyMember);
-                if (!Convert(kernel, kv.Value, p.Type, probe, info.IsObject ? null : outer, out var v, out var w, out var d)) { why = $"'{p.Label}': {w}"; depth = d + 1; return false; }
+                if (!Convert(kernel, kv.Value, p.Type, probe, info.IsObject ? null : outer, out var v, out var w, out var d, p.Member?.Conversion)) { why = $"'{p.Label}': {w}"; depth = d + 1; return false; }
                 args[slot] = v;
             }
             if (probe) { depth = 0; return true; }
@@ -1335,6 +1359,36 @@ namespace Rql.Execution
         internal static bool Nested(RqlKernel kernel, object? v, Type target, out object? result, out string why, object? outer, bool probe) =>
             Convert(kernel, v, target, probe, outer, out result, out why, out _);
 
+        /// <summary>A literal as a JSON value, a text buffer or a memory (spec §8).</summary>
+        private static bool ToContent(RqlKernel kernel, object? v, Type target, bool probe, object? outer, out object? result, out string why, out int depth)
+        {
+            result = null;
+            depth = 0;
+            why = "expected " + (Content.IsText(target) ? "a text" : kernel.Types.FriendlyNameOf(target));
+            if (kernel.ConversionsOff)
+            {
+                kernel.ConversionSkipped = true;
+                return false;
+            }
+            if (Content.IsText(target))
+            {
+                if (!V.IsString(v)) return false;
+                if (!probe) result = Content.FromText(target, V.AsString(v!));
+                return true;
+            }
+            if (Content.IsJson(target))
+            {
+                if (!JsonForm.TryOf(kernel.Types, v, probe, out var json, out var no)) { why = no; return false; }
+                if (probe && json == null) return true; // a value whose converter decides
+                result = Content.FromJson(target, json);
+                return result != null;
+            }
+            if (!Convert(kernel, v, Content.ArrayOf(target), probe, outer, out var items, out why, out depth)) return false;
+            if (probe || (result = Content.FromArray(target, (Array)items!)) != null) return true;
+            why = $"{kernel.Types.FriendlyNameOf(target)} cannot be made on this runtime";
+            return false;
+        }
+
         /// <summary>An integer as <paramref name="target"/> by its exact value, never through a double.</summary>
         private static bool Integer(BigInteger v, Type target, out object? result, out string why)
         {
@@ -1351,7 +1405,30 @@ namespace Rql.Execution
         /// <summary>Stands for the object a probed literal would build (nothing is constructed), so its nested values have an outer.</summary>
         private static readonly object ProbeOuter = new object();
 
-        private static bool Convert(RqlKernel kernel, object? v, Type target, bool probe, object? outer, out object? result, out string why, out int depth)
+        /// <summary>
+        /// A literal through the converter of its type or member (spec §13 "Serializer attributes"), which is the author's code: a
+        /// probe does not run it, and overload resolution asks for it only when nothing else fits.
+        /// </summary>
+        private static bool ReadJson(RqlKernel kernel, JsonConversion conversion, object? v, Type target, bool probe, out object? result, out string why)
+        {
+            result = null;
+            if (kernel.ConversionsOff && (probe || !target.IsEnum))
+            {
+                kernel.ConversionSkipped = true;
+                why = "expected " + TypeModel.FriendlyName(target);
+                return false;
+            }
+            return probe ? JsonForm.TryOf(kernel.Types, v, true, out _, out why) : conversion.TryRead(kernel.Types, v, target, out result, out why);
+        }
+
+        /// <summary>What an enum takes whose converter writes other texts than its names; null: its names.</summary>
+        private static string? EnumTexts(TypeModel model, Type type) =>
+            model.Info(type).EnumTexts is { } texts && !texts.SequenceEqual(Enum.GetNames(type)) ? "expected one of " + string.Join(", ", texts) : null;
+
+        private static bool IsLiteral(object? v) => v is string || v is bool || v is double || v is ObjectValue || v is List<object?> || (v is long && V.Exact(v) != null);
+
+        /// <param name="conversion">The converter of the member the value is for; null: that of the target type, if any.</param>
+        private static bool Convert(RqlKernel kernel, object? v, Type target, bool probe, object? outer, out object? result, out string why, out int depth, JsonConversion? conversion = null)
         {
             var model = kernel.Types;
             why = "";
@@ -1362,11 +1439,16 @@ namespace Rql.Execution
             if (v == null)
             {
                 if (!target.IsValueType || under != null) return true;
+                // Null is a value of JSON, and of a struct whose converter takes it.
+                if (Content.IsJson(target)) return ToContent(kernel, null, target, probe, outer, out result, out why, out depth);
+                conversion ??= model.Info(target).ReadConversion;
+                if (conversion != null && !target.IsEnum) return ReadJson(kernel, conversion, null, target, probe, out result, out why);
                 why = "null is not allowed for " + TypeModel.FriendlyName(target);
                 return false;
             }
             if (under != null) target = under;
-            if (target == typeof(object) || target.IsInstanceOfType(v)) { result = v; return true; }
+            // A literal for a member with its own converter is its JSON form, also where it happens to be of the member's type.
+            if ((conversion == null || !IsLiteral(v)) && (target == typeof(object) || target.IsInstanceOfType(v))) { result = v; return true; }
 
             if ((model.Caps & AdapterCaps.Coerce) != 0)
             {
@@ -1396,8 +1478,6 @@ namespace Rql.Execution
                 }
             }
 
-            if (v is ObjectValue literal) return TryConstruct(kernel, literal, target, probe, outer, out result, out why, out depth);
-
             // The host's text form for struct / object types no adapter handled (spec §8).
             if (kernel.TextCoercion != null && V.IsString(v) && target != typeof(string) && !target.IsEnum && !target.IsPrimitive
                 && !V.IsNumericType(target) && (target.IsValueType || model.Info(target).Kind == TypeKind.Object))
@@ -1414,6 +1494,20 @@ namespace Rql.Execution
                 }
             }
 
+            if (conversion == null || model.Info(target).IdentityAdapters.Length > 0) conversion = model.Info(target).ReadConversion;
+            if (conversion != null && kernel.KindOf(target) != LiteralKind.Engine)
+            {
+                bool read = ReadJson(kernel, conversion, v, target, probe, out result, out why);
+                if (!target.IsEnum || (probe && read)) return read;
+                if (read && (Enum.IsDefined(target, result!) || target.IsDefined(typeof(FlagsAttribute), false))) return true;
+                result = null;
+                // The text or number it writes an entry as, given another way ("1" as 1), then an entry's name.
+                if (!probe && Compiler.ScalarKey(v) is string written && model.Info(target).EntriesByText is { } entries && entries.TryGetValue(written, out result)) return true;
+                result = null;
+            }
+            if (Content.Is(target)) return ToContent(kernel, v, target, probe, outer, out result, out why, out depth);
+            if (v is ObjectValue literal) return TryConstruct(kernel, literal, target, probe, outer, out result, out why, out depth);
+
             if (target.IsEnum)
             {
                 if (v is string s)
@@ -1421,11 +1515,11 @@ namespace Rql.Execution
                     // Enum name resolution (spec §8): exact, qualified, case-insensitive, entry prefix; ambiguity refused.
                     if (EnumNames.Resolve(target, s, model.AliasesOf(target), out var parsed, out var refused) != EnumNames.Outcome.Found)
                     {
-                        why = refused!;
+                        why = EnumTexts(model, target) ?? refused!;
                         return false;
                     }
                     if (Enum.IsDefined(target, parsed!) || target.IsDefined(typeof(FlagsAttribute), false)) { result = parsed; return true; }
-                    why = EnumNames.Expected(target);
+                    why = EnumTexts(model, target) ?? EnumNames.Expected(target);
                     return false;
                 }
                 if (V.Integer(v) is BigInteger n)
@@ -1437,7 +1531,7 @@ namespace Rql.Execution
                     }
                     catch (OverflowException) { } // no entry has it
                 }
-                why = EnumNames.Expected(target);
+                why = EnumTexts(model, target) ?? EnumNames.Expected(target);
                 return false;
             }
 

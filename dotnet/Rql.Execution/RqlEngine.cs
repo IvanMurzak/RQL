@@ -281,6 +281,50 @@ namespace Rql.Execution
         public MutationPolicy Mutations { get; } = new MutationPolicy();
         public string RuntimeName { get; set; } = "dotnet";
 
+        /// <summary>
+        /// The serializer options the [JsonConverter]s of types and members get (spec §13 "Serializer attributes"): the host's own,
+        /// e.g. <c>() => reflector.JsonSerializerOptions</c>. Asked for each conversion; null (or a null answer): the serializer's defaults.
+        /// </summary>
+        public Func<System.Text.Json.JsonSerializerOptions?>? JsonOptions
+        {
+            get => Types.JsonOptions;
+            set
+            {
+                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
+                Types.JsonOptions = value;
+            }
+        }
+
+        /// <summary>
+        /// Whether serializer attributes ([JsonConverter], [JsonIgnore], [JsonPropertyName], …, spec §13) apply; true by default.
+        /// Set it before queries run.
+        /// </summary>
+        public bool SerializerAttributes
+        {
+            get => Types.SerializerAttributes;
+            set
+            {
+                if (value == Types.SerializerAttributes) return;
+                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
+                Types.SerializerAttributes = value;
+                InvalidateKnownMembers();
+            }
+        }
+
+        /// <summary>
+        /// Told once per type, for the host's log, what RQL does not do with it (a Newtonsoft.Json converter, spec §13): the
+        /// type and the text. May be called from any thread that meets a type; what it throws is ignored.
+        /// </summary>
+        public Action<Type, string>? TypeWarning
+        {
+            get => Types.TypeWarning;
+            set
+            {
+                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
+                Types.TypeWarning = value;
+            }
+        }
+
         /// <summary>Liveness check for explicitly destroyed objects (Unity/Unreal style). Null = always alive.</summary>
         public Func<object, bool>? IsAlive
         {
@@ -621,24 +665,37 @@ namespace Rql.Execution
         }
 
         /// <summary>
+        /// Host API: as <see cref="TryEvaluateValue"/> for a value that needs no evaluation, coerced as it is; a
+        /// <see cref="System.Text.Json.JsonElement"/> reaches a type's converter, or a JSON value, with every digit it has.
+        /// </summary>
+        public bool TryConvertValue(object? raw, Type target, out object? value, out string? error)
+        {
+            value = null;
+            var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(new LitExpr(null), Array.Empty<Stage>()));
+            using var running = x.Run();
+            try { return Coerce.TryTo(x.Kernel, raw, target, out value, out error); }
+            catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
+        }
+
+        /// <summary>
         /// Host API: how object literals of <paramref name="type"/> may be written (spec §4.5), for texts that describe types to
         /// agents: the sets of keys a literal may name together, besides <c>"$type"</c>. One set, the writable members, for a type
         /// built by assigning members; one per constructor that adds keys otherwise (the more specific sets only). Any subset of a
         /// set is accepted, except that a type which also has a parameterless constructor needs a read-only member's key to use
-        /// another one. Empty for types literals never build (engine objects, collections, scalars).
+        /// another one. Empty for types literals never build (engine objects, collections, scalars, types read by a converter).
         /// </summary>
         public IReadOnlyList<IReadOnlyList<LiteralKey>> LiteralShapes(Type type)
         {
             var info = Types.Info(Nullable.GetUnderlyingType(type) ?? type);
             bool constructors = BuiltByConstructor(info, out var kind);
-            return (info.IsObject || info.IsStruct) && kind != LiteralKind.Engine ? info.Construction.Shapes(info, constructors) : Array.Empty<IReadOnlyList<LiteralKey>>();
+            return (info.IsObject || info.IsStruct) && info.ReadConversion == null && !info.IsContent && kind != LiteralKind.Engine ? info.Construction.Shapes(info, constructors) : Array.Empty<IReadOnlyList<LiteralKey>>();
         }
 
         /// <summary>Whether literals of a type (or some of them) go through a constructor; one an adapter's factory builds does not.</summary>
         internal bool BuiltByConstructor(Rql.Execution.TypeInfo info, out LiteralKind kind)
         {
             kind = new RqlKernel(Types, Mutations).KindOf(info.Type);
-            return kind == LiteralKind.Value && (info.IsObject || info.IsStruct) && info.FactoryAdapters.Length == 0 && info.Construction.ByConstructor;
+            return kind == LiteralKind.Value && (info.IsObject || info.IsStruct) && info.ReadConversion == null && !info.IsContent && info.FactoryAdapters.Length == 0 && info.Construction.ByConstructor;
         }
 
         // A standalone value has no current item, so a bare word (an enum value such as Low) can only mean its text.
@@ -672,10 +729,17 @@ namespace Rql.Execution
             using var running = x.Run();
             var enc = new Encoder(x, expand);
             var info = value == null ? null : Types.Info(value.GetType());
+            if (info != null && (info.IsContent || info.WriteConversion != null))
+            {
+                try { if (enc.Presented(value!, info) is QueryResult presented) return presented; }
+                catch (RqlException ex) { return QueryResult.Fail(new[] { ex.ToDiagnostic() }); }
+                catch (Exception ex) when (info.IsContent && V.Host(ex)) { return QueryResult.Fail(new[] { V.ReadFailed(value!, ex).ToDiagnostic() }); } // a disposed document
+            }
             if (value == null || info!.Kind == TypeKind.Scalar || info.Kind == TypeKind.Enum)
                 return new QueryResult { Ok = true, Kind = ResultKind.Scalar, HasValue = true, Value = enc.Encode(value) };
-            if (info.Kind == TypeKind.List) return enc.Sequence(value);
-            return enc.Items(new List<object?> { value });
+            var r = info.Kind == TypeKind.List ? enc.Sequence(value) : enc.Items(new List<object?> { value });
+            r.CellErrors.AddRange(x.CellErrors);
+            return r;
         }
 
         /// <summary>The levels <see cref="Present"/> writes out unless the caller says otherwise.</summary>

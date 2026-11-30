@@ -1,0 +1,98 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+namespace Rql.Execution
+{
+    /// <summary>
+    /// Values that hold text, JSON or memory: shown as that content, which their members do not show, and written as it (spec §6, §8).
+    /// </summary>
+    internal static class Content
+    {
+        public static bool Is(Type t) => IsJson(t) || IsText(t) || IsMemory(t);
+
+        public static bool IsJson(Type t) => t == typeof(JsonElement) || t == typeof(JsonDocument) || typeof(JsonNode).IsAssignableFrom(t);
+
+        public static bool IsText(Type t) => t == typeof(StringBuilder) || t == typeof(Memory<char>) || t == typeof(ReadOnlyMemory<char>);
+
+        private static bool IsMemory(Type t) => t.IsGenericType && t.GetGenericTypeDefinition() is Type g && (g == typeof(Memory<>) || g == typeof(ReadOnlyMemory<>));
+
+        /// <summary>The JSON of a JSON value other than a JsonArray / JsonObject (those are a list and a map already); false for every other value.</summary>
+        public static bool TryJson(object v, out JsonElement json)
+        {
+            switch (v)
+            {
+                case JsonElement e: json = e; return true;
+                case JsonDocument d: json = d.RootElement; return true;
+                case JsonValue n:
+                    using (var copy = JsonDocument.Parse(n.ToJsonString())) json = copy.RootElement.Clone();
+                    return true;
+                default: json = default; return false;
+            }
+        }
+
+        /// <summary>At most <paramref name="max"/> characters of a text buffer, "…" marking the rest; null for every other value.</summary>
+        public static string? TextOf(object v, int max)
+        {
+            int length;
+            string text;
+            switch (v)
+            {
+                case StringBuilder b: length = b.Length; text = b.ToString(0, Cut(length, max)); break;
+                case Memory<char> m: length = m.Length; text = m.Slice(0, Cut(length, max)).ToString(); break;
+                case ReadOnlyMemory<char> r: length = r.Length; text = r.Slice(0, Cut(length, max)).ToString(); break;
+                default: return null;
+            }
+            return text.Length == length ? text : text + "…";
+        }
+
+        private static int Cut(int length, int max) => Math.Min(length, Math.Max(0, max));
+
+        /// <summary>At most <paramref name="max"/> elements of a memory and how many it has; null for every other value.</summary>
+        public static Array? Elements(object v, int max, out int length)
+        {
+            length = 0;
+            var t = v.GetType();
+            if (!IsMemory(t)) return null;
+            try
+            {
+                length = (int)t.GetProperty("Length")!.GetValue(v)!;
+                var part = t.GetMethod("Slice", new[] { typeof(int), typeof(int) })!.Invoke(v, new object[] { 0, Math.Min(length, max) });
+                return (Array)t.GetMethod("ToArray")!.Invoke(part, null)!;
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { throw V.ReadFailed(v, ex); } // also members a linker removed
+        }
+
+        /// <summary>The array type a memory is filled from.</summary>
+        public static Type ArrayOf(Type memory) => memory.GetGenericArguments()[0].MakeArrayType();
+
+        /// <summary>Null: the runtime has no constructor for it (a linker removed it).</summary>
+        public static object? FromArray(Type memory, Array items)
+        {
+            try { return Activator.CreateInstance(memory, items); }
+            catch (Exception ex) when (ex is MissingMethodException || ex is MemberAccessException || ex is NotSupportedException) { return null; }
+        }
+
+        public static object FromText(Type t, string text) =>
+            t == typeof(StringBuilder) ? new StringBuilder(text) : t == typeof(ReadOnlyMemory<char>) ? (object)text.AsMemory() : new Memory<char>(text.ToCharArray());
+
+        /// <summary>A JSON value of type <paramref name="t"/>; null when it is of another kind (a list for a JsonObject).</summary>
+        public static object? FromJson(Type t, JsonNode? json)
+        {
+            if (typeof(JsonNode).IsAssignableFrom(t)) return t.IsInstanceOfType(json) ? json : null;
+            var document = JsonDocument.Parse(json?.ToJsonString() ?? "null");
+            if (t == typeof(JsonDocument)) return document;
+            using (document) return document.RootElement.Clone();
+        }
+
+        /// <summary>What a literal of the type is, as a JSON Schema.</summary>
+        public static JsonObject Literal(Type t)
+        {
+            if (IsText(t)) return new JsonObject { ["type"] = "string" };
+            if (IsMemory(t) || t == typeof(JsonArray)) return new JsonObject { ["type"] = "array" };
+            return t == typeof(JsonObject) ? new JsonObject { ["type"] = "object" } : new JsonObject { ["description"] = "any JSON" };
+        }
+    }
+}

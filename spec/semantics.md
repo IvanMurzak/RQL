@@ -185,7 +185,13 @@ path; the same object reached by another query has another `$path`. Hosts expose
   type adapter's comparison answers first (§13). A list against a non-list, structs of different types and maps:
   `unknown` — including a struct against an object literal (§4.5), unless a type adapter's comparison answers. So
   `set` receipts (§8) count a struct written with the value it already has as unchanged. `in` / `contains` use the same equality, so `Tags in [["root"], []]` works.
-* `<`, `<=`, `>`, `>=`: numbers, strings (ordinal), enums (underlying value). Otherwise `unknown`.
+  A **text scalar** (.NET dates, times, ids, URIs, versions, §8) against a string compares with the value the string stands
+  for in the form it is written in (`Born == "2020-01-02"`, `Id == "0F8F…"` in any case, `Span == "1.02:30:00"`); a string that stands for none is
+  not equal (like an enum's). A date without a time is its midnight. A text without an offset is
+  compared by its clock time with a `DateTime` of any kind; one with an offset (or `Z`) is an instant, compared as one with a UTC or
+  local `DateTime` and by the clock time written with one of no kind; a `DateTimeOffset` needs the offset in the text.
+* `<`, `<=`, `>`, `>=`: numbers, strings (ordinal), enums (underlying value), text scalars of one type or against their text
+  (a string that stands for none is incomparable). Otherwise `unknown`.
 * `contains`, `starts-with`, `ends-with`: on strings — ordinal **case-insensitive** substring test.
   `contains` on a list — membership using `==`. Otherwise `unknown`.
 * `matches`: .NET-compatible regex subset (literal chars, `. * + ? ^ $ [] () |` and `\d \w \s`),
@@ -501,7 +507,9 @@ collections", §10); where that does not reach the end (an endless or too long s
 marker says so: `"…+?"`, `"…": "+?"`, `"<Type>[?]"`. A collection whose enumeration fails encodes the elements read before
 and then `{"$error": "getter-threw"}` (in a map under the key `"…"`), or that error alone when there is none. One encoded
 item or cell writes out at most 100 000 collections, structs and objects (nested lists of fresh lists multiply per level); the rest
-of it is `"…"`. A value of the runtime's reflection (a type, method, assembly) encodes as its name and its members are
+of it is `"…"`. Values that hold text or JSON encode as that content, bounded like any collection (.NET: `JsonElement`,
+`JsonDocument`, `JsonNode` as their JSON; `StringBuilder` and memory of characters as text, cut with `"…"` at `maxOutputBytes`;
+`Memory<T>` / `ReadOnlyMemory<T>` as the list of their elements), and their members are explicit-only (§13). A value of the runtime's reflection (a type, method, assembly) encodes as its name and its members are
 explicit-only (§13): through it everything loaded is reachable. Integers encode exactly (§12).
 Numbers: integral values without fraction; floats in shortest round-trip form of the *runtime's
 own precision* (a C# `float` 0.1f encodes as `0.1`, not `0.10000000149`; `(float)Math.PI / 2` as `1.5707964`, the
@@ -600,7 +608,8 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   never a string, a map or an enumerable object, §1.1; a value that is no list is never filled from one); text → a **text scalar** in the form
   it is encoded (.NET: `DateTime` / `DateTimeOffset` in ISO 8601 only, the latter with its offset, `DateOnly` as `yyyy-MM-dd`,
   `TimeOnly` as `HH:mm[:ss[.fffffff]]`, `TimeSpan` as `[d.]hh:mm:ss[.fffffff]`, `Guid`, `Uri`, `Version`; also as map keys
-  and in text), and an integer's digits → an integer type wider than 64 bits; object literal → map / constructed object, §4.5), then write. Writing through value types
+  and in text), and an integer's digits → an integer type wider than 64 bits; any literal → a JSON type (.NET `JsonElement`,
+  `JsonNode`, `JsonDocument`; null is JSON null for `JsonElement`), text → `StringBuilder` / memory of characters, a list → memory of its elements; object literal → map / constructed object, §4.5), then write. Writing through value types
   (`Transform.Position.x = 1`) MUST write back the modified copy to every enclosing value-type
   member up to the first reference object. Target member must be writable and allowed by
   policy (`readonly-member`, `permission-denied`). An indexed target (`set Tags[1] = "x"`) replaces an existing
@@ -638,8 +647,8 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
      binding by name; a literal next to other arguments is never bound by name.
 
   Both steps first run without constructors that bind arguments (§4.5 "Constructors") and without the conversions of text to
-  text scalars (map keys too) and to numbers wider than 64 bits; when no overload fits and a value needed one of them,
-  they run again with them. The same order decides between equal constructors (§4.5).
+  text scalars (map keys too), to numbers wider than 64 bits, to JSON, text buffers and memory, and by a type's own
+  converter (§13 "Serializer attributes"); when no overload fits and a value needed one of them, they run again with them. The same order decides between equal constructors (§4.5).
 
   Validators, batch validation, the before-write hook, receipts (`method` is the chosen overload's signature) and
   dry runs are the same whichever way the arguments were bound. When no overload fits, the stage fails with
@@ -1071,6 +1080,45 @@ from the target is `coercion-failed`, and so is a lookup that fails (its message
 eagerly (it then counts like a builder-registered type: `"$type"`, known names, schemas). .NET and TypeScript need no
 hook: .NET already sees every loaded type, and TypeScript registration (`TypeModel.register`, which `"$type"` and
 construction need) is public and callable at any time; it clears the subtype cache.
+
+**Serializer attributes** (.NET only; on unless the host switches them off: `RqlEngine.SerializerAttributes`). A type
+written for System.Text.Json means here what its author said. The rules concern **whole values**: literals, arguments and
+values shown in full. A path names the member itself: `select X`, `where X …` and `set X = …` read and write the member
+(not through its converter, whether it is ignored or not).
+
+* *Converters.* A class, struct, enum or interface with `[JsonConverter]` (also a derived attribute), and a member with
+  it, is read and written by that converter, wherever the value occurs: alone, nullable, in collections, as a map's key,
+  as a member or constructor parameter of another type. It is the **last adapter**: adapters that coerce (or the host's
+  text coercion), then adapters that encode, answer first, each for its own direction; types that literals never build (engine objects) and types with a
+  factory adapter are not read by it, and a type with an identity or liveness adapter is not written by it.
+  It gets a copy of the host's serializer options (`RqlEngine.JsonOptions`). It is used even where those have a converter for the type
+  (one for every enum, say), which System.Text.Json would prefer to a type's own; values nested in what it reads and writes are the serializer's.
+  * *Reading.* The value as JSON: numbers, text, booleans, lists, maps, object literals, enums (their names), text scalars, text
+    buffers, JSON values, values with a converter (what it writes). Any other object or struct is refused, never taken by its members. `null` is the converter's only for a struct; else it is null. A value that already is of the type bypasses it, except, for a member with a converter of its own,
+    text, booleans, doubles, lists and object literals (a live text cannot be told from a literal).
+    A converter that throws, makes a value of another type, cannot be created or cannot run on this runtime is `coercion-failed`
+    naming it; nothing is ever built member by member instead. `"$type"` naming a subtype with a converter passes the other keys to it.
+    Enums keep their entry names (§8): the converter is asked first, then the texts and numbers it writes its entries as (which keys and comparisons ask first), then the names.
+  * *Writing.* The converter of the runtime type, else of its nearest base class, else of its only interface that has one.
+    Lists in what it writes are bounded like any other. One that throws is `error(getter-threw)` (an enum's entry is then its name), and fails `Present` when it is the presented value itself.
+  * *Members.* All members of such a type are explicit-only, and only a member marked as identity or display (by attribute or
+    adapter) is one; `==` uses the type's own equality. Literals have no keys for it (`LiteralShapes` is empty), and `describe` shows as `literal` that
+    its converter decides. An enum's `values` are the texts its converter writes.
+  * *When it runs.* As often as a constructor would: once per value written, dry runs included, never while an overload is
+    only checked (§8: there any value that has a JSON form passes), and only after no overload took the value without it.
+* *Ignored members.* `[JsonIgnore]` (condition `Always`; the other conditions change nothing), Newtonsoft's `[JsonIgnore]` and
+  `[IgnoreDataMember]` make a member explicit-only, no key of a literal and no constructor parameter that can be named
+  (`coercion-failed`, "marked [JsonIgnore]"); it stays readable and settable by path. An `[RqlId]` / `[RqlDisplay]` mark on it
+  still holds. A `[NonSerialized]` field is no member.
+* *Names.* A literal's key may also be the `[JsonPropertyName]` (or Newtonsoft `[JsonProperty]` name) of a member, any case,
+  where no member (and no parameter of the constructor) has that name and only one has it as its JSON name. Results and `describe` show the member's own name.
+* *`[JsonInclude]`* on a public property whose setter is not public: a literal may set it, a path may not. On non-public
+  members: nothing. *`[JsonRequired]`*: nothing (a key left out is a zero, §4.5). *`[JsonExtensionData]`*: an ordinary map
+  member; unknown keys stay errors. *`[JsonConstructor]`*: §4.5.
+* *`[JsonDerivedType]`*: a discriminator (text or integer) of the target type is accepted as `"$type"`, and under the name
+  `[JsonPolymorphic]` gives it where that is no member's. Results do not show it.
+* Newtonsoft's `[JsonConverter]` on a type is **not run**; the host is told once per type (`RqlEngine.TypeWarning`) that it
+  needs an adapter. On an enum `StringEnumConverter` needs none.
 
 **Listing.** Engines list their registered adapters in registration order (.NET `RqlEngine.Adapters`, TypeScript
 `engine.adapters`, C++ `Engine::adapters()`). The members of adapters' target types, adapter-defined members included,

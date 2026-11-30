@@ -131,6 +131,8 @@ namespace Rql.Tests
             Assert.Equal($"{{\"V\":[{twenty},\"…+80\"]}}", Cut(hundred));
             Assert.Equal($"{{\"V\":[{twenty},\"…+80\"]}}", Cut(hundred.Where(_ => true)));
             Assert.Equal("{\"V\":{" + string.Join(",", hundred.Take(20).Select(i => $"\"k{i}\":{i}")) + ",\"…\":\"+80\"}}", Cut(hundred.ToDictionary(i => "k" + i)));
+            Assert.Equal($"{{\"V\":{{\"a\":[{twenty},\"…+80\"]}}}}", Cut(System.Text.Json.JsonDocument.Parse($"{{\"a\":{all}}}")));
+            Assert.Equal($"{{\"V\":[{twenty},\"…+80\"]}}", Cut(new Memory<int>(hundred)));
             Assert.Equal("{\"V\":{\"V\":{\"V\":\"…\"}}}", Cut(deep));
             Assert.Equal("{\"V\":{\"Next\":{\"Next\":{\"Next\":{\"$ref\":\"Chain@1\"},\"N\":8},\"N\":9},\"N\":10}}", Cut(Links(10)));
             Assert.Equal("{\"V\":{\"V\":{\"V\":{\"V\":\"int[][2]\"}}}}", Cut(new Holder { V = new Holder { V = new Holder { V = new[] { 1, 2 } } } }));

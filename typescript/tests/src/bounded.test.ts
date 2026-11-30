@@ -280,3 +280,17 @@ test('scalars are described as scalars', () => {
   e.addSource('v', () => [1, 'x', new Date(0)]);
   assert.deepEqual(run(e, 'v | describe').types?.map((d) => (d as { kind: string }).kind), ['scalar', 'scalar', 'scalar']);
 });
+
+test('a date compares with its text (§4.1)', () => {
+  const e = new RqlEngine();
+  e.addSource('t', () => ({ at: new Date(Date.UTC(2020, 0, 2)), text: '2020-01-02' }));
+  for (const [condition, expected] of [
+    ['at == "2020-01-02"', true], ['"2020-01-02T00:00:00" == at', true], ['at == "2020-01-02T02:00:00+02:00"', true], ['at != "2020-01-02"', false],
+    ['at == "2020-01-03"', false], ['at == "2020-02-30"', false], ['at == "02/01/2020"', false], ['at < "2020-01-03"', true], ['"2020-01-03" < at', false],
+    ['at == "2020-01-01T24:00:00"', false], ['at == "2020-01-02T00:00:00.0000001Z"', false], ['at < "2020-01-02T00:00:00.0000001Z"', true], ['at == "2020-01-02T23:00:00+23:00"', false], ['at == "2020-01-02Z"', false], ['at == "2020-01-02T00:00:00.000"', true],
+    ['at < "soon"', undefined], ['at in ["x", "2020-01-02"]', true], ['at == text', true], ['text == at', true],
+  ] as const) {
+    const keeps = (c: string): boolean => e.execute(`t | where ${c}`).items?.length === 1;
+    assert.deepEqual([condition, keeps(condition), keeps(`not (${condition})`)], [condition, expected === true, expected === false]);
+  }
+});

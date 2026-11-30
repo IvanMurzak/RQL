@@ -865,7 +865,8 @@ export function equal(x: Exec, a: unknown, b: unknown): Truth {
   }
   if (a instanceof EnumValue) return enumEqual(a, b);
   if (b instanceof EnumValue) return enumEqual(b, a);
-  if (typeof a === 'string') return typeof b === 'string' ? a === b : undefined;
+  if (typeof a === 'string') return typeof b === 'string' ? a === b : b instanceof Date ? dateOfText(a) === b.getTime() : undefined;
+  if (typeof b === 'string' && a instanceof Date) return dateOfText(b) === a.getTime();
   if (typeof a === 'boolean') return typeof b === 'boolean' ? a === b : undefined;
   if (typeof a !== 'object' || typeof b !== 'object') return undefined;
   if (a instanceof Date || b instanceof Date) return a instanceof Date && b instanceof Date ? a.getTime() === b.getTime() : undefined;
@@ -1021,8 +1022,21 @@ export function compare(model: TypeModel, a: unknown, b: unknown): number | unde
   }
   if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
   if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b);
-  if (a instanceof Date && b instanceof Date) return compareNumbers(a.getTime(), b.getTime());
-  return undefined;
+  // A date with a date or with the text of one (spec §4.1).
+  const da = a instanceof Date ? a.getTime() : b instanceof Date && typeof a === 'string' ? dateOfText(a) : undefined;
+  const db = b instanceof Date ? b.getTime() : a instanceof Date && typeof b === 'string' ? dateOfText(b) : undefined;
+  return da !== undefined && db !== undefined ? compareNumbers(da, db) : undefined;
+}
+
+/** The instant an ISO 8601 text stands for (UTC where it has no offset, as a Date is shown); undefined: none. */
+function dateOfText(text: string): number | undefined {
+  const m = /^(?!0000)(\d{4}-\d{2}-\d{2})(T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)?(\.\d{1,7})?(Z|[+-](?:0\d|1[0-3]):[0-5]\d|[+-]14:00)?$/.exec(text);
+  if (m === null || (m[2] === undefined && m[4] !== undefined) || (m[3] !== undefined && m[2]?.length !== 9)) return undefined;
+  // Finer than a Date's milliseconds: between two of them, so that it equals no Date.
+  const time = Date.parse(m[1] + (m[2] === undefined ? '' : m[2] + (m[4] ?? 'Z'))) + Number((m[3] ?? '').slice(1, 4).padEnd(3, '0')) + (Number((m[3] ?? '').slice(4)) > 0 ? 0.5 : 0);
+  // Date.parse rolls 2020-02-30 over on some engines: the day must be the one written.
+  const day = Date.parse(text.slice(0, 10));
+  return Number.isNaN(time) || Number.isNaN(day) || new Date(day).toISOString().slice(0, 10) !== text.slice(0, 10) ? undefined : time;
 }
 
 function ord(x: Exec, a: unknown, b: unknown, test: (c: number) => boolean): unknown {
