@@ -967,8 +967,23 @@ namespace Rql.Execution
             public int Assemblies { get; }
             public Type[] Named(string name) => _byName.TryGetValue(name, out var hits) ? Live(hits).ToArray() : Array.Empty<Type>();
             /// <summary>A constructed generic type by its C#-like name, "Pair&lt;int, Vector3&gt;".</summary>
-            public Type[] Constructed(TypeModel model, string name) => name.IndexOf('<') > 0 ? TypeNames.Find(model, name).Where(Concrete).ToArray() : Array.Empty<Type>();
-            private bool Concrete(Type t) => !t.IsAbstract && !t.IsInterface && !t.ContainsGenericParameters && _target.IsAssignableFrom(t);
+            public Type[] Constructed(TypeModel model, string name)
+            {
+                if (name.IndexOf('<') <= 0 || name.Length > 500) return Array.Empty<Type>();
+                // Every loaded type is looked at: once per name (display names are the model's own).
+                if (model.TypeDisplayName != null) return TypeNames.Find(model, name).Where(Concrete).ToArray();
+                if (!_constructed.TryGetValue(name, out var found))
+                {
+                    found = TypeNames.Find(model, name).Where(Concrete).Select(t => new TypeRef(t)).ToArray();
+                    if (_constructed.Count >= 256) _constructed.Clear();
+                    _constructed[name] = found;
+                }
+                return Live(found).ToArray();
+            }
+
+            private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TypeRef[]> _constructed = new System.Collections.Concurrent.ConcurrentDictionary<string, TypeRef[]>(StringComparer.Ordinal);
+
+            private bool Concrete(Type t) => t.IsConstructedGenericType && Nullable.GetUnderlyingType(t) == null && !t.IsAbstract && !t.IsInterface && !t.ContainsGenericParameters && _target.IsAssignableFrom(t);
             public IEnumerable<Type> All => _byName.Values.SelectMany(Live).Distinct();
             private static IEnumerable<Type> Live(TypeRef[] types) => types.Select(t => t.Type).Where(t => t != null)!;
         }
@@ -1352,9 +1367,10 @@ namespace Rql.Execution
                 var v = args[i];
                 if (ps[i].Type != m.Type)
                 {
-                    try { v = m.CanRead ? m.Getter(instance) : null; }
-                    catch (Exception ex) when (!(ex is OutOfMemoryException)) { v = null; }
-                    if (v == null && m.IsNeverNull) { why = $"'{ps[i].Label}': its value cannot be read, so it cannot be checked"; return false; }
+                    bool read = m.CanRead;
+                    try { v = read ? m.Getter(instance) : null; }
+                    catch (Exception ex) when (!(ex is OutOfMemoryException)) { read = false; }
+                    if (!read || (v == null && m.IsNeverNull)) { why = $"'{ps[i].Label}': its value cannot be read, so it cannot be checked"; return false; }
                 }
                 if (validate(instance, v) is string rejected) { why = $"'{ps[i].Label}': {rejected}"; return false; }
             }

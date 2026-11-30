@@ -457,7 +457,11 @@ export class Mutator {
         // Validation runs while the mutation is planned, before any write (spec §13).
         const rejected = slot.validate(container, co.value);
         if (rejected !== undefined) throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: ${rejected}`);
-        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old: slot.canRead ? safeGet(slot, container, lbl) : undefined, new: co.value, planned: co.value, writeOnly: !slot.canRead });
+        const old = slot.canRead ? safeGet(slot, container, lbl) : undefined;
+        // A wrapper reads null where there is no value (spec §13 "Members"): null could not be put back.
+        if ((old === null || old === undefined) && slot instanceof MemberSlot && slot.m.isNeverNull)
+          throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: the member has no value now, which a failed change could not restore`);
+        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, writeOnly: !slot.canRead });
       }
     }
 
@@ -1161,6 +1165,7 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
     if (isNullable(target) || reference) return { ok: true, value: null };
     // A type of its adapter may have a null; one that is not asked for null, or fails at it, has none.
     if (typeof t === 'object' && !(t instanceof EnumType) && t.kind === 'class' && model.hasCapability('coerce')) {
+      if (!laterConversion(rules)) return { ok: false, why: 'null is not allowed for ' + friendlyName(target, model) };
       try {
         for (const ad of model.adapterSetFor(t.ctor).coerce) {
           const r = ad.coerce!(null, t.ctor);
@@ -1214,13 +1219,13 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
       // Enum name resolution (spec §8): exact, qualified, case-insensitive, entry prefix; ambiguity refused.
       const r = t.resolve(v);
       if (!('value' in r)) return { ok: false, why: r.why };
-      return t.isDefined(r.value) || t.flags || (t.numeric && Number.isSafeInteger(r.value.value) && unnamed(rules)) ? { ok: true, value: r.value } : fail;
+      return t.isDefined(r.value) || t.flags || (t.numeric && Number.isSafeInteger(r.value.value) && laterConversion(rules)) ? { ok: true, value: r.value } : fail;
     }
     const n = toNumber(v);
     if (n !== undefined && Math.floor(n) === n) {
       const ev = t.wrap(n);
       // A number without an entry is a value as well, which results show as that number; text enums have none.
-      if (t.isDefined(ev) || (t.numeric && Number.isSafeInteger(n) && unnamed(rules))) return { ok: true, value: ev };
+      if (t.isDefined(ev) || (t.numeric && Number.isSafeInteger(n) && laterConversion(rules))) return { ok: true, value: ev };
     }
     return fail;
   }
@@ -1265,8 +1270,8 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
   }
 }
 
-/** Whether a number without an entry may be an enum's value; while overloads are tried strictly, it only notes the need. */
-function unnamed(rules: CoerceRules): boolean {
+/** Whether a later conversion (a number without an entry, an adapter's null) may be used; while overloads are tried strictly, it only notes the need. */
+function laterConversion(rules: CoerceRules): boolean {
   if (rules.strict === undefined) return true;
   rules.strict.skipped = true;
   return false;

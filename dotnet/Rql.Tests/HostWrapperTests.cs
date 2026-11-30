@@ -130,6 +130,7 @@ namespace Rql.Tests
         [InlineData(typeof(IShape), "{\"$type\": \"Pair<int>\"}", null)]
         [InlineData(typeof(IShape), "{\"$type\": \"Pair<int, Nothing>\"}", null)]
         [InlineData(typeof(IShape), "{\"$type\": \"Pair<int, string\"}", null)]
+        [InlineData(typeof(ValueType), "{\"$type\": \"KeyValuePair<int, int>?\"}", null)]
         [InlineData(typeof(IShape), "{\"$type\": \"Pair<>\"}", null)]
         [InlineData(typeof(IShape), "{\"$type\": \"<int>\"}", null)]
         public void GenericTypesAreNamed(Type target, string literal, Type? made)

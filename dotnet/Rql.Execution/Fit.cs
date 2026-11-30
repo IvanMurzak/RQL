@@ -168,7 +168,7 @@ namespace Rql.Execution
             JsonValue.Create(prefix + (marked < 0 ? "?" : (marked + leftOut).ToString(CultureInfo.InvariantCulture)))!;
 
         // What ends a collection whose enumeration failed (§6).
-        private static bool IsError(JsonNode? n) => n is JsonObject { Count: 1 } o && o.ContainsKey("$error");
+        private static bool IsError(JsonNode? n) => n is JsonObject { Count: 1 } o && o["$error"] is JsonValue v && v.TryGetValue<string>(out var code) && code == "getter-threw";
 
         private JsonNode List(JsonArray a, long room, string place)
         {

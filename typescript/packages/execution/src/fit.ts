@@ -43,7 +43,7 @@ function marked(v: JsonValue | undefined, prefix: string): number | undefined {
 const mark = (prefix: string, more: number, leftOut: number): string => prefix + (more < 0 ? '?' : String(more + leftOut));
 
 /** What ends a collection whose enumeration failed (§6). */
-const isError = (v: JsonValue | undefined): boolean => typeof v === 'object' && v !== null && !Array.isArray(v) && Object.keys(v).length === 1 && '$error' in v;
+const isError = (v: JsonValue | undefined): boolean => typeof v === 'object' && v !== null && !Array.isArray(v) && Object.keys(v).length === 1 && v.$error === 'getter-threw';
 
 /** What each of several parts may be long: the small ones are whole, the others share what remains. */
 export function levelOf(sizes: readonly number[], room: number): number {

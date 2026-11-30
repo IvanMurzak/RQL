@@ -479,6 +479,8 @@ export interface MemberInit {
   readonly description?: string | undefined;
   /** Read and written as the object's own property of that name, so a subclass accessor decides what it can do. */
   readonly plain?: boolean;
+  /** An adapter wrapped it. */
+  readonly wrapped?: boolean;
   /** Read only when a path names it (spec §13). */
   readonly explicitOnly?: boolean;
   /** The getter returns a copy: writes into the value are assigned back through the setter (spec §13). */
@@ -532,6 +534,13 @@ export class MemberAccessor {
   get copyOnRead(): boolean {
     return this.init.copyOnRead ?? false;
   }
+  /** A wrapped member of a type without null: one read as null has no value to restore. */
+  get isNeverNull(): boolean {
+    const t = unwrapNullable(this.type);
+    const reference = t === 'any' || (typeof t === 'object' && !(t instanceof EnumType) && !(t.kind === 'class' && this.model?.infoForCtor(t.ctor)?.kind === 'struct'));
+    return this.init.wrapped === true && this.canRead && !isNullable(this.type) && !reference;
+  }
+
   /** Whether an object literal may set it (spec §4.5). */
   get inLiterals(): boolean {
     return this.canWrite || (this.init.literalOnly ?? false);
@@ -559,6 +568,7 @@ export class MemberAccessor {
     return new MemberAccessor(
       {
         ...own,
+        wrapped: true,
         ...(spec.get !== undefined && this.canRead
           ? {
               get: (o: object) => {

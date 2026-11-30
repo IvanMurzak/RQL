@@ -312,6 +312,11 @@ test('wrap: other accessors, the same rules', () => {
   body.gone = true;
   assert.ok(/gone/.test(run('b | set mass = -1')!));
   assert.equal(e.execute('b | select mass').rows?.[0]?.[0], null);
+  body.gone = false;
+  const nulls = new RqlEngine({ types }).addSource('b', () => body).addAdapter({ target: Body, members: (m) => void m.wrap('mass', { get: () => null }) });
+  nulls.mutations.enabled = true;
+  assert.ok(/no value now/.test(nulls.execute('b | set mass = 8, fail = 1', undefined, { allowMutation: true, dryRun: false }).diagnostics[0]!.message));
+  assert.equal(body.mass, 7);
   const misspelt = new RqlEngine({ types }).addSource('b', () => body).addAdapter({ target: Body, members: (m) => void m.wrap('mas', {}) });
   assert.equal(misspelt.execute('b | select mass').diagnostics[0]?.code, 'internal-error');
 });
@@ -377,5 +382,6 @@ test('adapters: members of objects, a null of their own, removed members, wrappe
   assert.deepEqual([script.One.text, script.Many.map((v) => v.text)], ['nil', ['nil', '5']]);
   const w = e.execute('w | select a');
   assert.ok(w.ok, w.diagnostics[0]?.message);
+  assert.ok(utf8(w.rows![0]![0]) <= 32_768);
   assert.equal(e.execute('s | select Speed').diagnostics[0]?.code, 'unknown-member');
 });

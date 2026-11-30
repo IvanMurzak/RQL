@@ -203,5 +203,17 @@ namespace Rql.Tests
             Assert.Contains(refused ?? "", error ?? "");
             Assert.Equal(new object?[] { seen }, adapter.Seen);
         }
+
+        public class Late { private readonly List<string> _names; public Late(IEnumerable<string> names) { _names = names.ToList(); } public List<string> Names => throw new InvalidOperationException("later"); }
+
+        // What cannot be read cannot be checked.
+        [Fact]
+        public void AValueThatCannotBeCheckedIsRefused()
+        {
+            var e = new RqlEngine();
+            e.AddAdapter(new Checked(typeof(Late), "Names"));
+            Assert.False(e.TryEvaluateValue("{Names: [\"bad\"]}", typeof(Late), out _, out var error));
+            Assert.Contains("cannot be checked", error);
+        }
     }
 }

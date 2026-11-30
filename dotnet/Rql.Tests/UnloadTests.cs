@@ -47,6 +47,40 @@ namespace Rql.Tests
             Assert.True(host.Execute("plugin").Ok);
         }
 
+        // A context that is never asked to unload, only dropped.
+        [Theory, MemberData(nameof(Cases))]
+        public void ADroppedContextUnloads(Layout layout, string part)
+        {
+            var host = new RqlEngine();
+            object? current = null;
+            host.AddSource("plugin", () => current);
+            var died = Run(layout, part, host, v => current = v, unload: false);
+            current = null;
+            Collect(died);
+            Assert.False(died.IsAlive, $"{layout}: {part}");
+        }
+
+        // An engine goes while the plugin it met stays.
+        [Fact]
+        public void AnEngineIsCollectedWhileAPluginStays()
+        {
+            var context = new Context(Layout.Outside);
+            var engines = Enumerable.Range(0, 20).Select(_ => Meet(context)).ToList();
+            foreach (var e in engines) Collect(e);
+            Assert.Equal(0, engines.Count(e => e.IsAlive));
+            context.Unload();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static WeakReference Meet(Context context)
+        {
+            var e = new RqlEngine();
+            e.AddAdapter(new VectorAdapter());
+            var assembly = context.LoadFromAssemblyPath(typeof(UnloadTests).Assembly.Location);
+            e.Present(Activator.CreateInstance(assembly.GetType(typeof(UnloadScenario.Thing).FullName!)!));
+            return new WeakReference(e.Types);
+        }
+
         // A snippet's context beside the one RQL is in: the snippet goes first, RQL's afterwards.
         [Theory, MemberData(nameof(PartNames))]
         public void ASnippetUnloadsBesideRql(string part)
@@ -98,14 +132,14 @@ namespace Rql.Tests
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static WeakReference Run(Layout layout, string part, RqlEngine host, Action<object?> source)
+        private static WeakReference Run(Layout layout, string part, RqlEngine host, Action<object?> source, bool unload = true)
         {
             var context = new Context(layout);
             var assembly = context.LoadFromAssemblyPath(typeof(UnloadTests).Assembly.Location);
             var rql = assembly.GetType(typeof(UnloadScenario).FullName!)!.GetMethod(nameof(UnloadScenario.Run))!;
             try { rql.Invoke(null, new object?[] { part, layout == Layout.Outside ? host : null, source }); }
             catch (TargetInvocationException ex) { throw new InvalidOperationException(ex.InnerException!.ToString()); } // not the exception, which is of the context
-            context.Unload();
+            if (unload) context.Unload();
             return new WeakReference(context);
         }
 
@@ -142,6 +176,7 @@ namespace Rql.Tests
         }
         public interface IShape { }
         public class Circle : IShape { public float Radius { get; set; } }
+        public class Ring<T> : IShape { public T? Inner { get; set; } }
         public class Square : IShape { public float Side { get; set; } }
         public record Built(int A, string B = "b");
         public struct Cell { public int X { get; set; } public int Y { get; set; } }
@@ -283,7 +318,7 @@ namespace Rql.Tests
             {
                 Literal(e, typeof(Thing), "{Name: \"a\", Tone: Low, Cell: {X: 1}, Built: {A: 1}, Shape: {\"$type\": \"Circle\", Radius: 2}, Any: 5}");
                 Literal(e, typeof(IShape), "{\"$type\": \"Square\", Side: 2}");
-                Literal(e, typeof(object), "{\"$type\": \"Rql.Tests.UnloadScenario+Circle\"}".Length > 0 ? "5" : "");
+                Literal(e, typeof(IShape), "{\"$type\": \"Ring<int>\", Inner: 3}");
                 Literal(e, typeof(IComparable), "5");
                 Literal(e, typeof(Built), "{A: 1, B: \"x\"}");
                 Literal(e, typeof(Dictionary<Cell, Tone>), "{\"{\\\"X\\\":1}\": \"Low\"}");

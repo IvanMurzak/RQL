@@ -656,18 +656,24 @@ std::optional<Value> construct(Exec& x, const Value& literal, const TypeDescript
     return instance;
 }
 
-/// Whether a number is a value of an enum: an entry's, or one in its range without an entry (results show it as that number),
-/// which while overloads are tried strictly only notes the need (spec §8).
-bool enum_value_ok(Exec& x, const TypeDescriptor& type, int64_t v) {
-    if (type.enum_defined(v)) return true;
-    if (v < type.enum_min || v > type.enum_max) return false;
+/// Whether a conversion that came later may be used; while overloads are tried strictly, it only notes the need (spec §8).
+bool later_conversion(Exec& x) {
     if (!x.strict_conversions) return true;
     x.conversion_skipped = true;
     return false;
 }
 
+/// Whether a number is a value of an enum: an entry's, or one in its range without an entry (results show it as that number),
+/// which while overloads are tried strictly only notes the need (spec §8).
+bool enum_value_ok(Exec& x, const TypeDescriptor& type, int64_t v) {
+    if (type.enum_defined(v)) return true;
+    if (v < type.enum_min || v > type.enum_max) return false;
+    return later_conversion(x);
+}
+
 /// A type of its adapter may have a null; one that is not asked for null, or fails at it, has none.
 bool adapter_null(Exec& x, const Value& null, const TypeDescriptor* target, Value& made) {
+    if (x.adapters_for(target, Capability::Coerce).empty() || !later_conversion(x)) return false;
     for (const TypeAdapter* ad : x.adapters_for(target, Capability::Coerce)) {
         std::string reason;
         AdapterOutcome outcome = AdapterOutcome::Failed;
@@ -965,7 +971,13 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
                 rejected = slot.validate(container, *coerced);
             if (!rejected.empty())
                 throw RqlException("invalid-value", "invalid value " + value_text(nv) + " for '" + label + "' on " + item_ref + ": " + rejected);
-            writes.push_back({root, &segs, label, slot.can_read() ? snapshot(safe_get(slot, container, label)) : Value::null(), *coerced, owner, item,
+            Value old = slot.can_read() ? snapshot(safe_get(slot, container, label)) : Value::null();
+            // A wrapper reads null where there is no value (spec §13 "Members"): null could not be put back.
+            if ((old.is_null() || old.is_missing()) && slot.can_read() && slot.kind == Slot::Member && slot.member->wrapped && !slot.nullable && slot.type &&
+                (slot.type->kind == TypeKind::Enum || slot.type->kind == TypeKind::Struct || (slot.type->kind == TypeKind::Scalar && slot.type->scalar != ScalarKind::Any)))
+                throw RqlException("invalid-value", "invalid value " + value_text(nv) + " for '" + label + "' on " + item_ref +
+                                                        ": the member has no value now, which a failed change could not restore");
+            writes.push_back({root, &segs, label, std::move(old), *coerced, owner, item,
                               origin ? x.ref_of(owner) : item_ref, owned, *coerced, !slot.can_read()});
         }
     }

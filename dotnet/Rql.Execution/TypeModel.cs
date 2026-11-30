@@ -400,6 +400,7 @@ namespace Rql.Execution
             _generation++;
             _cache.Clear();
             _enumTexts.Clear();
+            ConverterOptions.Clear();
         }
 
         private Func<Type, bool>? _excluded;
@@ -510,7 +511,7 @@ namespace Rql.Execution
         internal Func<System.Text.Json.JsonSerializerOptions?>? JsonOptions
         {
             get => _jsonOptions;
-            set { _jsonOptions = value; ConverterOptions.Clear(); Forget(); } // the texts of enums
+            set { _jsonOptions = value; Forget(); } // the texts of enums
         }
 
         private Func<System.Text.Json.JsonSerializerOptions?>? _jsonOptions;

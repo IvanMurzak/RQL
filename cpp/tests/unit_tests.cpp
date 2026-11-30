@@ -3277,6 +3277,13 @@ void wrap_tests() {
     check(set("[\"At\",\"X\"]", "10").find("too far") != std::string::npos, "wrap: a struct's validation");
     body.Gone = true;
     check(set("[\"Mass\"]", "-1").find("gone") != std::string::npos, "wrap: the wrapper's validation comes first");
+    body.Gone = false;
+    rql::TypeAdapter nulls;
+    nulls.target = reg.descriptor<WrapBody>();
+    nulls.configure_members = [](rql::MemberTable& t) { t.wrap("Loud", [](void*, const std::function<rql::Value()>&) { return rql::Value(); }); };
+    e.add_adapter(std::move(nulls));
+    check(set("[\"Loud\"]", "8").find("no value now") != std::string::npos && body.Loud == 5, "wrap: a value that reads as null is not set");
+    body.Gone = true;
     auto r = arun(e, R"J({"rql":"0.1","source":{"path":["b"]},"stages":[{"op":"select","fields":[{"name":"m","expr":{"path":["Mass"]}}]}]})J");
     check(r.ok && (*r.rows)[0][0].is_null(), "wrap: the wrapper's null");
 

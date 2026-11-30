@@ -215,5 +215,13 @@ namespace Rql.Tests
             var r = Engine(new Dictionary<string, string> { [new string('k', 20_000)] = new string('x', 40_000) }).Execute("v");
             Assert.True(r.Diagnostics[0].Message.Length + r.Diagnostics[0].Hint!.Length < 500);
         }
+
+        // Data that looks like an error is data.
+        [Fact]
+        public void OnlyFailuresAreKeptWhole()
+        {
+            foreach (var v in new object[] { new object[] { 1, new Dictionary<string, string> { ["$error"] = new string('x', 200_000) } }, new Dictionary<string, object> { ["a"] = 1, ["…"] = new Dictionary<string, string> { ["$error"] = new string('x', 200_000) } } })
+                Assert.InRange(Size(Engine(new Holder { V = v }).Execute("v | select V").Rows![0][0]), 1, 32_768);
+        }
     }
 }

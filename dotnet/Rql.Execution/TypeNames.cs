@@ -23,6 +23,8 @@ namespace Rql.Execution
             if (open == 0 || name[name.Length - 1] != '>') return none;
             var parts = Split(name.Substring(open + 1, name.Length - open - 2));
             if (parts == null) return none;
+            var definitions = Loaded(model, name.Substring(0, open).TrimEnd(), parts.Count);
+            if (definitions.Count == 0) return none;
             var arguments = new List<Type[]> { new Type[parts.Count] };
             for (int i = 0; i < parts.Count; i++)
             {
@@ -30,7 +32,7 @@ namespace Rql.Execution
                 // Several readings of one argument stay several, up to the two that make the name ambiguous.
                 arguments = arguments.SelectMany(a => found.Take(2).Select(t => { var next = (Type[])a.Clone(); next[i] = t; return next; })).Take(2).ToList();
             }
-            return Loaded(model, name.Substring(0, open).TrimEnd(), parts.Count).SelectMany(d => arguments.SelectMany(a => Make(new List<Type> { d }, t => t.MakeGenericType(a)))).Distinct().ToList();
+            return definitions.SelectMany(d => arguments.SelectMany(a => Make(new List<Type> { d }, t => t.MakeGenericType(a)))).Distinct().ToList();
         }
 
         private static string Rest(string name, int suffix) => name.Substring(0, name.Length - suffix).TrimEnd();
@@ -67,11 +69,14 @@ namespace Rql.Execution
         {
             var found = new HashSet<Type>();
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (Exec.Running is Exec { ReadTimeUp: true } x) throw x.TimedOut();
                 foreach (var t in TypeModel.LoadableTypes(assembly))
                 {
                     if (!t.IsVisible || (arity == 0 ? t.ContainsGenericParameters : !t.IsGenericTypeDefinition || t.GetGenericArguments().Length != arity)) continue;
                     if (TypeModel.ShortName(t) == name || FullName(t) == name || (model.TypeDisplayName != null && model.NameOf(t) == name)) found.Add(t);
                 }
+            }
             return found.ToList();
         }
 

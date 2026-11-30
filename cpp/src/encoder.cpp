@@ -345,7 +345,7 @@ std::string mark(const std::string& prefix, int64_t more, int64_t left_out) {
 }
 
 /// What ends a collection whose enumeration failed (§6).
-bool is_error(const Json& v) { return v.is_object() && v.size() == 1 && v.key(0) == "$error"; }
+bool is_error(const Json& v) { return v.is_object() && v.size() == 1 && v.key(0) == "$error" && v.at(0).is_string() && v.at(0).as_string() == "getter-threw"; }
 
 std::string short_text(const std::string& s, int64_t room) {
     int64_t used = 2 + kMarker;

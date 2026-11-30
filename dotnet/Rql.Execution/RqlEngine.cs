@@ -1303,7 +1303,7 @@ namespace Rql.Execution
             if (_sw.ElapsedMilliseconds > TimeoutMs) throw TimedOut();
         }
 
-        private RqlException TimedOut() => new RqlException("timeout", $"query exceeded {TimeoutMs} ms", null,
+        internal RqlException TimedOut() => new RqlException("timeout", $"query exceeded {TimeoutMs} ms", null,
             "narrow the query" + (BudgetsAdjustable ? " or raise budgets.timeoutMs" : ""));
 
         public void GetterThrew(string member, Exception ex)

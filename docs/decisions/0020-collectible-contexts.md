@@ -18,9 +18,12 @@ dictionary by type or member kept the plugin, `TypeModel.Shared` first of all.
 
 ## Decisions
 
-1. **`TypeCache<T>`** is the one way to keep something per type. A type that lives at least as long as RQL (not collectible, or of RQL's own
-   context) goes into a dictionary; a collectible type of another context into a weak table, whose value then only refers to its key's
-   context and RQL. A constructed type (`List<PluginType>`) counts as its parts do. Lookups of ordinary types cost one dictionary lookup, as before.
+1. **`TypeCache<T>`** is the one way to keep something per type: a dictionary, from which the types of another collectible context
+   are taken when that context says it unloads (`AssemblyLoadContext.Unloading`, which a context that is only dropped raises too, from its
+   finalizer). Types that live as long as RQL (not collectible, or of RQL's own context) stay in it; a constructed type (`List<PluginType>`) counts
+   as its parts do. What is asked of a context that is unloading already, or of a collectible assembly without a context of its own, is kept in a weak table. No weak
+   table for the rest: in a `TypeModel` of an engine it is the same trap again, the value (a type's info) refers to the model that owns the
+   table, so every engine that met a plugin's type lived as long as the plugin. Lookups cost one dictionary lookup, as before.
 2. **Types as values are weak where they may be unloaded first** (`TypeRef`): the subtypes of `"$type"` for a base outside, the types a
    long-lived engine's sources produced. The subtype index is made again when the set of loaded assemblies changes, not only their number.
 3. **Converters run without the serializer's reflection.** System.Text.Json keeps what it finds by reflection (constructors, members) in
@@ -30,7 +33,7 @@ dictionary by type or member kept the plugin, `TypeModel.Shared` first of all.
    never by the options: `JsonSerializerOptions.Default` outlives everything.
 4. **A test unloads real contexts** (`UnloadTests`): RQL inside; RQL outside with a long-lived engine of the host; a snippet's context beside
    the collectible one RQL is in. Each part (reading in both accessor modes, adapters, results, converters, literals, mutations, schemas, kinds,
-   failures) runs alone, so a failure names what keeps the context.
+   failures) runs alone, so a failure names what keeps the context. The same without `Unload`, only dropped, and engines that are collected while a plugin stays.
 
 ## Audited
 
@@ -52,5 +55,5 @@ dictionary by type or member kept the plugin, `TypeModel.Shared` first of all.
 * A converter that calls the serializer for other types of its context, and a *member's* converter for a collectible type (the serializer wants
   metadata of that type too), fill the serializer's caches; so does user code that calls System.Text.Json itself.
 * An engine keeps its adapters, hooks and sources: a host that lives longer than a plugin must not register the plugin's in its engine.
-* With RQL itself in a collectible context, a collectible type of another context keeps RQL's alive while it lives itself.
+* With RQL itself in a collectible context, another collectible context whose types it met keeps RQL's alive until it unloads (its event).
 * The netstandard build (Unity) has no collectible contexts and uses dictionaries only.
