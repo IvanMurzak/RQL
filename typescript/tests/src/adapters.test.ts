@@ -317,6 +317,10 @@ test('wrap: other accessors, the same rules', () => {
   nulls.mutations.enabled = true;
   assert.ok(/no value now/.test(nulls.execute('b | set mass = 8, fail = 1', undefined, { allowMutation: true, dryRun: false }).diagnostics[0]!.message));
   assert.equal(body.mass, 7);
+  const loose = Object.assign(new Body(), { mass: undefined as unknown as number });
+  const checked = new RqlEngine({ types }).addSource('b', () => loose).addAdapter({ target: Body, members: (m) => void m.wrap<number>('mass', { validate: () => undefined }) });
+  checked.mutations.enabled = true;
+  assert.ok(checked.execute('b | set mass = 8', undefined, { allowMutation: true, dryRun: false }).ok);
   const misspelt = new RqlEngine({ types }).addSource('b', () => body).addAdapter({ target: Body, members: (m) => void m.wrap('mas', {}) });
   assert.equal(misspelt.execute('b | select mass').diagnostics[0]?.code, 'internal-error');
 });

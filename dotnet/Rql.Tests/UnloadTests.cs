@@ -60,6 +60,84 @@ namespace Rql.Tests
             Assert.False(died.IsAlive, $"{layout}: {part}");
         }
 
+        // Met only after its context began to unload, or was dropped: nothing says so any more.
+        [Theory, InlineData(true), InlineData(false)]
+        public void AContextMetLateUnloads(bool unload)
+        {
+            var host = new RqlEngine();
+            var own = new RqlEngine(AccessorMode.Reflection);
+            var died = Late(unload, host, own);
+            Collect(died);
+            Assert.False(died.IsAlive);
+            GC.KeepAlive(host);
+            GC.KeepAlive(own);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static WeakReference Late(bool unload, RqlEngine host, RqlEngine own)
+        {
+            var (type, context) = Leaving(unload);
+            if (!unload) Collect(context);
+            var thing = Activator.CreateInstance(type)!;
+            foreach (var e in new[] { host, own }) e.Present(thing);
+            return new WeakReference(type);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static (Type, WeakReference) Leaving(bool unload)
+        {
+            var context = new Context(Layout.Outside);
+            var type = context.LoadFromAssemblyPath(typeof(UnloadTests).Assembly.Location).GetType(typeof(UnloadScenario.Thing).FullName!)!;
+            if (unload) context.Unload();
+            return (type, new WeakReference(context));
+        }
+
+        // What the host declared of a type holds while its values are used.
+        [Fact]
+        public void DeclarationsOutliveTheUnloading()
+        {
+            var context = new Context(Layout.Outside);
+            var type = context.LoadFromAssemblyPath(typeof(UnloadTests).Assembly.Location).GetType(typeof(UnloadScenario.Grid).FullName!)!;
+            TypeModel.TreatAsList(type);
+            Assert.Equal(TypeKind.List, TypeModel.Get(type).Kind);
+            context.Unload();
+            Assert.Equal(TypeKind.List, new TypeModel(AccessorMode.Reflection).Info(type).Kind);
+            GC.KeepAlive(context);
+        }
+
+        // An assembly that is collectible itself, in a context that stays.
+        [Fact]
+        public void ADynamicAssemblyIsCollected()
+        {
+            var context = new Context(Layout.Outside);
+            var died = Dynamic(context);
+            Collect(died);
+            Assert.False(died.IsAlive);
+            context.Unload();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static WeakReference Dynamic(Context context)
+        {
+            using var within = context.EnterContextualReflection();
+            var type = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("Emitted"), System.Reflection.Emit.AssemblyBuilderAccess.RunAndCollect)
+                .DefineDynamicModule("m").DefineType("Emitted", TypeAttributes.Public).CreateType()!;
+            new RqlEngine().Present(Activator.CreateInstance(type)!);
+            return new WeakReference(type);
+        }
+
+        [Fact]
+        public void OneOfManyAdds()
+        {
+            for (int i = 0; i < 200; i++)
+            {
+                var cache = new TypeCache<object>();
+                int added = 0;
+                System.Threading.Tasks.Parallel.For(0, 8, _ => { if (cache.TryAdd(typeof(UnloadTests), V.True)) System.Threading.Interlocked.Increment(ref added); });
+                Assert.Equal(1, added);
+            }
+        }
+
         // An engine goes while the plugin it met stays.
         [Fact]
         public void AnEngineIsCollectedWhileAPluginStays()

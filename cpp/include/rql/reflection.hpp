@@ -73,7 +73,7 @@ struct MemberDescriptor {
     std::function<bool()> assignable;  // optional runtime check (e.g. owning pointers are never assignable)
     std::string description;
     bool explicit_only = false;  // read only when a path names it (adapters, spec §13)
-    bool wrapped = false;        // an adapter wrapped it: the getter may give null whatever the type (spec §13)
+    bool wrapped = false;        // an adapter replaced the getter, which may give null whatever the type (spec §13)
     bool copy_on_read = false;   // getter returns a copy: writes into it are assigned back via the setter (spec §13)
     /// Adapter validation before any write: returns a rejection reason, empty = accept.
     Validator validate;

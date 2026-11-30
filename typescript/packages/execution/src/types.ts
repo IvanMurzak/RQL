@@ -479,7 +479,7 @@ export interface MemberInit {
   readonly description?: string | undefined;
   /** Read and written as the object's own property of that name, so a subclass accessor decides what it can do. */
   readonly plain?: boolean;
-  /** An adapter wrapped it. */
+  /** An adapter replaced its getter, which may give null whatever the type. */
   readonly wrapped?: boolean;
   /** Read only when a path names it (spec §13). */
   readonly explicitOnly?: boolean;
@@ -568,9 +568,9 @@ export class MemberAccessor {
     return new MemberAccessor(
       {
         ...own,
-        wrapped: true,
         ...(spec.get !== undefined && this.canRead
           ? {
+              wrapped: true,
               get: (o: object) => {
                 const v = spec.get!(o);
                 return v === undefined ? null : v;

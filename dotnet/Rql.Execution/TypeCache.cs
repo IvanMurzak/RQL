@@ -12,7 +12,7 @@ namespace Rql.Execution
 {
     internal interface ITypeCache
     {
-        /// <summary>Drops what is known of types that <paramref name="gone"/> says are unloaded.</summary>
+        /// <summary>Keeps no type alive that <paramref name="gone"/> says is unloaded.</summary>
         void Remove(Func<Type, bool> gone);
     }
 
@@ -30,43 +30,64 @@ namespace Rql.Execution
         /// <summary>Types of contexts that are unloading already, or that say nothing when they do: entries go with them.</summary>
         private readonly ConditionalWeakTable<Type, T> _leaving = new ConditionalWeakTable<Type, T>();
 
-        private WeakReference<ITypeCache>? _self;
+        private readonly WeakReference<ITypeCache> _self;
+
+        public TypeCache() { _self = new WeakReference<ITypeCache>(this); }
 
         public bool TryGetValue(Type t, out T value) => _known.TryGetValue(t, out value!) || (Collectible.Is(t) && _leaving.TryGetValue(t, out value!));
 
         public T GetOrAdd(Type t, Func<Type, T> make)
         {
             if (TryGetValue(t, out var known)) return known;
-            var made = make(t);
-            return Add(t, made, replace: false);
+            Add(t, make(t), replace: false, out var kept);
+            return kept;
         }
 
-        public void Set(Type t, T value) => Add(t, value, replace: true);
+        public void Set(Type t, T value) => Add(t, value, replace: true, out _);
 
-        public bool TryAdd(Type t, T value) => !TryGetValue(t, out _) && ReferenceEquals(Add(t, value, replace: false), value);
+        /// <summary>False: it had one already.</summary>
+        public bool TryAdd(Type t, T value) => Add(t, value, replace: false, out _);
 
-        private T Add(Type t, T value, bool replace)
+        private bool Add(Type t, T value, bool replace, out T kept)
         {
-            if (!Collectible.IsForeign(t) || Collectible.Watch(t, _self ??= new WeakReference<ITypeCache>(this)))
+            kept = value;
+            if (!Collectible.IsForeign(t) || Collectible.Watch(t, _self))
             {
-                var kept = replace ? (_known[t] = value) : _known.GetOrAdd(t, value);
+                bool added = true;
+                if (replace) _known[t] = value;
+                else if (!_known.TryAdd(t, value)) (added, kept) = (false, _known.GetOrAdd(t, value));
                 // It may have begun to unload meanwhile.
-                if (!Collectible.IsForeign(t) || Collectible.Watch(t, _self!)) return kept;
-                _known.TryRemove(t, out _);
+                if (Collectible.IsForeign(t) && !Collectible.Watch(t, _self)) Leave(t);
+                return added;
             }
             lock (_leaving)
             {
-                if (!replace && _leaving.TryGetValue(t, out var known)) return known;
+                if (!replace && _leaving.TryGetValue(t, out var known))
+                {
+                    kept = known;
+                    return false;
+                }
                 _leaving.Remove(t);
                 _leaving.Add(t, value);
-                return value;
+                return true;
+            }
+        }
+
+        // From the dictionary to the table: what is known of a type stays known as long as something still uses it.
+        private void Leave(Type t)
+        {
+            lock (_leaving)
+            {
+                if (!_known.TryRemove(t, out var value)) return;
+                _leaving.Remove(t);
+                _leaving.Add(t, value);
             }
         }
 
         public void Remove(Func<Type, bool> gone)
         {
             foreach (var t in _known.Keys)
-                if (gone(t)) _known.TryRemove(t, out _);
+                if (gone(t)) Leave(t);
         }
 
         public void Clear()
@@ -108,13 +129,24 @@ namespace Rql.Execution
             foreach (var assembly in Others(t))
             {
                 var context = AssemblyLoadContext.GetLoadContext(assembly);
-                if (context == null || !context.IsCollectible || !Watchers.GetValue(context, c => new Watcher(c)).Add(cache)) return false;
+                if (context == null || !context.IsCollectible || assembly.IsDynamic || !Watchers.GetValue(context, Started).Add(cache)) return false;
             }
             return true;
         }
 
         // By context, which only the runtime and its owner hold: RQL's own data refers to its types, never to it.
         private static readonly ConditionalWeakTable<AssemblyLoadContext, Watcher> Watchers = new ConditionalWeakTable<AssemblyLoadContext, Watcher>();
+
+        private static Watcher Started(AssemblyLoadContext context)
+        {
+            var watcher = new Watcher(context);
+            // One that was unloading before this says so no more; nor one that was met while it said so. Contexts are few, new ones rare.
+            var loaded = new HashSet<AssemblyLoadContext>(AssemblyLoadContext.All);
+            if (!loaded.Contains(context)) watcher.Unload(context);
+            foreach (var known in Watchers)
+                if (!loaded.Contains(known.Key)) known.Value.Unload(known.Key);
+            return watcher;
+        }
 
         private sealed class Watcher
         {
@@ -133,11 +165,12 @@ namespace Rql.Execution
                 }
             }
 
-            private void Unload(AssemblyLoadContext context)
+            public void Unload(AssemblyLoadContext context)
             {
                 List<WeakReference<ITypeCache>> caches;
                 lock (_caches)
                 {
+                    if (_unloading) return;
                     _unloading = true;
                     caches = _caches.ToList();
                     _caches.Clear();

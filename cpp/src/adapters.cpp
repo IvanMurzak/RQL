@@ -73,7 +73,7 @@ MemberTable& MemberTable::wrap(const std::string& name, WrapGetter get, WrapSett
     if (!wrapped) return *this;
     MemberDescriptor& m = *wrapped;
     const auto up = upcaster();  // the callbacks see the adapter's target, the member's own accessors the configured type
-    m.wrapped = true;
+    m.wrapped = m.wrapped || (get && m.getter);
     const auto view = [up](void* self) { return up ? up(self) : self; };
     if (get && m.getter)
         m.getter = [view, get = std::move(get), own = std::move(m.getter)](void* self) { return get(view(self), [&] { return own(self); }); };

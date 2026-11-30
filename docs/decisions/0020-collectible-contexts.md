@@ -21,8 +21,9 @@ dictionary by type or member kept the plugin, `TypeModel.Shared` first of all.
 1. **`TypeCache<T>`** is the one way to keep something per type: a dictionary, from which the types of another collectible context
    are taken when that context says it unloads (`AssemblyLoadContext.Unloading`, which a context that is only dropped raises too, from its
    finalizer). Types that live as long as RQL (not collectible, or of RQL's own context) stay in it; a constructed type (`List<PluginType>`) counts
-   as its parts do. What is asked of a context that is unloading already, or of a collectible assembly without a context of its own, is kept in a weak table. No weak
-   table for the rest: in a `TypeModel` of an engine it is the same trap again, the value (a type's info) refers to the model that owns the
+   as its parts do. Then they move to a weak table, where they stay known while something uses them;
+   so does what is met only later (a context that `AssemblyLoadContext.All` no longer lists) and a dynamic assembly that is collectible itself. No weak
+   table before that: in a `TypeModel` of an engine it is the same trap again, the value (a type's info) refers to the model that owns the
    table, so every engine that met a plugin's type lived as long as the plugin. Lookups cost one dictionary lookup, as before.
 2. **Types as values are weak where they may be unloaded first** (`TypeRef`): the subtypes of `"$type"` for a base outside, the types a
    long-lived engine's sources produced. The subtype index is made again when the set of loaded assemblies changes, not only their number.
