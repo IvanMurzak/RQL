@@ -35,6 +35,7 @@ namespace Rql.Execution
                     case JsonPropertyNameAttribute n: name = n.Name; break;
                     case JsonIncludeAttribute _: included = true; break;
                     case JsonConverterAttribute c: conversion = JsonConversion.OfMember(c, type); break;
+                    case Attribute foreign when JsonConversion.IsForeign(foreign): conversion = JsonConversion.OfForeign(type); break;
                     default:
                         switch (a.GetType().FullName)
                         {

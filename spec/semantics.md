@@ -1074,8 +1074,8 @@ values shown in full. A path names the member itself: `select X`, `where X …` 
   as a member or constructor parameter of another type. It is the **last adapter**: adapters that coerce (or the host's
   text coercion), then adapters that encode, answer first, each for its own direction; types that literals never build (engine objects) and types with a
   factory adapter are not read by it, and a type with an identity or liveness adapter is not written by it.
-  It gets the host's serializer options (`RqlEngine.JsonOptions`), so converters in those options win over the type's, as in
-  System.Text.Json; for a member the options are a copy.
+  It gets a copy of the host's serializer options (`RqlEngine.JsonOptions`). It is used even where those have a converter for the type
+  (one for every enum, say), which System.Text.Json would prefer to a type's own; values nested in what it reads and writes are the serializer's.
   * *Reading.* The value as JSON: numbers, text, booleans, lists, object literals, enums (their names), text scalars, JSON
     values, structs (by the serializer). A live object or any other value that is no JSON is refused. `null` is the converter's only for a
     struct; else it is null. A value that already is of the type bypasses it, except a literal for a member with a converter of its own.

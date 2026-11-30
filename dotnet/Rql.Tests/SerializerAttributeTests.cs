@@ -224,7 +224,7 @@ namespace Rql.Tests
             ("Shape", "\"2\"", "\"circle 2\""), ("Shape", "\"bad\"", "null"), ("Shape", "{$type: \"Circle\", R: 1}", "!'Shape': ShapeConverter (JSON converter of Shape) does not read it: InvalidOperationException: Cannot get the value of a token type 'StartObject' as a string."),
             ("Circle", "{R: 4}", "\"circle 4\""), ("Marked", "true", "\"marked\""),
             ("ByAttribute", "{X: 1}", "\"attribute\""), ("ByFactory", "1", "\"factory\""),
-            ("NeedsArgument", "{X: 1}", "!'NeedsArgument': AnyConverter (JSON converter of NeedsArgument) does not read it: InvalidOperationException: The converter specified on 'Rql.Tests.SerializerAttributeTests+NeedsArgument' does not derive from JsonConverter or have a public parameterless constructor."),
+            ("NeedsArgument", "{X: 1}", "!'NeedsArgument': AnyConverter (JSON converter of NeedsArgument) does not read it: MissingMethodException: Cannot dynamically create an instance of type 'Rql.Tests.SerializerAttributeTests+AnyConverter`1[Rql.Tests.SerializerAttributeTests+NeedsArgument]'. Reason: No parameterless constructor defined."),
             ("Path", "\"a/b\"", "\"a/b\""), ("Path", "[\"a\"]", "!'Path': PathConverter (JSON converter of PathList) does not read it: InvalidOperationException: Cannot get the value of a token type 'StartArray' as a string."),
             ("Box", "{Value: \"5 USD\"}", "{\"Value\":\"5 USD\"}"), ("Priced", "{Price: \"5 USD\", Count: 2}", "{\"Price\":\"5 USD\",\"Count\":2}"), ("Priced", "{Price: \"5\"}", "!'Priced': 'Price': MoneyConverter (JSON converter of Money) does not read it: FormatException: give it as \"5 USD\""),
             ("Any", "{Amount: 1}", "{\"Amount\":1}"), // an object member takes any value as it is
@@ -315,9 +315,9 @@ namespace Rql.Tests
             Assert.Equal("{\"c\":1}", Show(new Temp(1), e));
             Assert.True(e.TryEvaluateValue("1", typeof(Temp), out var temp, out _));
             Assert.Equal("host", ((Temp)temp!).Scale);
-            // A converter of the options wins over the type's, as in System.Text.Json; a member's wins over both.
-            options = new JsonSerializerOptions { Converters = { new AnyConverter<Money>("options"), new AnyConverter<int>("options") } };
-            Assert.Equal("\"options\"", Show(new Money { Amount = 1 }, e));
+            // The author's converter wins over those of the options, also where they claim every enum (System.Text.Json prefers those to a type's own).
+            options = new JsonSerializerOptions { Converters = { new AnyConverter<Money>("options"), new AnyConverter<int>("options"), new JsonStringEnumConverter() } };
+            Assert.Equal(("\"1 \"", "\"code-blue\"", "\"code-blue\""), (Show(new Money { Amount = 1 }, e), Show(Code.Blue, e), Read("\"code-blue\"", typeof(Code), e).value));
             Assert.Equal("\"ff\"", Only(Show(new Place { Color = 255 }, e), "Color"));
             Assert.Null(new RqlEngine().JsonOptions);
         }
@@ -366,6 +366,24 @@ namespace Rql.Tests
             Assert.Contains("Money is an engine object", Read("{Amount: 1}", typeof(Money), e).error);
             e.Mutations.CoerceText = (t, s) => t == typeof(Shape) && s == "host" ? new Circle { R = 9 } : null;
             Assert.Equal(("\"circle 9\"", "\"circle 1\""), (Read("\"host\"", typeof(Shape), e).value, Read("\"1\"", typeof(Shape), e).value));
+        }
+
+        [Fact]
+        public void AnotherCopyOfTheSerializerIsAnError()
+        {
+            var module = System.Reflection.Emit.AssemblyBuilder.DefineDynamicAssembly(new System.Reflection.AssemblyName("Foreign"), System.Reflection.Emit.AssemblyBuilderAccess.Run).DefineDynamicModule("m");
+            var attribute = module.DefineType("System.Text.Json.Serialization.JsonConverterAttribute", System.Reflection.TypeAttributes.Public, typeof(Attribute)).CreateType()!;
+            var mark = new System.Reflection.Emit.CustomAttributeBuilder(attribute.GetConstructor(Type.EmptyTypes)!, Array.Empty<object>());
+            var ofType = module.DefineType("OfType", System.Reflection.TypeAttributes.Public);
+            ofType.DefineField("X", typeof(int), System.Reflection.FieldAttributes.Public);
+            ofType.SetCustomAttribute(mark);
+            var ofMember = module.DefineType("OfMember", System.Reflection.TypeAttributes.Public);
+            ofMember.DefineField("X", typeof(int), System.Reflection.FieldAttributes.Public).SetCustomAttribute(mark);
+            var (a, b) = (ofType.CreateType()!, ofMember.CreateType()!);
+            Assert.Equal("its converter (JSON converter of OfType) cannot be run: its attribute is of another System.Text.Json", Read("{X: 1}", a).error);
+            Assert.Equal("!its converter (JSON converter of OfType) cannot be run: its attribute is of another System.Text.Json", Show(Activator.CreateInstance(a)));
+            Assert.Equal("'X': its converter (JSON converter of int) cannot be run: its attribute is of another System.Text.Json", Read("{X: 1}", b).error);
+            Assert.Equal("{\"X\":{\"$error\":\"getter-threw\"}}", Show(Activator.CreateInstance(b)));
         }
 
         // ------------------------------------------------------------ overloads and dry runs

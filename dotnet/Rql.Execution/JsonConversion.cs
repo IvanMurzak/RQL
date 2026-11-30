@@ -13,11 +13,12 @@ namespace Rql.Execution
 {
     /// <summary>
     /// The System.Text.Json converter an author put on a type or member (spec §13 "Serializer attributes"). It always runs
-    /// inside the serializer, so it behaves as the author tested it (null, factories, too much or too little read).
+    /// inside the serializer, so it behaves as the author tested it (null, factories, too much or too little read), as the converter of a
+    /// property: a host's converter for every enum or object would win over a type's own.
     /// </summary>
     internal sealed class JsonConversion
     {
-        private readonly JsonConverterAttribute? _attribute; // of a member; null: the type's own, which the serializer finds
+        private readonly JsonConverterAttribute? _attribute; // null: unusable
         private readonly string? _unusable;
         private JsonConverter? _made;
         private Type? _as;
@@ -49,9 +50,8 @@ namespace Rql.Execution
         {
             foreach (var a in SerializerMarks.Attributes(type))
             {
-                if (a is JsonConverterAttribute c) return new JsonConversion(type, NameOf(c), null, null);
-                // Never built member by member without a word.
-                if (a.GetType().FullName == typeof(JsonConverterAttribute).FullName) return new JsonConversion(type, "its converter", null, "its attribute is of another System.Text.Json");
+                if (a is JsonConverterAttribute c) return new JsonConversion(type, NameOf(c), c, null);
+                if (IsForeign(a)) return OfForeign(type);
             }
             return null;
         }
@@ -71,6 +71,11 @@ namespace Rql.Execution
             }
             return only;
         }
+
+        /// <summary>The attribute of another copy of System.Text.Json: not run, and never built or read member by member without a word.</summary>
+        public static bool IsForeign(Attribute a) => !(a is JsonConverterAttribute) && a.GetType().FullName == typeof(JsonConverterAttribute).FullName;
+
+        public static JsonConversion OfForeign(Type type) => new JsonConversion(type, "its converter", null, "its attribute is of another System.Text.Json");
 
         public static JsonConversion OfMember(JsonConverterAttribute attribute, Type type) =>
             new JsonConversion(type, NameOf(attribute), attribute, null);
@@ -93,9 +98,7 @@ namespace Rql.Execution
             try
             {
                 if (_unusable != null) { why = $"{Text} cannot be run: {_unusable}"; return false; }
-                result = _attribute == null
-                    ? JsonSerializer.Deserialize(json, Type, Options(model))
-                    : ((Holder?)JsonSerializer.Deserialize(new JsonObject { ["v"] = json }, typeof(Holder), MemberOptions(model)))!.Value;
+                result = ((Holder)JsonSerializer.Deserialize(new JsonObject { ["v"] = json }, typeof(Holder), HolderOptions(model))!).Value;
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException))
             {
@@ -114,9 +117,7 @@ namespace Rql.Execution
             if (_unusable != null) throw new RqlException("getter-threw", $"{Text} cannot be run: {_unusable}");
             try
             {
-                return _attribute == null
-                    ? JsonSerializer.SerializeToElement(value, Type, Options(model))
-                    : JsonSerializer.SerializeToElement(new Holder { Value = value }, MemberOptions(model)).GetProperty("v");
+                return JsonSerializer.SerializeToElement(new Holder { Value = value }, HolderOptions(model)).GetProperty("v");
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException))
             {
@@ -135,13 +136,11 @@ namespace Rql.Execution
             return ex is JsonException ? text : ex.GetType().Name + ": " + text;
         }
 
-        // ------------------------------------------------------------ a member's converter
-
         private sealed class Holder { public object? Value; }
 
         private readonly ConditionalWeakTable<JsonSerializerOptions, JsonSerializerOptions> _options = new ConditionalWeakTable<JsonSerializerOptions, JsonSerializerOptions>();
 
-        private JsonSerializerOptions MemberOptions(TypeModel model)
+        private JsonSerializerOptions HolderOptions(TypeModel model)
         {
             var options = Options(model);
             // Options that may still change are copied every time.
@@ -149,6 +148,7 @@ namespace Rql.Execution
         }
 
         // The serializer's own way to give one property a converter; generic helpers per type would not exist under AOT.
+        // The converter itself gets the same options without it.
         private JsonSerializerOptions Copy(JsonSerializerOptions options) =>
             new JsonSerializerOptions(options) { TypeInfoResolver = new HolderResolver(this, options.TypeInfoResolver ?? new DefaultJsonTypeInfoResolver()) };
 

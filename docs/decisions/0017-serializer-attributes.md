@@ -17,8 +17,10 @@ A type with `[JsonConverter]` was built and shown member by member: a `Money` it
 2. **The converter is the last adapter**, one direction at a time: an adapter that defers leaves the value to it. Never member by
    member: an error is better than a value the author's code did not see.
 3. **It always runs inside the serializer.** Null handling, factories, derived attributes, "read too much" and options behave as
-   the author tested them, and no generic helper per type is needed (IL2CPP, NativeAOT). A member's converter is given to a property of a holder
-   type through the serializer's contract model, so the converter does not meet itself in its options (a converter added to the options would recurse without end).
+   the author tested them, and no generic helper per type is needed (IL2CPP, NativeAOT). The converter is given to a property of a holder
+   type through the serializer's contract model: the options it gets do not have it (one added to the options would recurse without end),
+   and it wins over the converters of the options. System.Text.Json prefers those to a type's own; ReflectorNet's options have one for
+   every enum, which would have replaced every author's.
 4. **Reading follows System.Text.Json's non-inheritance, writing does not.** A `Circle` argument is not read by `Shape`'s converter. A `Circle` result is written
    by it, since RQL encodes runtime values, for which the declared type (which System.Text.Json uses) is not known in lists, cells and adapters.
 5. **Whole values against paths.** Attributes describe JSON, so they rule literals, arguments and values shown in full. A path names a member
