@@ -25,13 +25,14 @@ namespace Rql.Execution
             Member = member; Name = member.Name; Type = type; Getter = getter; CanWrite = canWrite; Owning = owning; Order = order;
             DeclaringType = member.DeclaringType!;
             Description = member.GetCustomAttribute<RqlDescriptionAttribute>()?.Text;
+            WriteDenied = member.IsDefined(typeof(RqlReadOnlyAttribute));
         }
 
         private MemberAccessor(MemberAccessor m, Func<object, object?>? getter = null)
         {
             Member = m.Member; Name = m.Name; Type = m.Type; Getter = getter ?? m.Getter; CanWrite = m.CanWrite; Owning = m.Owning; Order = m.Order;
             DeclaringType = m.DeclaringType; Description = m.Description; ExplicitOnly = m.ExplicitOnly; Setter = m.Setter; Validate = m.Validate;
-            CopyOnRead = m.CopyOnRead;
+            CopyOnRead = m.CopyOnRead; WriteDenied = m.WriteDenied;
         }
 
         internal static MemberAccessor Virtual(string name, Type type, Type declaring, Func<object, object?> get, Action<object, object?>? set,
@@ -50,11 +51,12 @@ namespace Rql.Execution
         }
 
         internal MemberAccessor With(bool? canWrite = null, bool? owning = null, bool? explicitOnly = null, string? description = null,
-            bool? copyOnRead = null, Func<object, object?>? getter = null)
+            bool? copyOnRead = null, Func<object, object?>? getter = null, bool? writeDenied = null)
         {
             return new MemberAccessor(this, getter)
             {
                 CanWrite = canWrite ?? CanWrite,
+                WriteDenied = writeDenied ?? WriteDenied,
                 Owning = owning ?? Owning,
                 ExplicitOnly = explicitOnly ?? ExplicitOnly,
                 Description = description ?? Description,
@@ -69,6 +71,11 @@ namespace Rql.Execution
         public Type Type { get; }
         public Func<object, object?> Getter { get; }
         public bool CanWrite { get; private set; }
+        /// <summary>
+        /// Read-only by decision ([RqlReadOnly], an adapter), not by the type's shape (no public setter): such a member is not set
+        /// through a constructor parameter either (spec §4.5).
+        /// </summary>
+        internal bool WriteDenied { get; private set; }
         /// <summary>False for [RqlReference] members — not followed by generic recurse.</summary>
         public bool Owning { get; private set; }
         /// <summary>Read only when a path names it: skipped by generic recurse, inline encoding and snapshots (spec §13).</summary>
@@ -106,7 +113,9 @@ namespace Rql.Execution
 
     public sealed class TypeInfo
     {
-        internal TypeInfo(Type type) { Type = type; }
+        private readonly TypeModel _model;
+
+        internal TypeInfo(Type type, TypeModel model) { Type = type; _model = model; }
 
         public Type Type { get; }
         public TypeKind Kind { get; internal set; }
@@ -141,6 +150,34 @@ namespace Rql.Execution
         internal RqlTypeAdapter[] ArithmeticAdapters = Array.Empty<RqlTypeAdapter>();
         internal RqlTypeAdapter[] LiteralAdapters = Array.Empty<RqlTypeAdapter>();
         internal RqlTypeAdapter[] FactoryAdapters = Array.Empty<RqlTypeAdapter>();
+
+        private Construction? _construction;
+        private int _parameterless; // 0: not looked up, 1: yes, 2: no, 3: the lookup failed
+
+        /// <summary>Built without a constructor argument (value types, a public parameterless constructor).</summary>
+        internal bool Parameterless
+        {
+            get
+            {
+                if (_parameterless == 0)
+                {
+                    // Signatures that do not load (a missing assembly) must not stop a type built without those constructors.
+                    try { _parameterless = Type.IsValueType || Type.GetConstructor(Type.EmptyTypes) != null ? 1 : 2; }
+                    catch (Exception ex) when (!(ex is OutOfMemoryException)) { _parameterless = 3; }
+                }
+                return _parameterless != 2;
+            }
+        }
+
+        internal bool ConstructorsUnreadable => Parameterless && _parameterless == 3;
+
+        internal bool HasConstruction => _construction != null;
+
+        /// <summary>How object literals construct the type (objects and structs), found on first use.</summary>
+        internal Construction Construction => _construction ??= new Construction(_model, this);
+
+        /// <summary>Names (any case) of members adapters removed; null: none.</summary>
+        internal HashSet<string>? HiddenNames { get; set; }
 
         public bool IsList => Kind == TypeKind.List;
         public bool IsMap => Kind == TypeKind.Map;
@@ -357,7 +394,7 @@ namespace Rql.Execution
         private TypeInfo Build(Type t)
         {
             var adapters = _adapters.For(t);
-            var info = new TypeInfo(t)
+            var info = new TypeInfo(t, this)
             {
                 ShortName = NameOf(t),
                 FriendlyName = FriendlyNameOf(t),
@@ -443,7 +480,7 @@ namespace Rql.Execution
             var flags = (include == null ? BindingFlags.Public : BindingFlags.NonPublic) | BindingFlags.Instance | BindingFlags.DeclaredOnly;
             foreach (var f in decl.GetFields(flags).OrderBy(f => f.MetadataToken))
             {
-                if (f.IsDefined(typeof(RqlIgnoreAttribute)) || f.FieldType.IsByRefLike || IsDelegate(f.FieldType)) continue;
+                if (f.IsDefined(typeof(RqlIgnoreAttribute)) || Construction.IsByRefLike(f.FieldType) || IsDelegate(f.FieldType)) continue;
                 // Compiler-generated backing fields ("<Name>k__BackingField") are never members.
                 if (include != null && (f.Name.IndexOf('<') >= 0 || !include(f))) continue;
                 if (!seen.Add(f.Name)) continue;
@@ -473,7 +510,7 @@ namespace Rql.Execution
                 foreach (var p in decl.GetProperties(flags).OrderBy(p => p.MetadataToken))
                 {
                     if (!Readable(p)) continue;
-                    if (p.IsDefined(typeof(RqlIgnoreAttribute)) || p.PropertyType.IsByRefLike || IsDelegate(p.PropertyType)) continue;
+                    if (p.IsDefined(typeof(RqlIgnoreAttribute)) || Construction.IsByRefLike(p.PropertyType) || IsDelegate(p.PropertyType)) continue;
                     var most = mostDerived[p.Name];
                     if (!seen.Add(p.Name)) continue;
                     bool canWrite = most.SetMethod != null && most.SetMethod.IsPublic && !most.IsDefined(typeof(RqlReadOnlyAttribute));
@@ -496,6 +533,7 @@ namespace Rql.Execution
                 var table = new MemberTable(t, members, methods, IncludeNonPublicFields);
                 for (int i = adapters.Length - 1; i >= 0; i--) adapters[i].ConfigureMembers(table);
                 info.WritesThrough = table.IsWritesThrough;
+                info.HiddenNames = table.Removed;
                 if (table.IdentityName != null) identityName = table.IdentityName;
                 if (table.DisplayName != null) displayName = table.DisplayName;
             }

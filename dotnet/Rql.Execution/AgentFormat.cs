@@ -263,8 +263,8 @@ namespace Rql.Execution
         public static string TypeSchema(RqlEngine engine, Type type, Type? inheritedFrom = null, bool markExplicitOnly = false)
         {
             var sb = new StringBuilder();
-            var t = Describe.TypeDescriptor(engine.Types, type, engine.Mutations.Enabled);
-            var baseType = inheritedFrom == null ? null : Describe.TypeDescriptor(engine.Types, inheritedFrom, engine.Mutations.Enabled);
+            var t = Describe.TypeDescriptor(engine, type);
+            var baseType = inheritedFrom == null ? null : Describe.TypeDescriptor(engine, inheritedFrom);
             AppendType(sb, t, baseType, engine.Mutations.Enabled, markExplicitOnly);
             return sb.ToString().TrimEnd();
         }
@@ -309,6 +309,8 @@ namespace Rql.Execution
                 parts.Add(part);
             }
             sb.Append(string.Join(", ", parts)).Append('}');
+            if (t.TryGetPropertyValue("constructors", out var cs) && cs is JsonArray built)
+                sb.Append(" constructors: ").Append(string.Join(" | ", built.Select(x => x!.GetValue<string>())));
             if (t.TryGetPropertyValue("methods", out var ms) && ms is JsonArray arr && arr.Count > 0)
             {
                 var inheritedMethods = new HashSet<string>(baseType != null && baseType.TryGetPropertyValue("methods", out var bm) && bm is JsonArray barr

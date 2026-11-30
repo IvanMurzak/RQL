@@ -60,6 +60,14 @@ namespace Rql.Execution
 
         private Dictionary<Type, LiteralKind>? _kinds;
 
+        /// <summary>
+        /// Set by overload resolution while it looks for a candidate without constructors that bind arguments, so a call that
+        /// resolved before such constructors existed resolves the same way (spec §8); <see cref="ConstructorSkipped"/> then says
+        /// that a literal needed one.
+        /// </summary>
+        internal bool ConstructorsOff;
+        internal bool ConstructorSkipped;
+
         /// <summary>Whether a factory (the host's or an adapter's) may build <paramref name="type"/>: a probe then needs no constructor.</summary>
         internal bool HasFactory(Type type) => _mutations?.CreateForLiteral != null || Types.Info(type).FactoryAdapters.Length > 0;
 

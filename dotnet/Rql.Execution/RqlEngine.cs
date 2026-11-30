@@ -602,6 +602,27 @@ namespace Rql.Execution
             return Coerce.TryTo(x.Kernel, raw, target, out value, out error);
         }
 
+        /// <summary>
+        /// Host API: how object literals of <paramref name="type"/> may be written (spec §4.5), for texts that describe types to
+        /// agents: the sets of keys a literal may name together, besides <c>"$type"</c>. One set, the writable members, for a type
+        /// built by assigning members; one per constructor that adds keys otherwise (the more specific sets only). Any subset of a
+        /// set is accepted, except that a type which also has a parameterless constructor needs a read-only member's key to use
+        /// another one. Empty for types literals never build (engine objects, collections, scalars).
+        /// </summary>
+        public IReadOnlyList<IReadOnlyList<LiteralKey>> LiteralShapes(Type type)
+        {
+            var info = Types.Info(Nullable.GetUnderlyingType(type) ?? type);
+            bool constructors = BuiltByConstructor(info, out var kind);
+            return (info.IsObject || info.IsStruct) && kind != LiteralKind.Engine ? info.Construction.Shapes(info, constructors) : Array.Empty<IReadOnlyList<LiteralKey>>();
+        }
+
+        /// <summary>Whether literals of a type (or some of them) go through a constructor; one an adapter's factory builds does not.</summary>
+        internal bool BuiltByConstructor(Rql.Execution.TypeInfo info, out LiteralKind kind)
+        {
+            kind = new RqlKernel(Types, Mutations).KindOf(info.Type);
+            return kind == LiteralKind.Value && (info.IsObject || info.IsStruct) && info.FactoryAdapters.Length == 0 && info.Construction.ByConstructor;
+        }
+
         // A standalone value has no current item, so a bare word (an enum value such as Low) can only mean its text.
         private static Expr BareWordsAsText(Expr e)
         {
@@ -696,7 +717,7 @@ namespace Rql.Execution
                 try { v = s.Getter(); } catch { continue; }
                 if (v != null) roots.Add(v.GetType());
             }
-            return Describe.Reachable(Types, roots).Select(t => Describe.TypeDescriptor(Types, t, Mutations.Enabled)).ToList();
+            return Describe.Reachable(Types, roots, parameters: Mutations.Enabled).Select(t => Describe.TypeDescriptor(this, t)).ToList();
         }
 
         /// <summary>

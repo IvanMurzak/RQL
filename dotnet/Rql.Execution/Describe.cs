@@ -20,12 +20,14 @@ namespace Rql.Execution
                 if (types.Count >= 8) break;
             }
             var arr = new JsonArray();
-            foreach (var t in types) arr.Add(TypeDescriptor(x.Types, t, x.Engine.Mutations.Enabled));
+            foreach (var t in types) arr.Add(TypeDescriptor(x.Engine, t));
             return new QueryResult { Ok = true, Kind = ResultKind.Schema, Types = arr };
         }
 
-        public static JsonObject TypeDescriptor(TypeModel model, Type t, bool showWritable)
+        public static JsonObject TypeDescriptor(RqlEngine engine, Type t)
         {
+            var model = engine.Types;
+            bool showWritable = engine.Mutations.Enabled;
             var info = model.Info(t);
             var o = new JsonObject { ["name"] = info.ShortName };
             var baseType = t.BaseType;
@@ -55,6 +57,9 @@ namespace Rql.Execution
                 members.Add(mo);
             }
             o["members"] = members;
+            // How an object literal builds a type that has no settable form: its constructors (spec §4.5).
+            if (showWritable && engine.BuiltByConstructor(info, out _))
+                o["constructors"] = new JsonArray(info.Construction.Candidates.Select(c => (JsonNode)JsonValue.Create(c.Signature(model))!).ToArray());
             if (info.Callable.Count > 0)
                 o["methods"] = new JsonArray(info.Callable.Select(mi =>
                     (JsonNode)JsonValue.Create(mi.Description == null ? mi.Signature : mi.Signature + " — " + mi.Description)!).ToArray());
@@ -63,9 +68,10 @@ namespace Rql.Execution
 
         /// <summary>
         /// All types statically reachable from the given roots through member types, element types and
-        /// concrete subclasses defined in the same assembly (polymorphic collections).
+        /// concrete subclasses defined in the same assembly (polymorphic collections); with <paramref name="parameters"/> the
+        /// parameters of the constructors literals bind too.
         /// </summary>
-        public static List<Type> Reachable(TypeModel model, IEnumerable<Type> roots, int max = 200)
+        public static List<Type> Reachable(TypeModel model, IEnumerable<Type> roots, int max = 200, bool parameters = false)
         {
             var result = new List<Type>();
             var seen = new HashSet<Type>();
@@ -85,6 +91,8 @@ namespace Rql.Execution
                 if (info.Kind == TypeKind.Scalar || t == typeof(object)) continue;
                 result.Add(t);
                 foreach (var m in info.Members) queue.Enqueue(m.Type);
+                if (parameters && info.Construction.ByConstructor)
+                    foreach (var p in info.Construction.Candidates.SelectMany(c => c.Parameters).Where(p => p.Nameable)) queue.Enqueue(p.Type);
                 if (info.Kind == TypeKind.Object)
                 {
                     foreach (var sub in TypeModel.LoadableTypes(t.Assembly))
