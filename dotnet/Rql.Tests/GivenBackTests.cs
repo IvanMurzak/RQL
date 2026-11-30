@@ -177,6 +177,31 @@ namespace Rql.Tests
             Assert.StartsWith("name of Thing#12 is another value now", Refused(e, "{$ref: \"Thing#12\", name: \"B\"}", typeof(Thing)));
         }
 
+        // Ids may hold anything (paths of assets), type names may be generic.
+        [Fact]
+        public void IdsOfAnyText()
+        {
+            var one = new Thing { name = "Red" };
+            foreach (var id in new[] { "Assets/My Mats/Red (1).mat", "a/b.c", "x:y", "漢", "a,b" })
+            {
+                var e = new RqlEngine { ResolveStableRef = (_, i) => i == id ? one : null };
+                e.AddAdapter(new TextIdentity(id));
+                var shown = Shown(e, new Slot { Target = one });
+                Assert.Same(one, ((Slot)Given(e, shown, typeof(Slot))!).Target);
+                Assert.Same(one, Given(e, Text("Thing#" + id), typeof(Thing)));
+                Assert.Same(one, Given(e, "{$ref: " + Text("Thing#" + id) + "}", typeof(Thing)));
+                Assert.Same(one, Given(e, Json(e.Present(one).Items!.Single()), typeof(Thing)));
+            }
+        }
+
+        private sealed class TextIdentity : RqlTypeAdapter<Thing>
+        {
+            private readonly string _id;
+            public TextIdentity(string id) { _id = id; }
+            protected override string? Id(Thing o) => _id;
+            protected override void Members(MemberTable<Thing> m) => m.Display("name");
+        }
+
         // A map whose data looks like a summary is no reference.
         [Fact]
         public void MapsAreNoReferences() => Assert.Equal("{$ref:\"2020-01-02\"}", AgentFormat.Cell(new JsonObject { ["$ref"] = "2020-01-02" }));

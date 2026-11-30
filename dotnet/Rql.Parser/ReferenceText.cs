@@ -36,6 +36,22 @@ namespace Rql.Parsing
             return TryRead(text, 0, out reference, out int end, out named) && end == text.Length;
         }
 
+        /// <summary>The type a text names if it is a reference: what stands before its <c>#</c> or <c>@</c>; null: it is none. Ids may hold anything.</summary>
+        public static string? TypeOf(string text)
+        {
+            text = text.Trim();
+            if (text.Length == 0 || !Lexer.IsIdentStart(text[0])) return null;
+            int mark = text.IndexOfAny(new[] { '#', '@' }), depth = 0;
+            if (mark < 0 || mark == text.Length - 1 || (text[mark] == '@' && !Lexer.IsDigit(text[mark + 1]))) return null;
+            for (int i = 0; i < mark; i++)
+            {
+                if (text[i] == '<') depth++;
+                else if (text[i] == '>') depth--;
+                else if (depth == 0 && (char.IsWhiteSpace(text[i]) || !(char.IsLetterOrDigit(text[i]) || text[i] == '_' || text[i] == '.'))) return null;
+            }
+            return text.Substring(0, mark);
+        }
+
         /// <summary>A reference as a value reads it back; <c>ref("…")</c> when its own text would not.</summary>
         public static string Show(string reference, string? name, Func<string, string> quote)
         {

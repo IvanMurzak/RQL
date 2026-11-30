@@ -28460,6 +28460,853 @@
           }
         ]
       }
+    },
+    {
+      "name": "enum-order-text-left",
+      "rql": "g.Nodes | recurse Children include-self=true | where \"Beta\" <= Kind | select Name Kind",
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "path": [
+            "g",
+            "Nodes"
+          ]
+        },
+        "stages": [
+          {
+            "op": "recurse",
+            "via": [
+              {
+                "path": [
+                  "Children"
+                ]
+              }
+            ]
+          },
+          {
+            "op": "where",
+            "pred": {
+              "op": "<=",
+              "args": [
+                {
+                  "lit": "Beta"
+                },
+                {
+                  "path": [
+                    "Kind"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Name",
+                "expr": {
+                  "path": [
+                    "Name"
+                  ]
+                }
+              },
+              {
+                "name": "Kind",
+                "expr": {
+                  "path": [
+                    "Kind"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Name",
+          "Kind"
+        ],
+        "rows": [
+          [
+            "a-1",
+            "Beta"
+          ],
+          [
+            "a-2",
+            "Gamma"
+          ],
+          [
+            "root-b",
+            "Beta"
+          ],
+          [
+            "B-2",
+            "Gamma"
+          ],
+          [
+            "lonely",
+            "Gamma"
+          ]
+        ],
+        "total": 5
+      }
+    },
+    {
+      "name": "enum-order-text-left-unknown",
+      "rql": "g.Nodes | recurse Children include-self=true | where \"Nope\" < Kind | select Name",
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "path": [
+            "g",
+            "Nodes"
+          ]
+        },
+        "stages": [
+          {
+            "op": "recurse",
+            "via": [
+              {
+                "path": [
+                  "Children"
+                ]
+              }
+            ]
+          },
+          {
+            "op": "where",
+            "pred": {
+              "op": "<",
+              "args": [
+                {
+                  "lit": "Nope"
+                },
+                {
+                  "path": [
+                    "Kind"
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Name",
+                "expr": {
+                  "path": [
+                    "Name"
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Name"
+        ],
+        "rows": [],
+        "total": 0
+      }
+    },
+    {
+      "name": "mut-set-ref-literal",
+      "rql": "ref(\"Node#1\") | set Peer = {$ref: \"Node#2\"}",
+      "then": "ref(\"Node#1\") | select Peer.$ref",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "Peer"
+                  ]
+                },
+                "value": {
+                  "object": [
+                    {
+                      "key": "$ref",
+                      "value": {
+                        "lit": "Node#2"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "$ref",
+          "member",
+          "old",
+          "new"
+        ],
+        "rows": [
+          [
+            "Node#1",
+            "Peer",
+            {
+              "$ref": "Node#5",
+              "name": "root-b"
+            },
+            {
+              "$ref": "Node#2",
+              "name": "a-1"
+            }
+          ]
+        ],
+        "total": 1
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Peer.$ref",
+                "expr": {
+                  "path": [
+                    "Peer",
+                    {
+                      "meta": "ref"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Peer.$ref"
+        ],
+        "rows": [
+          [
+            "Node#2"
+          ]
+        ],
+        "total": 1
+      }
+    },
+    {
+      "name": "mut-set-ref-text",
+      "rql": "ref(\"Node#1\") | set Peer = \"Node#2\"",
+      "then": "ref(\"Node#1\") | select Peer.$ref",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "Peer"
+                  ]
+                },
+                "value": {
+                  "lit": "Node#2"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "$ref",
+          "member",
+          "old",
+          "new"
+        ],
+        "rows": [
+          [
+            "Node#1",
+            "Peer",
+            {
+              "$ref": "Node#5",
+              "name": "root-b"
+            },
+            {
+              "$ref": "Node#2",
+              "name": "a-1"
+            }
+          ]
+        ],
+        "total": 1
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Peer.$ref",
+                "expr": {
+                  "path": [
+                    "Peer",
+                    {
+                      "meta": "ref"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Peer.$ref"
+        ],
+        "rows": [
+          [
+            "Node#2"
+          ]
+        ],
+        "total": 1
+      }
+    },
+    {
+      "name": "mut-set-ref-display",
+      "rql": "ref(\"Node#1\") | set Peer = \"Node#2(some name)\"",
+      "then": "ref(\"Node#1\") | select Peer.$ref",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "Peer"
+                  ]
+                },
+                "value": {
+                  "lit": "Node#2(some name)"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "$ref",
+          "member",
+          "old",
+          "new"
+        ],
+        "rows": [
+          [
+            "Node#1",
+            "Peer",
+            {
+              "$ref": "Node#5",
+              "name": "root-b"
+            },
+            {
+              "$ref": "Node#2",
+              "name": "a-1"
+            }
+          ]
+        ],
+        "total": 1
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Peer.$ref",
+                "expr": {
+                  "path": [
+                    "Peer",
+                    {
+                      "meta": "ref"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Peer.$ref"
+        ],
+        "rows": [
+          [
+            "Node#2"
+          ]
+        ],
+        "total": 1
+      }
+    },
+    {
+      "name": "mut-err-ref-literal-stale",
+      "rql": "ref(\"Node#1\") | set Peer = {$ref: \"Node#99\"}",
+      "then": "ref(\"Node#1\") | select Peer.$ref",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "Peer"
+                  ]
+                },
+                "value": {
+                  "object": [
+                    {
+                      "key": "$ref",
+                      "value": {
+                        "lit": "Node#99"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "diagnostics": [
+          {
+            "severity": "error",
+            "code": "coercion-failed"
+          }
+        ]
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Peer.$ref",
+                "expr": {
+                  "path": [
+                    "Peer",
+                    {
+                      "meta": "ref"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Peer.$ref"
+        ],
+        "rows": [
+          [
+            "Node#5"
+          ]
+        ],
+        "total": 1
+      }
+    },
+    {
+      "name": "mut-err-ref-display-stale",
+      "rql": "ref(\"Node#1\") | set Peer = \"Node#99(x)\"",
+      "then": "ref(\"Node#1\") | select Peer.$ref",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "Peer"
+                  ]
+                },
+                "value": {
+                  "lit": "Node#99(x)"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "diagnostics": [
+          {
+            "severity": "error",
+            "code": "coercion-failed"
+          }
+        ]
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Peer.$ref",
+                "expr": {
+                  "path": [
+                    "Peer",
+                    {
+                      "meta": "ref"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Peer.$ref"
+        ],
+        "rows": [
+          [
+            "Node#5"
+          ]
+        ],
+        "total": 1
+      }
+    },
+    {
+      "name": "mut-err-ref-literal-other-keys",
+      "rql": "ref(\"Node#1\") | set Peer = {$ref: \"Node#2\", Value: 1234.5}",
+      "then": "ref(\"Node#1\") | select Peer.$ref",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "Peer"
+                  ]
+                },
+                "value": {
+                  "object": [
+                    {
+                      "key": "$ref",
+                      "value": {
+                        "lit": "Node#2"
+                      }
+                    },
+                    {
+                      "key": "Value",
+                      "value": {
+                        "lit": 1234.5
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "diagnostics": [
+          {
+            "severity": "error",
+            "code": "coercion-failed"
+          }
+        ]
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Peer.$ref",
+                "expr": {
+                  "path": [
+                    "Peer",
+                    {
+                      "meta": "ref"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Peer.$ref"
+        ],
+        "rows": [
+          [
+            "Node#5"
+          ]
+        ],
+        "total": 1
+      }
+    },
+    {
+      "name": "mut-err-ref-literal-other-type",
+      "rql": "ref(\"Node#1\") | set Peer = {$ref: \"Graph#2\"}",
+      "then": "ref(\"Node#1\") | select Peer.$ref",
+      "options": {
+        "allowMutation": true
+      },
+      "plan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "set",
+            "assign": [
+              {
+                "target": {
+                  "path": [
+                    "Peer"
+                  ]
+                },
+                "value": {
+                  "object": [
+                    {
+                      "key": "$ref",
+                      "value": {
+                        "lit": "Graph#2"
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "diagnostics": [
+          {
+            "severity": "error",
+            "code": "coercion-failed"
+          }
+        ]
+      },
+      "thenPlan": {
+        "rql": "0.1",
+        "source": {
+          "call": "ref",
+          "args": [
+            {
+              "lit": "Node#1"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "op": "select",
+            "fields": [
+              {
+                "name": "Peer.$ref",
+                "expr": {
+                  "path": [
+                    "Peer",
+                    {
+                      "meta": "ref"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "thenExpect": {
+        "ok": true,
+        "kind": "rows",
+        "columns": [
+          "Peer.$ref"
+        ],
+        "rows": [
+          [
+            "Node#5"
+          ]
+        ],
+        "total": 1
+      }
     }
   ]
 }

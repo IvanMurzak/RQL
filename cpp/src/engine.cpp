@@ -235,6 +235,11 @@ std::vector<std::string> Engine::subtype_names(const TypeDescriptor* target) con
     return names;
 }
 
+bool Engine::knows_object_type(const std::string& name) const {
+    const std::vector<const TypeDescriptor*> registered = types_->registered();
+    return std::any_of(registered.begin(), registered.end(), [&](const TypeDescriptor* t) { return t->kind == TypeKind::Object && t->name == name; });
+}
+
 size_t Engine::retained_literal_objects() noexcept {
     std::lock_guard<std::mutex> lock(retained_mutex_);
     return retained_.size();
@@ -311,6 +316,7 @@ std::vector<const TypeDescriptor*> Exec::subtypes_named(const TypeDescriptor* ta
     return engine.subtypes_named(target, name);
 }
 std::vector<std::string> Exec::subtype_names(const TypeDescriptor* target) { return engine.subtype_names(target); }
+bool Exec::knows_object_type(const std::string& name) const { return engine.knows_object_type(name); }
 Exec::~Exec() {
     // Literal-built objects of a non-dry-run query may now be linked from the graph or host state
     // (also after a failed rollback): the engine retains them (spec §4.5 ownership).

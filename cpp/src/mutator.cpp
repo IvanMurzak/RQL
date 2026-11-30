@@ -683,6 +683,71 @@ bool adapter_null(Exec& x, const Value& null, const TypeDescriptor* target, Valu
     return false;
 }
 
+/// A reference (spec §7 "References as text"; an id may hold anything): its type, and whether it has the object's name as results show it.
+bool reference_text(const std::string& given, std::string& type, bool& named) {
+    const size_t from = given.find_first_not_of(" \t\r\n"), to = given.find_last_not_of(" \t\r\n");
+    if (from == std::string::npos) return false;
+    const std::string text = given.substr(from, to - from + 1);
+    const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; };
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    const size_t mark = text.find_first_of("#@");
+    if (!letter(text[0]) || mark == std::string::npos || mark + 1 == text.size() || (text[mark] == '@' && !digit(text[mark + 1]))) return false;
+    int depth = 0;
+    for (size_t i = 0; i < mark; ++i) {
+        if (text[i] == '<') ++depth;
+        else if (text[i] == '>') --depth;
+        else if (depth == 0 && !letter(text[i]) && !digit(text[i]) && text[i] != '.' && static_cast<unsigned char>(text[i]) < 0x80) return false;
+    }
+    type = text.substr(0, mark);
+    size_t i = mark + 1;
+    while (i < text.size() && (text[mark] == '@' ? digit(text[i]) : static_cast<unsigned char>(text[i]) > ' ' && std::string("(){}[],;|\"'`").find(text[i]) == std::string::npos)) ++i;
+    named = i > mark + 1 && i < text.size() && text[i] == '(' && text.back() == ')';
+    return true;
+}
+
+/// An object by what results show of it: its `$ref` as text, with its name or not, or a literal with that `$ref`. False: another
+/// value; true with a missing `found`: a reference that names no object of use (`why`).
+bool referenced(Exec& x, const Value& v, const TypeDescriptor* target, Value& found, std::string& why) {
+    found = Value::missing();
+    const bool literal = v.is_map() && v.map().object_literal();
+    Value text = v;
+    if (literal ? v.map().find(Value::string("$ref"), text) != MapLookup::Found || !text.is_string() : !v.is_string()) return false;
+    std::string type;
+    bool named = false;
+    if (!reference_text(text.as_string(), type, named)) return false;
+    const bool any = !target || (target->kind == TypeKind::Scalar && target->scalar == ScalarKind::Any);
+    if (any) {
+        if (!literal) return false;
+    } else {
+        if (target->kind != TypeKind::Object) return false;
+        const TypeView view = x.view(target);
+        if (literal ? view.find("$ref") != nullptr : !view.id() && !view.host_identity() && x.adapters_for(target, Capability::Coerce).empty()) return false;
+    }
+    Value o = x.resolve_ref(text.as_string(), why);
+    if (o.is_missing()) return literal || named || x.knows_object_type(type);
+    if (!any && !is_instance_of(o, target) && x.adapters_for(target, Capability::Coerce).empty()) {
+        why = x.ref_of(o) + " is no " + target->name;
+        return true;
+    }
+    if (literal) {
+        bool ok = true;
+        v.map().for_each([&](const Value& k, const Value& given) {
+            const std::string key = to_text(k);
+            if (key == "$ref" || key == "$type") return true;
+            const MemberDescriptor* display = key == "name" ? x.view(o.type()).display() : nullptr;
+            if (display && display->getter) {
+                Value now;
+                if (!capture_failure([&] { now = display->getter(o.ptr()); }) && rql_equal(x, now, given).value_or(false)) return true;
+            }
+            why = "a literal with $ref is that object and changes nothing of it: leave out '" + key + "' (set changes it)";
+            return ok = false;
+        });
+        if (!ok) return true;
+    }
+    found = o;
+    return true;
+}
+
 std::optional<Value> coerce_impl(Exec& x, const Value& v, const TypeDescriptor* target, bool nullable, std::string& why, bool probe, int& depth,
                                  const Value& outer) {
     depth = 0;
@@ -699,6 +764,11 @@ std::optional<Value> coerce_impl(Exec& x, const Value& v, const TypeDescriptor* 
     }
     // A destroyed object that a host's function hands over arrives as it reads (spec §13).
     if (x.is_dead(v)) return coerce_impl(x, Value::null(), target, nullable, why, probe, depth, outer);
+    Value object;
+    if (referenced(x, v, target, object, why)) {
+        if (object.is_missing()) return std::nullopt;
+        return coerce_impl(x, object, target, nullable, why, probe, depth, outer);
+    }
     if (!target || (target->kind == TypeKind::Scalar && target->scalar == ScalarKind::Any)) return v;
     // Values already of the target type bypass adapters.
     if (is_instance_of(v, target)) return v;

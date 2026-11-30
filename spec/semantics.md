@@ -192,8 +192,8 @@ path; the same object reached by another query has another `$path`. Hosts expose
   local `DateTime` and by the clock time written with one of no kind; a `DateTimeOffset` needs the offset in the text.
   JSON (.NET `JsonElement`, `JsonDocument`, `JsonValue`) compares, orders, groups and is told apart as what it shows: a JSON text, number or bool as that,
   objects and lists as JSON. An object written by a converter (§13) equals another by the type's own equality.
-* `<`, `<=`, `>`, `>=`: numbers, strings (ordinal), enums (underlying value), text scalars of one type or against their text
-  (a string that stands for none is incomparable). Otherwise `unknown`.
+* `<`, `<=`, `>`, `>=`: numbers, strings (ordinal), enums (underlying value; against a number or, on either side, the
+  string of an entry), text scalars of one type or against their text (a string that stands for none is incomparable). Otherwise `unknown`.
 * `contains`, `starts-with`, `ends-with`: on strings — ordinal **case-insensitive** substring test.
   `contains` on a list — membership using `==`. Otherwise `unknown`.
 * `matches`: .NET-compatible regex subset (literal chars, `. * + ? ^ $ [] () |` and `\d \w \s`),
@@ -348,6 +348,8 @@ unique (`syntax-error` / `invalid-plan` otherwise); `{}` is empty. It behaves as
 
 * type adapters' coercion (§13) runs first;
 * a **map** type is built entry by entry (keys coerced to the key type, values to the value type);
+* where **any value** is taken (`object`), it stays a map, unless `"$type"` is the full name of a public concrete class or struct that is
+  data: no host object, no resource (.NET `IDisposable`), not excluded, not of the runtime's own libraries. That type is built as below (.NET), so a shown value (§6 "Results") can be given back;
 * an **object or struct** type is constructed and its members assigned: the concrete type is the target type, or the
   type named by the key `"$type"` (short or full name; in .NET also a constructed generic type as schemas write it, `"Pair<int, Vector3>"`)
   among concrete types assignable to the target, which includes
@@ -514,7 +516,8 @@ item or cell writes out at most 100 000 collections, structs and objects (nested
 to be encoded counts too, at most 32 levels deep); the rest of it is `"…"`. Values that hold text or JSON encode as that content, bounded like any collection (.NET: `JsonElement`,
 `JsonDocument`, `JsonNode` as their JSON; `StringBuilder` and memory of characters as text;
 `Memory<T>` / `ReadOnlyMemory<T>` as the list of their elements), and their members are explicit-only (§13). A value of the runtime's reflection (a type, method, assembly) encodes as its name and its members are
-explicit-only (§13): through it everything loaded is reachable. Integers encode exactly (§12).
+explicit-only (§13): through it everything loaded is reachable. So is a delegate: its text is what it calls, `"Door.Open"` (`"Door.Open +2"`: and
+two more; a lambda is `"Door.Start.lambda"`), never its target. Integers encode exactly (§12).
 Numbers: integral values without fraction; floats in shortest round-trip form of the *runtime's
 own precision* (a C# `float` 0.1f encodes as `0.1`, not `0.10000000149`; `(float)Math.PI / 2` as `1.5707964`, the
 shortest of the 9-digit forms, not `1.57079637`). Non-finite numbers encode as the strings `"NaN"`, `"Infinity"` and
@@ -524,12 +527,18 @@ shortest of the 9-digit forms, not `1.57079637`). Non-finite numbers encode as t
 It is encoded as above with these differences, because the agent may have no other way to read the data:
 
 * *Objects.* The **host's own objects** — an identity or liveness adapter covers their type, or an adapter chose its identity
-  member (§13) — are summaries wherever they stand when they have an identity member, and deeper than 3 levels; otherwise they
+  member (§13) — are summaries wherever they stand when they have an identity member, and deeper than 3 levels. One whose identity
+  only an adapter gives, and that `ref()` gives back, is a summary where it is part of another value, so that the value can be given back; on
+  its own, as an element of a top-level list and inside another object of the host's it shows its `$ref` before its members. The others
   show their members, within the limits of a query (what they hold can be queried). Every other object shows its members, the
   top-level one (and each element of a top-level list) always. A *nested* object with an identity member (`Id`, `[RqlId]`) is a summary only when `ref()` of its
   `$ref` gives back that very object; otherwise the summary would be all that is left of it. A top-level one that `ref()` gives
   back shows its `$ref` before its members. The search (the host's lookup, or one walk of the sources per result) has a tenth of `timeoutMs`, which is not taken from
   reading the result; what was not found by then shows its members.
+* *Types.* A value whose type is not the one its place declares (a member, an element, an entry, what the host says a method returns: an
+  interface, a base class, any value) shows `"$type"` before its members: the name a literal (§4.5) names it by there, the short one where
+  it is unique among the subtypes of the place's type, else the full one; the full one where the place takes any value. Not the
+  host's objects, types that are not public, resources, excluded types and those of the runtime's own libraries, which such a literal does not build.
 * *Size.* A result is bounded by its size, not by its shape: up to a budget (.NET `EngineDefaults.MaxFullResultBytes`, 16 384) lists
   and maps show all their elements and structs, objects and collections nest up to 32 levels. A result that passes it has the
   limits of a query's values throughout (`maxListItems`, structs to depth 2) and objects and their collections to depth 3 (deeper:
@@ -565,6 +574,13 @@ print without fraction and non-finite values as `NaN` / `Infinity` / `-Infinity`
 whose end was not reached has no `total`: it is `truncated` with a warning (`output-truncated`, or `getter-threw` when its
 enumeration failed) saying how many items were read; the tool layer's header says "N of an unknown total".
 
+**Agent text.** What the compact text shows of a value with parts (`{…}`, `[…]`) is a value (§11 "Values"): given back it means the same, or it
+is refused with a reason; never another value. A text inside it is quoted exactly when it would not read back as that text without quotes: it
+reads back when it is a name that is no keyword (in any letter case), or a `$name` (texts that read as a number, `NaN` and `Infinity` too, are
+quoted as well). A key is quoted unless it is a name. An object is its reference (§7 "References as text"). What was left out stays without
+quotes and is refused: `…`, `…+3`, `error(getter-threw)`; a shortened text is its beginning and the marker, `"red dust"…+12`. A text on its own (a
+cell, an item, a scalar) is written as it is: it has no bounds to be read by, and who gives it gives that text.
+
 Runtimes MAY offer additional encodings at the tool layer (e.g. the compact text `table`
 format used for agents, see `docs/agent-tool-contract.md`); the JSON form above is the
 conformance form.
@@ -584,6 +600,17 @@ conformance form.
 * A `ref()` text that is not a reference (no `Type#id` / `Type@n` form, typically an object name) is `stale-ref` too;
   its hint says that `ref()` takes a `$ref`, not a name, and how to find the object by name — the host's finder when
   the host names one (e.g. `unity.find("Floor")`), otherwise a `where Name == "…"` query.
+* **References as text.** An object is shown as `Enemy#12(Goblin)` (its `$ref` and its name), `Enemy#12` or, as JSON,
+  `{"$ref": "Enemy#12", "name": "Goblin"}`, and is taken in the same forms:
+  * inside a value (§11 "Values") `Enemy#12(Goblin)` without quotes is `ref("Enemy#12")`. The id ends at whitespace, quotes, `( ) { } [ ] , ; |`; the name
+    ends at the parenthesis that closes the first one and is followed by `,` `}` `]` `)` or the end, or is a string. Writers show a
+    reference that this does not read (an id with spaces) as `ref("…")` and such a name as a string;
+  * where an object with identity, or a type with a coercing adapter (a reference type of the host), is expected (§8), a text that is a `$ref`, with or without the name, is that
+    object, before any adapter reads the text. One that does not resolve is `coercion-failed`, never another reading of the text, when it has the name or some type of the
+    host's objects (or of the target) is called so; else it is a text as any other (`"Enemy#2"` may be a name);
+  * an object literal with a `$ref` of that form is that object for any target but a map, JSON, a struct and a type with a member `$ref`: it resolves or is
+    `coercion-failed`. Its other keys are what the result showed beside: `name` the display text, the others the object's members with their current
+    values; one that says something else is `coercion-failed` (such a literal changes nothing; `set` does).
 * Object identity (for cycles, `distinct`, `==`) is reference identity in the owning runtime.
 * The identity member that backs `$ref` is always read-only to `set` (`readonly-member`). A literal builds a new object, which has
   no reference yet: it may set the member where it could be written, except when an adapter chose it or the type has an
@@ -986,6 +1013,9 @@ hint names the line and says to end the query before it with `;` (§14) or to ru
 
 These never appear in canonical plans; plans only contain the core operators.
 
+**Values.** Hosts take values outside of a query, such as tool arguments (.NET `TryEvaluateValue`): one expression, in which a bare word
+and a `$name` are their text and references may be written as they are shown (§7 "References as text").
+
 ## 12. Portability decisions (resolving runtime questions)
 
 Recorded from the TypeScript and C++ ports (`typescript/SPEC-QUESTIONS.md`, `cpp/SPEC-QUESTIONS.md`).
@@ -1120,7 +1150,7 @@ construction need) is public and callable at any time; it clears the subtype cac
 **Serializer attributes** (.NET only; on unless the host switches them off: `RqlEngine.SerializerAttributes`). A type
 written for System.Text.Json means here what its author said. The rules concern **whole values**: literals, arguments and
 values shown in full. A path names the member itself: `select X`, `where X …` and `set X = …` read and write the member
-(not through its converter, whether it is ignored or not).
+(not through its converter, whether it is ignored or not); only a value that the member's type refuses is given to its converter, so `set` takes what a result shows of it, too.
 
 * *Converters.* A class, struct, enum or interface with `[JsonConverter]` (also a derived attribute), and a member with
   it, is read and written by that converter, wherever the value occurs: alone, nullable, in collections, as a map's key,

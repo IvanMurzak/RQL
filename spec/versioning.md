@@ -198,3 +198,9 @@
   values elsewhere) — **behaviour change**: such members showed their own members; an adapter may make a struct of null (§8); configuring a member that another
   adapter removed changes nothing (§13; it was `internal-error`); `"$type"` names constructed generic types (§4.5; .NET); RQL keeps no
   collectible assembly context alive (ADR-0020; .NET).
+* What results show is taken, ADR-0021 (protocol stays `0.1`; no new error code, no plan change): the agent text quotes a text inside a value exactly when it
+  would not read back (§6 "Agent text") — **behaviour change**: ids, dates and paths had no quotes there, and other alphabets. Values take references as they are
+  shown, object literals with a `$ref` are that object (§7 "References as text") — **behaviour change**: they were `coercion-failed`, or maps where any value is taken; a text that names no live
+  object is no longer handed to adapters as a name. Results show `"$type"` where the place declares another type, and any value takes it (§4.5, §6; .NET) — **behaviour change**.
+  Objects whose identity only an adapter gives are references inside values and show their `$ref` (§6; .NET) — **behaviour change**: they showed their members. Delegates are one text
+  (§6; .NET) — **behaviour change**: they showed `Method` and `Target`, which are now explicit-only. `set` takes what only a member's own converter reads (§13; .NET; it was `coercion-failed`). A string on the left orders with an enum (§4.1).

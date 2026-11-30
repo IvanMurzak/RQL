@@ -1024,7 +1024,7 @@ namespace Rql.Execution
         }
 
         private static bool Nameable(RqlKernel kernel, Type type) => type.IsVisible && !type.IsAbstract && !type.ContainsGenericParameters
-            && !RuntimeLibrary(type) && !kernel.Types.IsExcludedType(type) && kernel.KindOf(type) != LiteralKind.Engine;
+            && !RuntimeLibrary(type) && !typeof(IDisposable).IsAssignableFrom(type) && !kernel.Types.IsExcludedType(type) && kernel.KindOf(type) != LiteralKind.Engine;
 
         // Types of these are no data of a game or a tool, and some do things when their members are assigned.
         private static bool RuntimeLibrary(Type type)
@@ -1072,13 +1072,13 @@ namespace Rql.Execution
             if (literal != null ? info.FindKey("$ref") != null : !(info.HasHostIdentity || info.IdMember != null || info.CoerceAdapters.Length > 0)) return false;
             if (given is string text)
             {
-                if (!Parsing.ReferenceText.TryParse(text, out var reference, out bool named)) return false;
-                if (x.Engine.ResolveRef(reference, out var error, x) is object resolved) found = resolved;
+                if (!(Parsing.ReferenceText.TypeOf(text) is string type)) return false;
+                if (x.Engine.ResolveRef(text, out var error, x) is object resolved) found = resolved;
                 else
                 {
                     // "Enemy#2" may be a name as well, where no type is named so.
-                    if (literal == null && !named && !KnownType(kernel, reference.Substring(0, reference.IndexOfAny(RefMarks)), target)) return false;
-                    why = error ?? $"reference '{reference}' does not resolve to a live object";
+                    if (literal == null && !(Parsing.ReferenceText.TryParse(text, out _, out bool named) && named) && !KnownType(kernel, type, target)) return false;
+                    why = error ?? $"reference '{text}' does not resolve to a live object";
                     return null;
                 }
             }
@@ -1552,13 +1552,13 @@ namespace Rql.Execution
             Convert(kernel, v, target, probe: false, outer, out result, out why, out _);
 
         /// <summary>
-        /// As <see cref="TryTo"/> for a member with its own converter (null: none): what the converter reads, as results show the member, else
-        /// what its type takes, as queries show it.
+        /// As <see cref="TryTo"/> for a member with its own converter (null: none): what its type takes, as queries show the member, else what
+        /// the converter reads, as results show it.
         /// </summary>
         internal static bool TryToMember(RqlKernel kernel, object? v, Type target, JsonConversion? conversion, out object? result, out string why, object? outer)
         {
-            if (conversion == null) return TryTo(kernel, v, target, out result, out why, outer);
-            return Convert(kernel, v, target, probe: false, outer, out result, out why, out _, conversion) || TryTo(kernel, v, target, out result, out _, outer);
+            if (TryTo(kernel, v, target, out result, out why, outer)) return true;
+            return conversion != null && v != null && Convert(kernel, v, target, probe: false, outer, out result, out why, out _, conversion);
         }
 
         /// <summary>

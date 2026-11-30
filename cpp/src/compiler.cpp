@@ -457,6 +457,11 @@ std::optional<int> rql_compare(Exec& x, const Value& a, const Value& b) {
         if (b.is_string() && a.type()->enum_parse(b.as_string(), ev)) return cmp_double(va, static_cast<double>(ev));
         return std::nullopt;
     }
+    if (b.is_enum()) {
+        int64_t ev = 0;
+        if (a.is_string() && b.type()->enum_parse(a.as_string(), ev)) return cmp_double(static_cast<double>(ev), static_cast<double>(b.enum_value()));
+        return std::nullopt;
+    }
     if (a.is_string() && b.is_string()) {
         int c = a.as_string().compare(b.as_string());
         return c < 0 ? -1 : (c > 0 ? 1 : 0);

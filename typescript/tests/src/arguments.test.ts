@@ -133,3 +133,52 @@ test('a destroyed object handed over by the host is null, or refused where null 
     if (got === "") assert.ok(r.diagnostics[0]!.message.includes("null is not allowed for Handle"), r.diagnostics[0]!.message);
   }
 });
+
+// What results show of an object is that object where one, or a type an adapter makes of one, is expected (spec §7 "References as text").
+test('references as they are shown', () => {
+  class Thing {
+    constructor(
+      readonly Id: string,
+      public Name: string,
+    ) {}
+  }
+  class ThingRef {
+    constructor(readonly of: string) {}
+  }
+  class Slot {
+    T: Thing | null = null;
+    R: ThingRef | null = null;
+    A: unknown = null;
+  }
+  const things = [new Thing('12', 'A'), new Thing('Assets/My Mats/Red (1).mat', 'B')];
+  const slot = new Slot();
+  const types = new TypeModel()
+    .register(Thing, { members: [{ name: 'Id', type: t.string }, { name: 'Name', type: t.string }] })
+    .register(ThingRef, { members: [{ name: 'of', type: t.string }] })
+    .register(Slot, { members: [{ name: 'T', type: t.nullable(t.of(Thing)) }, { name: 'R', type: t.nullable(t.of(ThingRef)) }, { name: 'A', type: t.any }] });
+  const e = new RqlEngine({ types })
+    .addSource('s', () => slot)
+    .addSource('things', () => things)
+    .addAdapter({
+      target: ThingRef,
+      coerce: (v) => (v instanceof Thing ? { ok: true, value: new ThingRef('thing ' + v.Id) } : typeof v === 'string' ? { ok: true, value: new ThingRef('path ' + v) } : undefined),
+    });
+  e.mutations.enabled = true;
+  const set = (member: string, value: string): string => {
+    slot.T = slot.R = slot.A = null;
+    const r = e.execute(`s | set ${member} = ${value}`, undefined, { allowMutation: true });
+    if (!r.ok) return '!' + r.diagnostics[0]!.message;
+    const v = (slot as unknown as Record<string, unknown>)[member];
+    return v instanceof ThingRef ? v.of : v instanceof Thing ? v.Name : typeof v;
+  };
+  for (const form of ['"Thing#12"', '"Thing#12(A)"', '{$ref: "Thing#12"}', '{"$ref": "Thing#12(A)", name: "A"}']) {
+    assert.equal(set('T', form), 'A');
+    assert.equal(set('R', form), 'thing 12');
+    assert.equal(set('A', form), form[0] === '"' ? 'string' : 'A');
+  }
+  assert.equal(set('T', '{$ref: "Thing#Assets/My Mats/Red (1).mat"}'), 'B');
+  for (const form of ['"Thing#99"', '"Thing#99(A)"', '"Gone#1(A)"', '{$ref: "Gone#1"}']) assert.ok(set('R', form).includes('does not resolve'), form);
+  assert.equal(set('R', '"Enemy#2"'), 'path Enemy#2');
+  assert.ok(set('T', '{$ref: "Thing#12", name: "B"}').includes('changes nothing of it'));
+  assert.equal(set('A', '{"$ref": "#/x"}'), 'object');
+});

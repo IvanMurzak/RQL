@@ -280,6 +280,8 @@ public:
     std::vector<const TypeDescriptor*> subtypes_named(const TypeDescriptor* target, const std::string& name);
     /// The names subtypes_named accepts for `target` (registered types, including descriptors a host registered while resolving).
     std::vector<std::string> subtype_names(const TypeDescriptor* target);
+    /// Whether an object type is registered under this name.
+    bool knows_object_type(const std::string& name) const;
     /// Stable reference string (adapter stable ids, id member, session handles).
     std::string ref_of(const Value& v);
     /// Resolve a reference; fallback-search nodes count as visits; results cached per query.

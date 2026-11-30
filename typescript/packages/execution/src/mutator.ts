@@ -4,7 +4,7 @@ import { findMapKey, isMapLike, listItems, mapGet, type MapLike } from './collec
 import { describeValue, equal, type Compiler, type Eval } from './compiler.js';
 import type { Encoder } from './encoder.js';
 import { errorMessage, type Exec } from './exec.js';
-import type { MutationRecord, TextCoercion } from './engine.js';
+import type { MutationRecord, RefResolution, TextCoercion } from './engine.js';
 import type { Item } from './pipeline.js';
 import { adapterName, firstAnswer, type LiteralKind } from './adapters.js';
 import { closestParameter, memberHint, nestedMembers, typeNameHint } from './suggest.js';
@@ -1114,6 +1114,8 @@ export interface CoerceRules {
   probe?: boolean;
   /** A destroyed object as null (spec §13), so one a host's function hands over arrives as it reads. */
   live?: (v: unknown) => unknown;
+  /** What a reference names, and whether some type is called so (spec §7 "References as text"). */
+  refs?: { resolve: (reference: string) => RefResolution; knows: (type: string) => boolean; of: (o: object) => string };
   /**
    * Set while overloads are tried without the conversions added later (numbers as enum values without an entry), so a call that
    * resolved before resolves the same way; `skipped` then says that a value needed one (spec §8).
@@ -1135,6 +1137,11 @@ export function hostRules(x: Exec): CoerceRules {
     refusalHint: m.literalRefusalHint,
     kinds: new Map(),
     live: x.liveness ? (v) => x.live(v) : undefined,
+    refs: {
+      resolve: (reference) => x.engine.resolveRef(reference, x),
+      knows: (type) => x.types.registeredTypes.some((c) => x.types.infoForCtor(c)?.kind !== 'struct' && (c.name === type || x.types.infoForCtor(c)?.shortName === type)),
+      of: (o) => x.engine.refOf(o),
+    },
   };
 }
 
@@ -1178,6 +1185,11 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
       }
     }
     return { ok: false, why: 'null is not allowed for ' + friendlyName(target, model) };
+  }
+  const given = referenced(model, v, t, rules);
+  if (given !== undefined) {
+    if (!given.ok) return given;
+    v = given.value;
   }
   if (t === 'any') return { ok: true, value: v };
   if (typeof t === 'object' && !(t instanceof EnumType) && t.kind === 'class') {
@@ -1250,7 +1262,7 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
   if (typeof t !== 'object' || t instanceof EnumType) return { ok: false, why: `expected ${friendlyName(target, model)}` };
   switch (t.kind) {
     case 'list': {
-      if (typeof v !== 'object' || !model.infoOf(v).isList) return { ok: false, why: `expected ${friendlyName(target, model)}` };
+      if (typeof v !== 'object' || v === null || !model.infoOf(v).isList) return { ok: false, why: `expected ${friendlyName(target, model)}` };
       const items: unknown[] = [];
       let same = Array.isArray(v);
       for (const el of listItems(v)) {
@@ -1268,6 +1280,46 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
     default:
       return { ok: false, why: `expected ${friendlyName(target, model)}` };
   }
+}
+
+/** A reference (an id may hold anything), and one with the object's name as results show it. */
+const REFERENCE = /^([A-Za-z_][\p{L}\p{N}_.]*(?:<[^#@]*>)?)(?:#|@(?=[0-9]))./u;
+const NAMED = /^[A-Za-z_][A-Za-z0-9_.]*(?:#[^\s(){}[\],;|"'`…]+|@[0-9]+)\([^]*\)$/;
+
+/**
+ * An object by what results show of it (spec §7 "References as text"): its `$ref` as text, with its name or not, or a literal with that
+ * `$ref`. undefined: the value is another one.
+ */
+function referenced(model: TypeModel, v: unknown, t: TypeRef, rules: CoerceRules): Coerced | undefined {
+  if (rules.refs === undefined || (typeof v !== 'string' && !(v instanceof ObjectValue))) return undefined;
+  const literal = v instanceof ObjectValue ? v : undefined;
+  const text = literal !== undefined ? literal.get('$ref') : v;
+  const m = typeof text === 'string' ? REFERENCE.exec(text.trim()) : null;
+  if (m === null || typeof text !== 'string') return undefined;
+  if (t === 'any') {
+    if (literal === undefined) return undefined;
+  } else {
+    if (typeof t !== 'object' || t instanceof EnumType || t.kind !== 'class') return undefined;
+    const ti = model.infoForCtor(t.ctor);
+    const set = model.adapterSetFor(t.ctor);
+    if (ti?.kind === 'struct') return undefined;
+    if (literal !== undefined ? ti?.find('$ref') !== undefined : ti?.idMember === undefined && set.stableId.length + set.isAlive.length + set.coerce.length === 0) return undefined;
+  }
+  const res = rules.refs.resolve(text);
+  if (!res.ok) return literal === undefined && !NAMED.test(text.trim()) && !rules.refs.knows(m[1]!) ? undefined : { ok: false, why: res.error };
+  const found: object = res.value;
+  if (t !== 'any' && typeof t === 'object' && !(t instanceof EnumType) && t.kind === 'class' && model.adapterSetFor(t.ctor).coerce.length === 0) {
+    const ti = model.infoForCtor(t.ctor);
+    if (!isInstance(model, found, t.ctor, ti)) return { ok: false, why: `${rules.refs.of(found)} is no ${ti?.shortName ?? t.ctor.name}` };
+  }
+  if (literal !== undefined) {
+    for (const [k, value] of literal) {
+      if (k === '$ref' || k === '$type') continue;
+      if (k === 'name' && model.infoOf(found).displayMemberOf(found)?.get(found) === value) continue;
+      return { ok: false, why: `a literal with $ref is that object and changes nothing of it: leave out '${k}' (set changes it)` };
+    }
+  }
+  return { ok: true, value: found };
 }
 
 /** Whether a later conversion (a number without an entry, an adapter's null) may be used; while overloads are tried strictly, it only notes the need. */

@@ -1020,6 +1020,10 @@ export function compare(model: TypeModel, a: unknown, b: unknown): number | unde
     }
     return undefined;
   }
+  if (b instanceof EnumValue) {
+    const ev = typeof a === 'string' ? b.type.parse(a) : undefined;
+    return ev !== undefined ? compareNumbers(ev.ordinal, b.ordinal) : undefined;
+  }
   if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
   if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b);
   // A date with a date or with the text of one (spec §4.1).

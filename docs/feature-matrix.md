@@ -43,6 +43,9 @@ by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++]
 | Wrapped members (§13, ADR-0019) | ✅ `MemberTable.Wrap` | ✅ `wrap` | ✅ `wrap` (its callbacks get the own accessor) |
 | Collectible contexts unload (ADR-0020); constructed generic types in `"$type"` (§4.5) | ✅ | n/a | n/a |
 | Adapters show members of inline objects, may have a null for their struct, a removed member is configured (§6, §8, §13) | ✅ | ✅ | ✅ |
+| References as they are shown, as text and as `$ref` literals, where an object is expected (§7, ADR-0021) | ✅ also without quotes in values; a literal's other keys are compared | ✅ only `name` beside `$ref` | ✅ only `name` beside `$ref` |
+| A string on the left orders with an enum (§4.1) | ✅ | ✅ | ✅ |
+| Agent text that reads back, `"$type"` in results, references of adapters' objects in values, delegates as text, `set` through a member's converter (§6, §13, ADR-0021) | ✅ | — (no results, agent text, delegates or converters) | — (no results, agent text, delegates or converters) |
 | Base-library getters with effects and reflection objects explicit-only (§3, §6) | ✅ | n/a | n/a (no reflection) |
 | `MutationRecord.Owners` (enclosing-object chain for host undo) | ✅ | — pending | — pending |
 | Copy-on-read write-back through objects inside the copy | ✅ | — pending | — pending |
