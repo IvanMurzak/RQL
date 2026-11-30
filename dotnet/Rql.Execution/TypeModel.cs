@@ -33,7 +33,7 @@ namespace Rql.Execution
             Member = m.Member; Name = m.Name; Type = m.Type; Getter = getter ?? m.Getter; CanWrite = m.CanWrite; Owning = m.Owning; Order = m.Order;
             DeclaringType = m.DeclaringType; Description = m.Description; ExplicitOnly = m.ExplicitOnly; Setter = m.Setter; Validate = m.Validate;
             CopyOnRead = m.CopyOnRead; WriteDenied = m.WriteDenied; CanRead = m.CanRead;
-            Stored = m.Stored; InitOnly = m.InitOnly;
+            Stored = m.Stored; InitOnly = m.InitOnly; IsIdentity = m.IsIdentity;
             IgnoredBy = m.IgnoredBy; JsonName = m.JsonName; JsonIncluded = m.JsonIncluded; Conversion = m.Conversion;
         }
 
@@ -114,6 +114,8 @@ namespace Rql.Execution
         public bool InLiterals => IgnoredBy == null && (CanWrite || ((JsonIncluded || InitOnly) && !WriteDenied));
         /// <summary>The setter is init-only: the member is set while a value is built (a literal), never afterwards (spec §4.5).</summary>
         public bool InitOnly { get; internal set; }
+        /// <summary>The identity member: read-only for paths, whatever its setter.</summary>
+        internal bool IsIdentity { get; set; }
         /// <summary>The setter is not public but [JsonInclude] opens it to literals.</summary>
         internal bool JsonIncluded { get; set; }
         /// <summary>The class of the member's own System.Text.Json converter (<see cref="TypeInfo.JsonConverterName"/>); null: none.</summary>
@@ -942,7 +944,10 @@ namespace Rql.Execution
             {
                 var id = info.IdMember;
                 var ro = id.With(canWrite: false);
-                ro.JsonIncluded = ro.InitOnly = false;
+                // A literal builds a new object, which has no reference yet; the host's own objects have theirs from the host.
+                ro.InitOnly = !info.HasHostIdentity && (id.CanWrite || id.InitOnly || id.JsonIncluded);
+                ro.JsonIncluded = false;
+                ro.IsIdentity = true;
                 members[members.IndexOf(id)] = ro;
                 if (!ReferenceEquals(info.ImplicitMembers, members))
                     info.ImplicitMembers = info.ImplicitMembers.Select(m => m == id ? ro : m).ToArray();

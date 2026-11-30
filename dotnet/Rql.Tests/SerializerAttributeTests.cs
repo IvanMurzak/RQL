@@ -678,7 +678,7 @@ namespace Rql.Tests
         [InlineData(typeof(Named), "{other: 1}", "!no member 'other' on Named")] // two have it
         [InlineData(typeof(Named), "{secret: 1}", "!member 'Hidden' of Named is marked [JsonIgnore]: a literal cannot set it")]
         [InlineData(typeof(NamedOver), "{n: \"a\"}", "{\"Label\":\"a\",\"Count\":0}")] // a parameter's own name first
-        [InlineData(typeof(IncludedId), "{Id: 5}", "!member 'Id' of IncludedId is read-only")] // an identity never changes
+        [InlineData(typeof(IncludedId), "{Id: 5}", "{\"Id\":5}")] // an identity never changes
         [InlineData(typeof(NamedCtor), "{t: \"a\"}", "{\"Title\":\"a\"}")]
         [InlineData(typeof(NamedCtor), "{Title: \"a\"}", "{\"Title\":\"a\"}")]
         [InlineData(typeof(Included), "{Size: 5}", "{\"Size\":5,\"Plain\":0,\"Locked\":0}")]

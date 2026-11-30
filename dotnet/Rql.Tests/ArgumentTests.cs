@@ -213,6 +213,8 @@ namespace Rql.Tests
         public class Holder2 { public object? V { get; set; } }
 
         public struct Point { public int X { get; init; } public int Y { get; set; } }
+        public class Own { public int Id { get; set; } public int N { get; set; } }
+        private sealed class Owns : RqlTypeAdapter<Own> { protected override void Members(MemberTable<Own> m) => m.Identity("Id"); public override LiteralKind? LiteralKindOf(Type type) => LiteralKind.Value; }
         public readonly record struct Pair(int A, int B);
         public record Rec { public int X { get; init; } public Point P { get; init; } public Point Q { get; set; } [RqlReadOnly] public int R { get; init; } public int Id { get; init; } }
         public class Holder { public Point P { get; set; } public Pair Two { get; set; } public Rec Rec { get; set; } = new Rec(); }
@@ -231,16 +233,22 @@ namespace Rql.Tests
             {
                 ("P.X = 1", "readonly-member", "'P.X' on Holder@1 is not writable (init-only member: set the whole value)"), ("P.Y = 1", "", ""), ("Rec.X = 1", "readonly-member", "(init-only member: set the whole value)"),
                 ("Rec.P.Y = 1", "readonly-member", "must be written back through a non-writable member (init-only member: set the whole value)"), ("Rec.Q.Y = 1", "", ""), ("Two.A = 1", "readonly-member", "init-only"),
-                ("P = {X: 5, Y: 6}", "", ""), ("Two = {A: 5, B: 6}", "", ""), ("Rec = {X: 5, P: {X: 6}}", "", ""), ("Rec = {R: 1}", "coercion-failed", "member 'R' of Rec is read-only"), ("Rec = {Id: 1}", "coercion-failed", "member 'Id' of Rec is read-only"),
+                ("P = {X: 5, Y: 6}", "", ""), ("Two = {A: 5, B: 6}", "", ""), ("Rec = {X: 5, P: {X: 6}}", "", ""), ("Rec = {R: 1}", "coercion-failed", "member 'R' of Rec is read-only"), ("Rec.Id = 1", "readonly-member", "'Rec.Id' on Holder@1 is not writable (read-only member)"), ("Rec = {X: 5, P: {X: 6}, Id: 9}", "", ""),
             })
             {
                 var r = Run(e, "h | set " + set);
                 Assert.Equal((set, code), (set, r.Diagnostics.FirstOrDefault()?.Code ?? ""));
                 if (code != "") Assert.Contains(text, r.Diagnostics[0].Message);
             }
-            Assert.Equal((5, 6, 5, 6, 5, 6), (h.P.X, h.P.Y, h.Two.A, h.Two.B, h.Rec.X, h.Rec.P.X));
+            Assert.Equal((5, 6, 5, 6, 5, 6, 9), (h.P.X, h.P.Y, h.Two.A, h.Two.B, h.Rec.X, h.Rec.P.X, h.Rec.Id));
             Assert.Equal("struct Point {X int ro (literals set it), Y int}", AgentFormat.TypeSchema(e, typeof(Point)));
             Assert.Equal(new[] { "X", "Y" }, e.LiteralShapes(typeof(Point))[0].Select(k => k.Name));
+            // A new object has no identity yet: a literal gives it one, unless the host does.
+            Assert.True(e.TryEvaluateValue("{Id: 7, N: 1}", typeof(Own), out var own, out _));
+            Assert.Equal(7, ((Own)own!).Id);
+            e.AddAdapter(new Owns());
+            Assert.False(e.TryEvaluateValue("{Id: 7, N: 1}", typeof(Own), out _, out var ownError));
+            Assert.Equal("member 'Id' of Own is read-only", ownError);
             e.AddAdapter(new NoX());
             Assert.Contains("member 'X' of Rec is read-only", Run(e, "h | set Rec = {X: 5}").Diagnostics[0].Message);
         }

@@ -393,7 +393,7 @@ assigned like any member.
 * *When.* A type that the rules above build is built exactly as they say: the adapters' coercion, then the factory, then
   the parameterless constructor (every struct has one) win. A constructor with parameters is used only when no factory
   answers and either the type has no public parameterless constructor, or a key names a member that cannot be assigned
-  (a get-only property, a readonly field, the identity member) and that some candidate constructor takes. Engine objects
+  (a get-only property, a readonly field) and that some candidate constructor takes. Engine objects
   and abstract types stay refused; *instanced* types are built only by factories and parameterless constructors.
 * *Candidates* are the public constructors with at least one parameter, except the copy constructor (one parameter of
   the type itself that corresponds to no member) and constructors with by-reference (`ref`, `out`), pointer or stack-only
@@ -566,7 +566,9 @@ conformance form.
   its hint says that `ref()` takes a `$ref`, not a name, and how to find the object by name — the host's finder when
   the host names one (e.g. `unity.find("Floor")`), otherwise a `where Name == "…"` query.
 * Object identity (for cycles, `distinct`, `==`) is reference identity in the owning runtime.
-* The identity member that backs `$ref` is always read-only through RQL (`readonly-member`).
+* The identity member that backs `$ref` is always read-only to `set` (`readonly-member`). A literal builds a new object, which has
+  no reference yet: it may set the member where it could be written, except when an adapter chose it or gives the type's
+  identity (.NET; TypeScript and C++ refuse the key, feature matrix).
 
 ## 8. Mutations
 

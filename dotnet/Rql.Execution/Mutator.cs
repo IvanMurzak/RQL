@@ -403,7 +403,7 @@ namespace Rql.Execution
                 return true;
             }
             public override string DenyCode => _policyDenied ? "permission-denied" : "readonly-member";
-            public override string DenyReason => _policyDenied ? " (denied by host policy)" : M.InitOnly ? " (init-only member: set the whole value)" : " (read-only member)";
+            public override string DenyReason => _policyDenied ? " (denied by host policy)" : M.InitOnly && !M.IsIdentity ? " (init-only member: set the whole value)" : " (read-only member)";
         }
 
         private sealed class ListSlot : Slot

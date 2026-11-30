@@ -642,7 +642,7 @@ namespace Rql.Execution
         /// Host API: evaluate ONE value expression outside a query — a literal (<c>{name: "Lamp", at: [1, 2, 3]}</c>,
         /// <c>"(1, 2, 3)"</c>), <c>ref("GameObject#12")</c> or a host function such as <c>unity.find("Player")</c> — and
         /// coerce it to <paramref name="target"/> with the same rules as <c>set</c> (adapters, <c>$type</c>, enums).
-        /// A bare word (<c>Directional</c>) reads as text, so enum values need no quotes. Used for tool arguments.
+        /// A bare word (<c>Directional</c>, <c>$name</c>) reads as text, so enum values need no quotes. Used for tool arguments.
         /// </summary>
         public bool TryEvaluateValue(string text, Type target, out object? value, out string? error)
         {
@@ -698,13 +698,17 @@ namespace Rql.Execution
             return kind == LiteralKind.Value && (info.IsObject || info.IsStruct) && info.ReadConversion == null && !info.IsContent && info.FactoryAdapters.Length == 0 && info.Construction.ByConstructor;
         }
 
-        // A standalone value has no current item, so a bare word (an enum value such as Low) can only mean its text.
+        // A standalone value has no current item, so a bare word (an enum value such as Low), $ and $name can only mean their text.
         private static Expr BareWordsAsText(Expr e)
         {
             switch (e)
             {
                 case PathExpr p when p.On == null && p.Segments.Count == 1 && p.Segments[0].Kind == SegmentKind.Member:
                     return new LitExpr(p.Segments[0].Name);
+                case PathExpr m when m.On == null && m.Segments.Count == 1 && m.Segments[0].Kind == SegmentKind.Meta:
+                    return new LitExpr("$" + m.Segments[0].Name);
+                case PathExpr i when i.On == null && i.Segments.Count == 0:
+                    return new LitExpr("$");
                 case ObjectExpr o:
                     return new ObjectExpr(o.Entries.Select(kv => new KeyValuePair<string, Expr>(kv.Key, BareWordsAsText(kv.Value))).ToList());
                 case ListExpr l:

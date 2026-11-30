@@ -58,7 +58,7 @@ namespace Rql.Execution
             {
                 var mo = new JsonObject { ["name"] = m.Name, ["type"] = model.FriendlyNameOf(m.Type) };
                 if (showWritable && m.CanWrite) mo["writable"] = true;
-                else if (showWritable && m.InitOnly && m.InLiterals) mo["initOnly"] = true;
+                else if (showWritable && m.InitOnly && m.InLiterals && !m.IsIdentity) mo["initOnly"] = true;
                 if (!m.CanRead) mo["writeOnly"] = true;
                 if (m.ExplicitOnly) mo["explicitOnly"] = true;
                 if (m.Description != null) mo["description"] = m.Description;
