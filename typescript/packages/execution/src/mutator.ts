@@ -1348,7 +1348,7 @@ function referenced(model: TypeModel, v: unknown, t: TypeRef, rules: CoerceRules
     if (e instanceof RqlError) throw e;
     return { ok: false, why: `reading the reference failed: ${errorMessage(e)}` };
   }
-  if (!res.ok) return literal === undefined && !named && !rules.refs.knows(m[1]!, t) ? undefined : { ok: false, why: res.error };
+  if (!res.ok) return (t !== 'any' && (literal !== undefined || named)) || rules.refs.knows(m[1]!, t) ? { ok: false, why: res.error } : undefined;
   const found: object = res.value;
   if (t !== 'any' && typeof t === 'object' && !(t instanceof EnumType) && t.kind === 'class' && model.adapterSetFor(t.ctor).coerce.length === 0) {
     const ti = model.infoForCtor(t.ctor);

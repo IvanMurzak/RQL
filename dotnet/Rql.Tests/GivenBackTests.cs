@@ -158,6 +158,8 @@ namespace Rql.Tests
             var one = new Thing { Number = 12, name = "A" };
             var (e, _) = Host(one);
             // Stale or of another type: refused, never a path.
+            foreach (var text in new[] { "{$ref: Thing#99}", "{$ref: Thing#99, name: \"A\"}", "{a: {$ref: Thing#99}}", "[{$ref: Thing#99}]" }) Assert.Contains("does not resolve", Refused(e, text, typeof(object)));
+            Assert.Contains("does not resolve", Refused(e, "{$ref: Thing#99}", typeof(ThingRef)));
             foreach (var text in new[] { "Thing#99(A)", "\"Thing#99(A)\"", "Thing#99", "\"Thing#99\"", "\"Lamp#99\"", "\"Gone#99(A)\"", "{$ref: \"Thing#99\"}", "{$ref: \"Gone#99\"}" })
             {
                 Assert.Contains("does not resolve", Refused(e, text, typeof(ThingRef)));
@@ -168,6 +170,7 @@ namespace Rql.Tests
             // What no type is named is a name.
             foreach (var name in new[] { "Enemy#2", "a@b.com", "Wall #3", "#4" }) Assert.Equal(name, ((ThingRef)Given(e, Text(name), typeof(ThingRef))!).Path);
             // JSON that has a $ref of its own, and maps, stay what they are.
+            foreach (var data in new[] { "common.json#/defs/a", "Gone#1", "Wall#3(x)" }) Assert.Equal(data, ((IDictionary<string, object?>)Given(e, "{\"$ref\": " + Text(data) + "}", typeof(object))!)["$ref"]);
             Assert.Equal("#/definitions/x", ((IDictionary<string, object?>)Given(e, "{\"$ref\": \"#/definitions/x\"}", typeof(object))!)["$ref"]);
             Assert.Equal("Thing#12", ((Dictionary<string, string>)Given(e, "{\"$ref\": \"Thing#12\"}", typeof(Dictionary<string, string>))!)["$ref"]);
             // What else the literal says must be what the object shows.
@@ -232,6 +235,33 @@ namespace Rql.Tests
             foreach (var text in new[] { "Enemy#Door and more", "Enemy#Door(2)/Bulb" }) Assert.Equal(text, ((ThingRef)Given(e, Text(text), typeof(ThingRef))!).Path);
         }
 
+        public class Boxed<T> { public int Id { get; set; } public T? V { get; set; } }
+
+        // Lists of lists of the host's: each once, as they are.
+        [Fact]
+        public void SharedListsAreWalkedOnce()
+        {
+            var e = new RqlEngine();
+            var dag = new List<object?> { 1 };
+            for (int i = 0; i < 60; i++) dag = new List<object?> { dag, dag };
+            Assert.Same(dag, InTime(() => e.TryConvertValue(dag, typeof(object), out var v, out _) ? v : null));
+        }
+
+        [Fact]
+        public void BudgetsStayBudgets()
+        {
+            var e = new RqlEngine();
+            e.Mutations.Enabled = true;
+            var all = Enumerable.Range(0, 50).Select(i => new Unlisted { Id = i }).ToList();
+            var slot = new HasUnlisted();
+            e.AddSource("s", () => slot);
+            e.AddSource("all", () => all);
+            var r = e.Execute("s | set U = \"Unlisted#8(x)\"", new Budgets { MaxVisited = 3 }, new QueryOptions { AllowMutation = true });
+            Assert.Equal("budget-exceeded", r.Diagnostics[0].Code);
+        }
+
+        public class HasUnlisted { public Unlisted? U { get; set; } }
+
         private sealed class ById : RqlTypeAdapter<Thing>
         {
             private readonly Dictionary<string, Thing> _known;
@@ -293,6 +323,14 @@ namespace Rql.Tests
             var names = "[" + string.Join(",", Enumerable.Range(0, 400).Select(i => "\"issue#" + i + "\"")) + "]";
             Assert.Equal(400, ((List<ThingRef>)Given(many, names, typeof(List<ThingRef>))!).Count);
             Assert.Equal(3, ((Unlisted)Given(many, "\"Unlisted#3\"", typeof(Unlisted))!).Id);
+            // Without a lookup a live object is found by its text, too, where an adapter would take it as a name.
+            var thing = new Thing { Number = 7 };
+            many.AddAdapter(new Identity());
+            many.AddSource("thing", () => thing);
+            Assert.Equal(7, ((ThingRef)Given(many, "\"Thing#7\"", typeof(ThingRef))!).Number);
+            var boxed = new Boxed<int> { Id = 3 };
+            many.AddSource("boxed", () => boxed);
+            Assert.Same(boxed, Given(many, "\"Boxed#3\"", typeof(Boxed<int>)));
         }
 
         // A reference written as text once more, or a name where one belongs, is said so.

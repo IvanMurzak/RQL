@@ -607,9 +607,10 @@ conformance form.
     name as a string, and a reference that this does not read (an id with spaces) as its literal `{$ref:"…",name:…}`;
   * where an object with identity, or a type with a coercing adapter (a reference type of the host), is expected (§8), a text that is a `$ref`, with or without the name, is that
     object, before any adapter reads the text. The whole text is the reference, else what is before the name in parentheses it ends with; unlike for `ref()`, nothing else is left out. One that does not resolve is `coercion-failed`, never another reading of the text, when it has the name or some type of the
-    host's objects (or of the target) is called so; else it is a text as any other (`"Enemy#2"` may be a name);
+    host's objects (or of the target) is called so; else it is a text as any other (`"Enemy#2"` may be a name). .NET also refuses a text that is a reference written as an expression once more (`"ref(\"Enemy#12\")"`) and, where an
+    object of the host's or an adapter's type is expected, a `$ref` that is no reference (`{$ref: "Lamp"}`);
   * an object literal with a `$ref` of that form is that object for any target but a map, JSON, a struct, a type or member that a converter reads (§13) and a type with a member `$ref`: it resolves or is
-    `coercion-failed`. Its other keys are what the result showed beside: `name` alone only says which object it is, as in the text; else they are the object's members with their current
+    `coercion-failed` (where any value is taken, only when some type of the host's objects is called so: else it is a map). Its other keys are what the result showed beside: `name` alone only says which object it is, as in the text; else they are the object's members with their current
     values; one that says something else is `coercion-failed` (such a literal changes nothing; `set` does).
 * Object identity (for cycles, `distinct`, `==`) is reference identity in the owning runtime.
 * The identity member that backs `$ref` is always read-only to `set` (`readonly-member`). A literal builds a new object, which has

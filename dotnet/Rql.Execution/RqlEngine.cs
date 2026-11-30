@@ -936,6 +936,19 @@ namespace Rql.Execution
         /// <summary>As <see cref="ResolveRef(string, out string, Exec)"/> of nothing but the whole id (spec §7 "References as text").</summary>
         internal object? ResolveExactRef(string reference, out string? error, Exec x) => ResolveRef(reference, out error, x, tolerant: false);
 
+        /// <summary>
+        /// The object of a text that may be no reference at all: without a lookup of the host one walk of the sources for all such texts, within a time of
+        /// its own, so that names cost nothing of the query.
+        /// </summary>
+        internal object? FindUnsure(string reference, Exec x)
+        {
+            reference = reference.Trim();
+            int i = reference.IndexOf('#');
+            if (ResolveStableRef != null || i <= 0 || reference.IndexOf('@') is >= 0 and var at && at < i) return ResolveExactRef(reference, out _, x);
+            var found = (x.TextRefs ??= new SourceWalk(x)).Find(reference.Substring(0, i), reference.Substring(i + 1));
+            return found != null && Alive(found) ? found : null;
+        }
+
         private object? ResolveRef(string reference, out string? error, Exec? x, bool tolerant)
         {
             error = null;
@@ -1098,27 +1111,40 @@ namespace Rql.Execution
             }
         }
 
-        private bool Walk(object o, TypeInfo info, string id)
+        private bool Walk(object o, TypeInfo info, string id) => ReferenceEquals(First(info.ShortName, id), o);
+
+        /// <summary>The object of the type with that id, which ref() finds too; null: none, or not found in time.</summary>
+        public object? Find(string type, string id)
+        {
+            if (_left <= 0) return null;
+            long began = System.Diagnostics.Stopwatch.GetTimestamp();
+            _own.ReadUntil(began + _left);
+            using var running = _own.Run();
+            try { return First(type, id); }
+            finally { _left -= System.Diagnostics.Stopwatch.GetTimestamp() - began; }
+        }
+
+        private object? First(string type, string id)
         {
             // The first object of the type with that id is the one ref() finds.
             if (_found.TryGetValue(id, out var known))
                 foreach (var f in known)
-                    if (f.info.IsA(info.ShortName)) return ReferenceEquals(f.o, o);
-            if (_ended) return false;
+                    if (f.info.IsA(type)) return f.o;
+            if (_ended) return null;
             _ended = true; // also when the walk throws or its time is up: what is not found by now never is
             _rest ??= _x.Engine.ReachableFromSources(null).GetEnumerator();
             for (int n = 0; (n & 15) != 0 || !_own.ReadTimeUp; n++)
             {
-                if (!_rest.MoveNext()) return false;
+                if (!_rest.MoveNext()) return null;
                 var at = _rest.Current;
                 if (!(RqlEngine.StableIdOf(at.o, at.info) is string found)) continue;
                 if (!_found.TryGetValue(found, out var same)) _found[found] = same = new List<(object o, TypeInfo info)>();
                 same.Add(at);
-                if (found != id || !at.info.IsA(info.ShortName)) continue;
+                if (found != id || !at.info.IsA(type)) continue;
                 _ended = false;
-                return ReferenceEquals(at.o, o);
+                return at.o;
             }
-            return false;
+            return null;
         }
     }
 
@@ -1245,6 +1271,9 @@ namespace Rql.Execution
         public int TimeoutMs { get; }
         public int MaxOutputBytes { get; }
         public int MaxValueBytes { get; }
+
+        /// <summary>The search for texts that may be references.</summary>
+        public SourceWalk? TextRefs;
 
         private Encoder? _keys;
         /// <summary>The encoder of map keys that are structs.</summary>

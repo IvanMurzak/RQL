@@ -768,7 +768,8 @@ bool referenced(Exec& x, const Value& v, const TypeDescriptor* target, Value& fo
         if (!o.is_missing()) break;
     }
     if (o.is_missing())
-        return literal || named || x.any_object_type(type, [&](const TypeDescriptor& t) { return x.view(&t).host_identity() || (!any && t.derives_from(target)); });
+        return (!any && (literal || named)) ||
+               x.any_object_type(type, [&](const TypeDescriptor& t) { return x.view(&t).host_identity() || (!any && t.derives_from(target)); });
     if (!any && !is_instance_of(o, target) && x.adapters_for(target, Capability::Coerce).empty()) {
         why = x.ref_of(o) + " is no " + target->name;
         return true;

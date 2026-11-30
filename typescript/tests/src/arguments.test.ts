@@ -184,5 +184,6 @@ test('references as they are shown', () => {
   assert.equal(set('T', '"Thing#12(a (b))"'), 'A');
   assert.equal(set('T', '"Thing#Assets/My Mats/Red (1).mat(B)"'), 'B');
   assert.ok(set('T', '{$ref: "Thing#12", Name: "B"}').includes('changes nothing of it'));
-  assert.equal(set('A', '{"$ref": "#/x"}'), 'object');
+  for (const data of ['#/x', 'common.json#/x', 'Gone#1']) assert.equal(set('A', `{"$ref": "${data}"}`), 'object');
+  assert.ok(set('A', '{"$ref": "Thing#99"}').includes('does not resolve'));
 });

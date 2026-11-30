@@ -1082,7 +1082,7 @@ namespace Rql.Execution
                 return false;
             }
             if (!(v is ObjectValue) && !(v is List<object?>)) return true;
-            return Any(kernel, v, target == typeof(object) ? null : target, probe, build, outer, new HashSet<object>(RefEq.Instance), ref result, ref why, ref depth);
+            return Any(kernel, v, target == typeof(object) ? null : target, probe, build, outer, new Dictionary<object, object?>(RefEq.Instance), ref result, ref why, ref depth);
         }
 
         // {$ref:Enemy#12} without quotes is how an object is shown: a map's own text has them, or it is no map.
@@ -1094,11 +1094,18 @@ namespace Rql.Execution
             return true;
         }
 
-        private static bool Any(RqlKernel kernel, object v, Type? map, bool probe, bool build, object? outer, HashSet<object> open, ref object? result, ref string why, ref int depth)
+        private static bool Any(RqlKernel kernel, object v, Type? map, bool probe, bool build, object? outer, Dictionary<object, object?> done, ref object? result, ref string why, ref int depth, int nested = 0)
         {
+            // Each part once: lists of the host's may hold themselves and each other.
+            if (done.TryGetValue(v, out result)) return true;
             result = v;
-            if (open.Count > RqlParser.MaxNesting || !open.Add(v)) return true; // a list of the host's that holds itself
-            try
+            if (nested > RqlParser.MaxNesting) return true;
+            done[v] = v;
+            if (!Whole(ref result, ref why, ref depth)) return false;
+            done[v] = result;
+            return true;
+
+            bool Whole(ref object? result, ref string why, ref int depth)
             {
                 if (v is ObjectValue literal)
                 {
@@ -1138,14 +1145,13 @@ namespace Rql.Execution
                 result = changed ?? v;
                 return true;
             }
-            finally { open.Remove(v); }
 
             bool Part(object? value, out object? part, ref string reason, ref int at)
             {
                 part = value;
                 if (value is Missing || value is Unknown || value is RqlError) { reason = "value is " + V.Describe(value); at = 1; return false; }
                 if (!(value is ObjectValue) && !(value is List<object?>)) return true;
-                if (Any(kernel, value, null, probe, build, outer, open, ref part, ref reason, ref at)) return true;
+                if (Any(kernel, value, null, probe, build, outer, done, ref part, ref reason, ref at, nested + 1)) return true;
                 at++;
                 return false;
             }
@@ -1184,13 +1190,12 @@ namespace Rql.Execution
                         return why.Length > 0 ? (bool?)null : false;
                     }
                     bool named = Parsing.ReferenceText.TryParse(text, out _, out bool hasName) && hasName;
-                    // "Enemy#2" may be a name as well, where no type is named so: never worth a walk of the sources.
-                    bool sure = literal != null || named;
-                    if (!sure && x.Engine.ResolveStableRef == null && text.IndexOf('#') >= 0 && !KnownType(kernel, type, target)) return false;
+                    // "Enemy#2" may be a name as well, where no type is named so, and a map's data where any value is taken.
+                    bool sure = any ? literal != null && IsReference(kernel, text, target) : literal != null || named;
                     object? resolved = null;
                     string? error = null;
                     foreach (var form in Parsing.ReferenceText.Forms(text))
-                        if ((resolved = x.Engine.ResolveExactRef(form, out error, x)) != null) break;
+                        if ((resolved = sure ? x.Engine.ResolveExactRef(form, out error, x) : x.Engine.FindUnsure(form, x)) != null) break;
                     if (resolved == null)
                     {
                         if (!sure && !KnownType(kernel, type, target)) return false;
@@ -1198,6 +1203,11 @@ namespace Rql.Execution
                         return null;
                     }
                     found = resolved;
+                }
+                else if (literal != null && (given is Missing || given is Unknown || given is RqlError))
+                {
+                    why = "value is " + V.Describe(given);
+                    return null;
                 }
                 // As written without quotes, {$ref: Enemy#12}.
                 else if (literal != null && given != null && kernel.Types.Info(given.GetType()).IsObject) found = given;
@@ -1214,7 +1224,6 @@ namespace Rql.Execution
                 }
                 return true;
             }
-            catch (RqlException ex) { why = ex.Message; return null; }
             catch (Exception ex) when (V.Host(ex)) { why = $"reading the reference failed: {ex.Message}"; return null; } // the host's lookup or a source
         }
 
@@ -1248,15 +1257,19 @@ namespace Rql.Execution
         }
 
         /// <summary>Whether a text is a reference and no other text (spec §7 "References as text"): it has a name in parentheses, or a type of the host's is called so.</summary>
-        internal static bool IsReference(RqlKernel kernel, string text, Type target) =>
-            (Parsing.ReferenceText.TryParse(text, out _, out bool named) && named) || (Parsing.ReferenceText.TypeOf(text) is string type && KnownType(kernel, type, target));
+        internal static bool IsReference(RqlKernel kernel, string text, Type target)
+        {
+            bool strict = Parsing.ReferenceText.TryParse(text, out _, out bool named);
+            if (target == typeof(object)) return strict && KnownType(kernel, Parsing.ReferenceText.TypeOf(text)!, target);
+            return (strict && named) || (Parsing.ReferenceText.TypeOf(text) is string type && KnownType(kernel, type, target));
+        }
 
         // A type the host's objects, or those of the target, may have.
         private static bool KnownType(RqlKernel kernel, string name, Type target)
         {
             var model = kernel.Types;
             bool Has(Type t) => SubtypesOf(t) is var known && (known.Named(name).Length > 0 || (model.TypeDisplayName != null && known.All.Any(s => model.NameOf(s) == name)));
-            if (target != typeof(object) && !target.ContainsGenericParameters && Has(target)) return true;
+            if (target != typeof(object) && !target.ContainsGenericParameters && (model.Info(target).ShortName == name || Has(target))) return true;
             foreach (var t in model.Adapters.Select(a => a.Target).Distinct())
                 if (t != typeof(object) && !t.ContainsGenericParameters && model.Info(t).HasHostIdentity && Has(t)) return true;
             return false;
