@@ -187,8 +187,9 @@ path; the same object reached by another query has another `$path`. Hosts expose
   `set` receipts (§8) count a struct written with the value it already has as unchanged. `in` / `contains` use the same equality, so `Tags in [["root"], []]` works.
   A **text scalar** (.NET dates, times, ids, URIs, versions, §8) against a string compares with the value the string stands
   for in the form it is written in (`Born == "2020-01-02"`, `Id == "0F8F…"` in any case, `Span == "1.02:30:00"`); a string that stands for none is
-  not equal (like an enum's). A date without a time is its midnight, and dates compare as the runtime compares them (a
-  `DateTime` by its clock time, whatever its kind; a `DateTimeOffset` needs the offset in the text).
+  not equal (like an enum's). A date without a time is its midnight. A text without an offset is
+  compared by its clock time with a `DateTime` of any kind; one with an offset (or `Z`) is an instant, compared as one with a UTC or
+  local `DateTime` and by the clock time written with one of no kind; a `DateTimeOffset` needs the offset in the text.
 * `<`, `<=`, `>`, `>=`: numbers, strings (ordinal), enums (underlying value), text scalars of one type or against their text
   (a string that stands for none is incomparable). Otherwise `unknown`.
 * `contains`, `starts-with`, `ends-with`: on strings — ordinal **case-insensitive** substring test.
@@ -1076,12 +1077,12 @@ values shown in full. A path names the member itself: `select X`, `where X …` 
   factory adapter are not read by it, and a type with an identity or liveness adapter is not written by it.
   It gets a copy of the host's serializer options (`RqlEngine.JsonOptions`). It is used even where those have a converter for the type
   (one for every enum, say), which System.Text.Json would prefer to a type's own; values nested in what it reads and writes are the serializer's.
-  * *Reading.* The value as JSON: numbers, text, booleans, lists, object literals, enums (their names), text scalars, JSON
-    values, structs (by the serializer). A live object or any other value that is no JSON is refused. `null` is the converter's only for a
-    struct; else it is null. A value that already is of the type bypasses it, except a literal for a member with a converter of its own.
+  * *Reading.* The value as JSON: numbers, text, booleans, lists, maps, object literals, enums (their names), text scalars, text
+    buffers, JSON values, values with a converter (what it writes). Any other object or struct is refused, never taken by its members. `null` is the converter's only for a struct; else it is null. A value that already is of the type bypasses it, except, for a member with a converter of its own,
+    text, booleans, doubles, lists and object literals (a live text cannot be told from a literal).
     A converter that throws, makes a value of another type, cannot be created or cannot run on this runtime is `coercion-failed`
-    naming it; nothing is ever built member by member instead. `"$type"` naming such a type passes the other keys to its converter.
-    Enums keep their entry names (§8): the converter is asked first, what it refuses (or makes an undefined entry of) may be a name.
+    naming it; nothing is ever built member by member instead. `"$type"` naming a subtype with a converter passes the other keys to it.
+    Enums keep their entry names (§8): the converter is asked first, then the texts and numbers it writes its entries as (which keys and comparisons ask first), then the names.
   * *Writing.* The converter of the runtime type, else of its nearest base class, else of its only interface that has one.
     Lists in what it writes are bounded like any other. One that throws is `error(getter-threw)` (an enum's entry is then its name), and fails `Present` when it is the presented value itself.
   * *Members.* All members of such a type are explicit-only, and only a member marked as identity or display (by attribute or
@@ -1094,7 +1095,7 @@ values shown in full. A path names the member itself: `select X`, `where X …` 
   (`coercion-failed`, "marked [JsonIgnore]"); it stays readable and settable by path. An `[RqlId]` / `[RqlDisplay]` mark on it
   still holds. A `[NonSerialized]` field is no member.
 * *Names.* A literal's key may also be the `[JsonPropertyName]` (or Newtonsoft `[JsonProperty]` name) of a member, any case,
-  where no member has that name and only one has it as its JSON name. Results and `describe` show the member's own name.
+  where no member (and no parameter of the constructor) has that name and only one has it as its JSON name. Results and `describe` show the member's own name.
 * *`[JsonInclude]`* on a public property whose setter is not public: a literal may set it, a path may not. On non-public
   members: nothing. *`[JsonRequired]`*: nothing (a key left out is a zero, §4.5). *`[JsonExtensionData]`*: an ordinary map
   member; unknown keys stay errors. *`[JsonConstructor]`*: §4.5.

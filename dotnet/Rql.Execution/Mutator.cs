@@ -987,8 +987,10 @@ namespace Rql.Execution
                     if (!TryInstantiate(concreteMap, out var mapObj, out why)) return false;
                     map = (IDictionary)mapObj;
                 }
-                bool converted = !keyType.IsEnum && model.Info(keyType).ReadConversion != null;
-                if (kernel.ConversionsOff && literal.Count > 0 && (converted || V.TextExample(keyType) != null || V.IsWideNumber(keyType)))
+                // A key's converter is run neither while a value is only checked nor before every overload without it was tried.
+                bool converted = model.Info(keyType).ReadConversion != null && kernel.KindOf(keyType) != LiteralKind.Engine;
+                bool convert = converted && !probe && (!kernel.ConversionsOff || keyType.IsEnum);
+                if (kernel.ConversionsOff && literal.Count > 0 && ((converted && !keyType.IsEnum) || V.TextExample(keyType) != null || V.IsWideNumber(keyType)))
                 {
                     kernel.ConversionSkipped = true;
                     why = $"invalid key '{literal.Keys.First()}' for {TypeModel.FriendlyName(target)}";
@@ -997,9 +999,11 @@ namespace Rql.Execution
                 }
                 foreach (var kv in literal)
                 {
-                    // Checking only: a key's converter is not run.
-                    object? key = kv.Key;
-                    if (!(probe && converted) && (!Compiler.TryCoerceKey(kv.Key, keyType, out key, kernel.Types) || key == null)) { why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}"; depth = 1; return false; }
+                    if (!Compiler.TryCoerceKey(kv.Key, keyType, out var key, kernel.Types, convert) || key == null)
+                    {
+                        if (converted && probe && !kernel.ConversionsOff) key = kv.Key; // its converter may take it
+                        else { kernel.ConversionSkipped |= converted; why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}"; depth = 1; return false; }
+                    }
                     if (!Convert(kernel, kv.Value, valueType, probe, outer, out var mv, out var w, out var d)) { why = $"'{kv.Key}': {w}"; depth = d + 1; return false; }
                     try { if (map != null) map[key!] = mv; }
                     catch (Exception ex) when (!(ex is OutOfMemoryException)) { why = $"'{kv.Key}': {ex.Message}"; return false; }
@@ -1179,8 +1183,7 @@ namespace Rql.Execution
                     k++;
                     bound[k] = -1;
                     if (key == "$type") continue;
-                    var m = info.FindKey(key);
-                    int p = c.Find(key, m);
+                    int p = c.FindKey(info, key, out var m);
                     if (p >= 0)
                     {
                         if (!named[p])
@@ -1242,8 +1245,7 @@ namespace Rql.Execution
 
         private static string FailingKey(TypeInfo info, ConstructorCandidate c, string key)
         {
-            var m = info.FindKey(key);
-            int p = c.Find(key, m);
+            int p = c.FindKey(info, key, out var m);
             if (p >= 0) return $"parameter '{c.Parameters[p].Name}' is named twice";
             if (m != null) return NotInLiterals(m, info);
             var names = info.Construction.Candidates.SelectMany(x => x.Parameters).Where(x => x.Nameable).Select(x => x.Label)
@@ -1376,7 +1378,8 @@ namespace Rql.Execution
             }
             if (Content.IsJson(target))
             {
-                if (!JsonForm.TryOf(kernel.Types, v, out var json, out var no)) { why = no; return false; }
+                if (!JsonForm.TryOf(kernel.Types, v, probe, out var json, out var no)) { why = no; return false; }
+                if (probe && json == null) return true; // a value whose converter decides
                 result = Content.FromJson(target, json);
                 return result != null;
             }
@@ -1415,14 +1418,14 @@ namespace Rql.Execution
                 why = "expected " + TypeModel.FriendlyName(target);
                 return false;
             }
-            return probe ? JsonForm.TryOf(kernel.Types, v, out _, out why) : conversion.TryRead(kernel.Types, v, target, out result, out why);
+            return probe ? JsonForm.TryOf(kernel.Types, v, true, out _, out why) : conversion.TryRead(kernel.Types, v, target, out result, out why);
         }
 
         /// <summary>What an enum takes whose converter writes other texts than its names; null: its names.</summary>
         private static string? EnumTexts(TypeModel model, Type type) =>
             model.Info(type).EnumTexts is { } texts && !texts.SequenceEqual(Enum.GetNames(type)) ? "expected one of " + string.Join(", ", texts) : null;
 
-        private static bool IsLiteral(object? v) => v is string || v is bool || v is ObjectValue || v is List<object?> || V.IsNumber(v);
+        private static bool IsLiteral(object? v) => v is string || v is bool || v is double || v is ObjectValue || v is List<object?> || (v is long && V.Exact(v) != null);
 
         /// <param name="conversion">The converter of the member the value is for; null: that of the target type, if any.</param>
         private static bool Convert(RqlKernel kernel, object? v, Type target, bool probe, object? outer, out object? result, out string why, out int depth, JsonConversion? conversion = null)
@@ -1497,7 +1500,10 @@ namespace Rql.Execution
                 bool read = ReadJson(kernel, conversion, v, target, probe, out result, out why);
                 if (!target.IsEnum || (probe && read)) return read;
                 if (read && (Enum.IsDefined(target, result!) || target.IsDefined(typeof(FlagsAttribute), false))) return true;
-                result = null; // an entry's name may still be meant
+                result = null;
+                // The text or number it writes an entry as, given another way ("1" as 1), then an entry's name.
+                if (!probe && Compiler.ScalarKey(v) is string written && model.Info(target).EntriesByText is { } entries && entries.TryGetValue(written, out result)) return true;
+                result = null;
             }
             if (Content.Is(target)) return ToContent(kernel, v, target, probe, outer, out result, out why, out depth);
             if (v is ObjectValue literal) return TryConstruct(kernel, literal, target, probe, outer, out result, out why, out depth);

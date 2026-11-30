@@ -493,6 +493,7 @@ namespace Rql.Tests
         private class Timed
         {
             public DateTime At { get; set; } = new DateTime(2020, 1, 2, 0, 0, 0, DateTimeKind.Utc);
+            public DateTime Local { get; set; } = new DateTime(2020, 1, 2, 3, 0, 0, DateTimeKind.Utc).ToLocalTime();
             public DateTime? Maybe { get; set; } = new DateTime(2020, 1, 2, 3, 4, 5);
             public DateTimeOffset Off { get; set; } = new DateTimeOffset(2020, 1, 2, 0, 0, 0, TimeSpan.FromHours(2));
             public DateOnly Day { get; set; } = new DateOnly(2020, 1, 2);
@@ -508,6 +509,8 @@ namespace Rql.Tests
         [Theory]
         [InlineData("At == \"2020-01-02\"", true), InlineData("At == \"2020-01-02T00:00:00.0000000Z\"", true), InlineData("\"2020-01-02\" == At", true), InlineData("At != \"2020-01-02\"", false), InlineData("At == \"2020-01-03\"", false), InlineData("At == \"02/01/2020\"", false), InlineData("At != \"02/01/2020\"", true)]
         [InlineData("At < \"2020-01-03\"", true), InlineData("\"2020-01-03\" < At", false), InlineData("At >= \"2020-01-02\"", true), InlineData("At < \"soon\"", null), InlineData("\"soon\" < At", null), InlineData("At in [\"x\", \"2020-01-02\"]", true), InlineData("At == 5", null), InlineData("At == Off", null)]
+        // An offset makes an instant, on any machine; a date of no kind is compared by the clock time written.
+        [InlineData("At == \"2020-01-02T02:00:00+02:00\"", true), InlineData("At == \"2020-01-02T00:00:00+02:00\"", false), InlineData("Local == \"2020-01-02T05:00:00+02:00\"", true), InlineData("Local < \"2020-01-02T03:00:01Z\"", true), InlineData("Maybe == \"2020-01-02T03:04:05+09:00\"", true), InlineData("Maybe == \"2020-01-02T03:04:05Z\"", true)]
         [InlineData("Maybe == \"2020-01-02T03:04:05\"", true), InlineData("Maybe < \"2020-01-02\"", false)]
         [InlineData("Off == \"2020-01-01T22:00:00Z\"", true), InlineData("Off == \"2020-01-02\"", false), InlineData("Off > \"2020-01-01T22:00:00+01:00\"", true)]
         [InlineData("Day == \"2020-01-02\"", true), InlineData("Day > \"2019-12-31\"", true), InlineData("Days contains \"2020-01-02\"", true), InlineData("Days == [\"2020-01-02\"]", true), InlineData("Days.any($ < \"2021-01-01\")", true)]

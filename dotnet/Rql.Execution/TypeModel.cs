@@ -109,9 +109,11 @@ namespace Rql.Execution
         /// <summary>Whether a key of an object literal may set the member (§4.5); <see cref="CanWrite"/> is about paths.</summary>
         public bool InLiterals => IgnoredBy == null && (CanWrite || (JsonIncluded && !WriteDenied));
         /// <summary>The setter is not public but [JsonInclude] opens it to literals.</summary>
-        internal bool JsonIncluded { get; private set; }
+        internal bool JsonIncluded { get; set; }
         /// <summary>The class of the member's own System.Text.Json converter (<see cref="TypeInfo.JsonConverterName"/>); null: none.</summary>
         public string? JsonConverterName => Conversion?.Name;
+        /// <summary>For hosts that write members themselves: the JSON the member's own converter writes of <paramref name="value"/>; null without one.</summary>
+        public System.Text.Json.JsonElement? ToJson(object value, System.Text.Json.JsonSerializerOptions options) => Conversion?.Write(options, value);
         /// <summary>The member's own converter; null: that of its value's type, if any.</summary>
         internal JsonConversion? Conversion { get; private set; }
 
@@ -186,8 +188,13 @@ namespace Rql.Execution
         /// The texts a converter writes for an enum's entries, in order, so what an agent may give; null for an enum without a
         /// converter (its names) or one whose entries are not all text.
         /// </summary>
-        public IReadOnlyList<string>? EnumTexts => _enumTexts ??= Type.IsEnum && ReadConversion != null ? TextsOfEnum() : null;
-        private string[]? _enumTexts;
+        public IReadOnlyList<string>? EnumTexts => Written.texts;
+
+        /// <summary>An enum's entries by the text or number its converter writes them as; null without one, or when it fails.</summary>
+        internal Dictionary<string, object?>? EntriesByText => Written.entries;
+
+        private (string[]? texts, Dictionary<string, object?>? entries) Written => (_written ??= Tuple.Create(Type.IsEnum && ReadConversion != null ? WriteEntries() : default)).Item1;
+        private Tuple<(string[]?, Dictionary<string, object?>?)>? _written;
         internal Discriminators? Discriminators { get; set; }
         /// <summary>Shown as the content it holds (<see cref="Content"/>), not by its members.</summary>
         internal bool IsContent { get; set; }
@@ -200,21 +207,23 @@ namespace Rql.Execution
         /// <summary>The element type of a memory (<c>Memory&lt;T&gt;</c>), which is written as a list; null for other types.</summary>
         public Type? MemoryElementType => IsContent && !IsTextBuffer && !IsJsonValue ? Type.GetGenericArguments()[0] : null;
 
-        private string[]? TextsOfEnum()
+        private (string[]?, Dictionary<string, object?>?) WriteEntries()
         {
+            var entries = new Dictionary<string, object?>(StringComparer.Ordinal);
+            bool allText = true;
             try
             {
-                var texts = new List<string>();
                 foreach (var name in Enum.GetNames(Type))
                 {
-                    var json = ReadConversion!.Write(_model, Enum.Parse(Type, name));
-                    if (json.ValueKind != System.Text.Json.JsonValueKind.String) return null;
-                    var text = json.GetString()!;
-                    if (!texts.Contains(text)) texts.Add(text);
+                    var value = Enum.Parse(Type, name);
+                    var json = ReadConversion!.Write(_model, value);
+                    allText &= json.ValueKind == System.Text.Json.JsonValueKind.String;
+                    var text = json.ValueKind == System.Text.Json.JsonValueKind.String ? json.GetString()! : json.ValueKind == System.Text.Json.JsonValueKind.Number ? json.GetRawText() : null;
+                    if (text != null && !entries.ContainsKey(text)) entries[text] = value; // two names of one value
                 }
-                return texts.ToArray();
             }
-            catch (RqlException) { return null; }
+            catch (RqlException) { return default; }
+            return (allText ? entries.Keys.ToArray() : null, entries);
         }
 
         public MemberAccessor? IdMember { get; internal set; }
@@ -875,10 +884,11 @@ namespace Rql.Execution
                 : members.FirstOrDefault(m => Marked(m) && m.IsDefined(typeof(RqlIdAttribute)))
                   ?? members.FirstOrDefault(m => Implicit(m) && m.Name == "Id" && IsIdType(m.Type));
             // Stable identities never change through RQL (refs would silently break).
-            if (info.IdMember != null && info.IdMember.CanWrite)
+            if (info.IdMember != null && (info.IdMember.CanWrite || info.IdMember.JsonIncluded))
             {
                 var id = info.IdMember;
                 var ro = id.With(canWrite: false);
+                ro.JsonIncluded = false;
                 members[members.IndexOf(id)] = ro;
                 if (!ReferenceEquals(info.ImplicitMembers, members))
                     info.ImplicitMembers = info.ImplicitMembers.Select(m => m == id ? ro : m).ToArray();

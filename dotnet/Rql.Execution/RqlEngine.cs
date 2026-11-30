@@ -658,6 +658,19 @@ namespace Rql.Execution
         }
 
         /// <summary>
+        /// Host API: as <see cref="TryEvaluateValue"/> for a value that needs no evaluation, coerced as it is; a
+        /// <see cref="System.Text.Json.JsonElement"/> reaches a type's converter, or a JSON value, with every digit it has.
+        /// </summary>
+        public bool TryConvertValue(object? raw, Type target, out object? value, out string? error)
+        {
+            value = null;
+            var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(new LitExpr(null), Array.Empty<Stage>()));
+            using var running = x.Run();
+            try { return Coerce.TryTo(x.Kernel, raw, target, out value, out error); }
+            catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
+        }
+
+        /// <summary>
         /// Host API: how object literals of <paramref name="type"/> may be written (spec §4.5), for texts that describe types to
         /// agents: the sets of keys a literal may name together, besides <c>"$type"</c>. One set, the writable members, for a type
         /// built by assigning members; one per constructor that adds keys otherwise (the more specific sets only). Any subset of a

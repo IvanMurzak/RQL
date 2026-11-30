@@ -20,11 +20,12 @@ namespace Rql.Execution
     {
         private readonly JsonConverterAttribute? _attribute; // null: unusable
         private readonly string? _unusable;
-        private JsonConverter? _made;
-        private Type? _as;
+        private readonly bool _ofType;
+        private Tuple<JsonConverter, Type>? _made; // and the type it converts, which may be the one a Nullable wraps
 
-        private JsonConversion(Type type, string name, JsonConverterAttribute? attribute, string? unusable)
+        private JsonConversion(Type type, string name, JsonConverterAttribute? attribute, string? unusable, bool ofType = false)
         {
+            _ofType = ofType;
             Type = type;
             Name = name;
             _attribute = attribute;
@@ -50,7 +51,7 @@ namespace Rql.Execution
         {
             foreach (var a in SerializerMarks.Attributes(type))
             {
-                if (a is JsonConverterAttribute c) return new JsonConversion(type, NameOf(c), c, null);
+                if (a is JsonConverterAttribute c) return new JsonConversion(type, NameOf(c), c, null, ofType: true);
                 if (IsForeign(a)) return OfForeign(type);
             }
             return null;
@@ -85,7 +86,14 @@ namespace Rql.Execution
         // ------------------------------------------------------------ running
 
         // Not JsonSerializerOptions.Default: it has no types where reflection is switched off (NativeAOT), which a converter does not need.
-        private static readonly JsonSerializerOptions Default = new JsonSerializerOptions { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+        private static readonly JsonSerializerOptions Default = MakeDefault();
+
+        private static JsonSerializerOptions MakeDefault()
+        {
+            var options = new JsonSerializerOptions { TypeInfoResolver = new DefaultJsonTypeInfoResolver() };
+            options.MakeReadOnly();
+            return options;
+        }
 
         /// <summary>The host's options, else the serializer's defaults.</summary>
         internal static JsonSerializerOptions Options(TypeModel model) => model.JsonOptions?.Invoke() ?? Default;
@@ -94,11 +102,11 @@ namespace Rql.Execution
         public bool TryRead(TypeModel model, object? value, Type target, out object? result, out string why)
         {
             result = null;
-            if (!JsonForm.TryOf(model, value, out var json, out why)) return false;
+            if (!JsonForm.TryOf(model, value, false, out var json, out why)) return false;
             try
             {
                 if (_unusable != null) { why = $"{Text} cannot be run: {_unusable}"; return false; }
-                result = ((Holder)JsonSerializer.Deserialize(new JsonObject { ["v"] = json }, typeof(Holder), HolderOptions(model))!).Value;
+                result = ((Holder)JsonSerializer.Deserialize(new JsonObject { ["v"] = json }, typeof(Holder), HolderOptions(Options(model)))!).Value;
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException))
             {
@@ -112,16 +120,33 @@ namespace Rql.Execution
         }
 
         /// <summary>The JSON its converter writes; a <see cref="RqlException"/> (<c>getter-threw</c>) when it fails.</summary>
-        public JsonElement Write(TypeModel model, object value)
+        public JsonElement Write(TypeModel model, object value) => Write(Options(model), value);
+
+        public JsonElement Write(JsonSerializerOptions options, object value)
         {
             if (_unusable != null) throw new RqlException("getter-threw", $"{Text} cannot be run: {_unusable}");
             try
             {
-                return JsonSerializer.SerializeToElement(new Holder { Value = value }, HolderOptions(model)).GetProperty("v");
+                var json = JsonSerializer.SerializeToElement(new Holder { Value = value }, HolderOptions(options)).GetProperty("v");
+                Check(json);
+                return json;
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException))
             {
                 throw new RqlException("getter-threw", $"{Text} does not write it: {Reason(ex)}");
+            }
+        }
+
+        // Text written raw may be no text at all (half a surrogate pair): found here, not while a result is made.
+        private static void Check(JsonElement json)
+        {
+            switch (json.ValueKind)
+            {
+                case JsonValueKind.String: json.GetString(); break;
+                case JsonValueKind.Array: foreach (var e in json.EnumerateArray()) Check(e); break;
+                case JsonValueKind.Object:
+                    foreach (var p in json.EnumerateObject()) { _ = p.Name; Check(p.Value); }
+                    break;
             }
         }
 
@@ -138,19 +163,57 @@ namespace Rql.Execution
 
         private sealed class Holder { public object? Value; }
 
-        private readonly ConditionalWeakTable<JsonSerializerOptions, JsonSerializerOptions> _options = new ConditionalWeakTable<JsonSerializerOptions, JsonSerializerOptions>();
+        private readonly ConditionalWeakTable<JsonSerializerOptions, Copied> _options = new ConditionalWeakTable<JsonSerializerOptions, Copied>();
 
-        private JsonSerializerOptions HolderOptions(TypeModel model)
+        /// <summary>A copy of options with this converter's holder, and what it was made of: options may change until the serializer itself used them.</summary>
+        private sealed class Copied
         {
-            var options = Options(model);
-            // Options that may still change are copied every time.
-            return options.IsReadOnly ? _options.GetValue(options, Copy) : Copy(options);
+            public Copied(JsonSerializerOptions options, object?[] of) { Options = options; Of = of; }
+            public readonly JsonSerializerOptions Options;
+            public readonly object?[] Of;
         }
+
+        private JsonSerializerOptions HolderOptions(JsonSerializerOptions options)
+        {
+            if (_options.TryGetValue(options, out var known) && (options.IsReadOnly || known.Of.SequenceEqual(Contents(options)))) return known.Options;
+            var made = new Copied(Copy(options), Contents(options));
+            lock (_options)
+            {
+                _options.Remove(options);
+                _options.Add(options, made);
+            }
+            return made.Options;
+        }
+
+        // Boxed values, so that they compare by value.
+        private static object?[] Contents(JsonSerializerOptions o) => o.Converters.Concat(new object?[]
+        {
+            o.TypeInfoResolver, o.PropertyNamingPolicy, o.DictionaryKeyPolicy, o.Encoder, o.ReferenceHandler, o.DefaultIgnoreCondition, o.NumberHandling, o.PropertyNameCaseInsensitive,
+            o.IncludeFields, o.IgnoreReadOnlyFields, o.IgnoreReadOnlyProperties, o.AllowTrailingCommas, o.ReadCommentHandling, o.UnmappedMemberHandling, o.PreferredObjectCreationHandling,
+            o.UnknownTypeHandling, o.MaxDepth, o.DefaultBufferSize, o.WriteIndented,
+        }).ToArray();
 
         // The serializer's own way to give one property a converter; generic helpers per type would not exist under AOT.
         // The converter itself gets the same options without it.
-        private JsonSerializerOptions Copy(JsonSerializerOptions options) =>
-            new JsonSerializerOptions(options) { TypeInfoResolver = new HolderResolver(this, options.TypeInfoResolver ?? new DefaultJsonTypeInfoResolver()) };
+        private JsonSerializerOptions Copy(JsonSerializerOptions options)
+        {
+            var copy = new JsonSerializerOptions(options) { TypeInfoResolver = new HolderResolver(this, options.TypeInfoResolver ?? Default.TypeInfoResolver!) };
+            // A converter that claims every class claims neither the holder nor the author's type, nested in itself either.
+            var own = _ofType ? Type : typeof(Holder);
+            for (int i = 0; i < copy.Converters.Count; i++)
+                if (copy.Converters[i].CanConvert(typeof(Holder)) || copy.Converters[i].CanConvert(own)) copy.Converters[i] = new Except(copy.Converters[i], own);
+            return copy;
+        }
+
+        private sealed class Except : JsonConverterFactory
+        {
+            private readonly JsonConverter _inner;
+            private readonly Type _own;
+            public Except(JsonConverter inner, Type own) { _inner = inner; _own = own; }
+            public override bool CanConvert(Type type) => type != typeof(Holder) && type != _own && _inner.CanConvert(type);
+            public override JsonConverter? CreateConverter(Type type, JsonSerializerOptions options) =>
+                _inner is JsonConverterFactory factory ? factory.CreateConverter(type, options) : _inner;
+        }
 
         private sealed class HolderResolver : IJsonTypeInfoResolver
         {
@@ -161,12 +224,13 @@ namespace Rql.Execution
 
             public JsonTypeInfo? GetTypeInfo(Type type, JsonSerializerOptions options)
             {
-                if (type != typeof(Holder)) return _next.GetTypeInfo(type, options);
+                var (converter, converted) = _conversion.Make();
+                // Generated metadata may not have the type; its converter needs none.
+                if (type != typeof(Holder)) return _next.GetTypeInfo(type, options) ?? (type == converted ? Default.TypeInfoResolver!.GetTypeInfo(type, options) : null);
                 var info = JsonTypeInfo.CreateJsonTypeInfo<Holder>(options);
                 info.CreateObject = () => new Holder();
-                var made = _conversion.Make();
-                var p = info.CreateJsonPropertyInfo(_conversion._as!, "v");
-                p.CustomConverter = made;
+                var p = info.CreateJsonPropertyInfo(converted, "v");
+                p.CustomConverter = converter;
                 p.Get = h => ((Holder)h).Value;
                 p.Set = (h, v) => ((Holder)h).Value = v;
                 p.ShouldSerialize = (_, __) => true;
@@ -175,15 +239,15 @@ namespace Rql.Execution
             }
         }
 
-        private JsonConverter Make()
+        private Tuple<JsonConverter, Type> Make()
         {
             if (_made != null) return _made;
             var made = _attribute!.ConverterType != null ? (JsonConverter)Activator.CreateInstance(_attribute.ConverterType)! : _attribute.CreateConverter(Type);
             if (made == null) throw new InvalidOperationException($"{Name} is not created");
             var under = Nullable.GetUnderlyingType(Type);
-            _as = under == null || made.CanConvert(Type) ? Type : under;
-            if (!made.CanConvert(_as)) throw new InvalidOperationException($"{Name} does not convert {TypeModel.FriendlyName(Type)}");
-            return _made = made;
+            var type = under == null || made.CanConvert(Type) ? Type : under;
+            if (!made.CanConvert(type)) throw new InvalidOperationException($"{Name} does not convert {TypeModel.FriendlyName(Type)}");
+            return _made = Tuple.Create(made, type);
         }
     }
 
@@ -191,15 +255,17 @@ namespace Rql.Execution
     internal static class JsonForm
     {
         /// <summary>False with a reason for values that are no JSON (live objects).</summary>
-        public static bool TryOf(TypeModel model, object? value, out JsonNode? json, out string why)
+        /// <param name="probe">Whether the value is only checked: converters are not run.</param>
+        public static bool TryOf(TypeModel model, object? value, bool probe, out JsonNode? json, out string why)
         {
             why = "";
             json = null;
-            try { json = Of(model, value, 0); return true; }
+            try { json = Of(model, value, probe, 0); return true; }
             catch (RqlException ex) { why = ex.Message; return false; }
+            catch (Exception ex) when (V.Host(ex)) { why = "its JSON cannot be read: " + ex.Message; return false; } // a disposed document
         }
 
-        private static JsonNode? Of(TypeModel model, object? v, int depth)
+        private static JsonNode? Of(TypeModel model, object? v, bool probe, int depth)
         {
             if (depth > Compiler.MaxCompareDepth) throw Refused($"values nested deeper than {Compiler.MaxCompareDepth} levels");
             switch (v)
@@ -212,39 +278,37 @@ namespace Rql.Execution
                 case string s: return JsonValue.Create(s);
                 case char c: return JsonValue.Create(c.ToString());
                 case JsonElement e: return JsonNode.Parse(e.GetRawText());
-                case JsonDocument d: return JsonNode.Parse(d.RootElement.GetRawText());
+                case JsonDocument document: return JsonNode.Parse(document.RootElement.GetRawText());
                 case JsonNode n: return n.DeepClone();
                 case ObjectValue o:
                 {
                     var obj = new JsonObject();
-                    foreach (var kv in o) obj[kv.Key] = Of(model, kv.Value, depth + 1);
+                    foreach (var kv in o) obj[kv.Key] = Of(model, kv.Value, probe, depth + 1);
                     return obj;
                 }
             }
             var info = model.Info(v.GetType());
-            if (!(v is Enum) && info.WriteConversion == null)
+            if (info.WriteConversion != null) return probe ? null : JsonNode.Parse(info.WriteConversion.Write(model, v).GetRawText());
+            if (v is Enum) return JsonValue.Create(v.ToString());
+            if (v is decimal m) return JsonValue.Create(m);
+            if (V.Exact(v) is BigInteger exact) return JsonNode.Parse(exact.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (v is float f) return Encoder.Number(double.Parse(V.FormatNumber(f), System.Globalization.CultureInfo.InvariantCulture));
+            if (V.TryNumber(v, out var d)) return Encoder.Number(d);
+            if (V.ScalarText(v) is string text) return JsonValue.Create(text);
+            if (Content.TextOf(v, int.MaxValue) is string buffer) return JsonValue.Create(buffer);
+            if (info.IsMap)
             {
-                if (V.Exact(v) is BigInteger exact) return JsonNode.Parse(exact.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                if (v is float f) return Encoder.Number(double.Parse(V.FormatNumber(f), System.Globalization.CultureInfo.InvariantCulture));
-                if (V.TryNumber(v, out var d)) return Encoder.Number(d);
-                if (V.ScalarText(v) is string text) return JsonValue.Create(text);
-                if (info.IsMap)
-                {
-                    var obj = new JsonObject();
-                    foreach (var e in V.EnumerateMap(v, info)) obj[Compiler.ToText(((MapEntry)e!).Key)] = Of(model, ((MapEntry)e).Value, depth + 1);
-                    return obj;
-                }
-                if (info.IsList)
-                {
-                    var list = new JsonArray();
-                    foreach (var e in V.Iterate(v)) list.Add(Of(model, e, depth + 1));
-                    return list;
-                }
-                if (!info.IsStruct) throw Refused($"a {info.ShortName} is no JSON value");
+                var obj = new JsonObject();
+                foreach (var e in V.EnumerateMap(v, info)) obj[Compiler.ToText(((MapEntry)e!).Key)] = Of(model, ((MapEntry)e).Value, probe, depth + 1);
+                return obj;
             }
-            if (v is Enum && info.WriteConversion == null) return JsonValue.Create(v.ToString());
-            try { return JsonSerializer.SerializeToNode(v, v.GetType(), JsonConversion.Options(model)); }
-            catch (Exception ex) when (!(ex is OutOfMemoryException)) { throw Refused($"a {info.ShortName} is no JSON value: {ex.Message}"); }
+            if (info.IsList)
+            {
+                var list = new JsonArray();
+                foreach (var e in V.Iterate(v)) list.Add(Of(model, e, probe, depth + 1));
+                return list;
+            }
+            throw Refused($"a {info.ShortName} is no JSON value"); // never by its members, which the host or its author may have hidden
         }
 
         private static RqlException Refused(string why) => new RqlException("coercion-failed", why);

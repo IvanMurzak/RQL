@@ -1030,9 +1030,10 @@ export function compare(model: TypeModel, a: unknown, b: unknown): number | unde
 
 /** The instant an ISO 8601 text stands for (UTC where it has no offset, as a Date is shown); undefined: none. */
 function dateOfText(text: string): number | undefined {
-  const m = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d{1,7})?)?(Z|[+-]\d{2}:\d{2})?)?$/.exec(text);
-  if (m === null) return undefined;
-  const time = Date.parse(m[1] !== undefined && m[4] === undefined ? text + 'Z' : text);
+  const m = /^(?!0000)(\d{4}-\d{2}-\d{2})(T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)?(\.\d{1,7})?(Z|[+-](?:0\d|1[0-3]):[0-5]\d|[+-]14:00)?$/.exec(text);
+  if (m === null || (m[2] === undefined && m[4] !== undefined) || (m[3] !== undefined && m[2]?.length !== 9)) return undefined;
+  // Finer than a Date's milliseconds: between two of them, so that it equals no Date.
+  const time = Date.parse(m[1] + (m[2] === undefined ? '' : m[2] + (m[4] ?? 'Z'))) + Number((m[3] ?? '').slice(1, 4).padEnd(3, '0')) + (Number((m[3] ?? '').slice(4)) > 0 ? 0.5 : 0);
   // Date.parse rolls 2020-02-30 over on some engines: the day must be the one written.
   const day = Date.parse(text.slice(0, 10));
   return Number.isNaN(time) || Number.isNaN(day) || new Date(day).toISOString().slice(0, 10) !== text.slice(0, 10) ? undefined : time;

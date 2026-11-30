@@ -155,6 +155,16 @@ namespace Rql.Execution
             return found;
         }
 
+        /// <summary>The parameter a key of a literal names, and the member it names: a member's or parameter's own name before a JSON name.</summary>
+        public int FindKey(TypeInfo info, string key, out MemberAccessor? member)
+        {
+            member = info.Find(key);
+            int p = Find(key, member);
+            if (p >= 0 || member != null) return p;
+            member = info.FindKey(key);
+            return member == null ? -1 : Find(key, member);
+        }
+
         /// <summary>C#-like text: <c>Marker(Vector3 position, Color tint = …)</c>; parameters a literal cannot name are left out.</summary>
         public string Signature(TypeModel model) => model.NameOf(Info.DeclaringType!) + "("
             + string.Join(", ", Parameters.Where(p => p.Nameable).Select(p => model.FriendlyNameOf(p.Type) + " " + p.Name + (p.HasDefault ? " = " + DefaultText(p.Default) : ""))) + ")";

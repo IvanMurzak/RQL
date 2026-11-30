@@ -369,6 +369,153 @@ namespace Rql.Tests
             Assert.Equal(("\"circle 9\"", "\"circle 1\""), (Read("\"host\"", typeof(Shape), e).value, Read("\"1\"", typeof(Shape), e).value));
         }
 
+        // Entries written as each other's names, as digits, as bools.
+        public sealed class SwapConverter : JsonConverter<Swap>
+        {
+            public override Swap Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => reader.GetString() switch { "Blue" => Swap.Red, "Red" => Swap.Blue, _ => throw new JsonException("?") };
+            public override void Write(Utf8JsonWriter writer, Swap value, JsonSerializerOptions options) => writer.WriteStringValue(value == Swap.Red ? "Blue" : "Red");
+        }
+        [JsonConverter(typeof(SwapConverter))] public enum Swap { Red, Blue }
+        public sealed class VersionConverter : JsonConverter<Ver>
+        {
+            public override Ver Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => reader.GetString() switch { "1" => Ver.First, "2" => Ver.Second, "true" => Ver.Third, _ => throw new JsonException("?") };
+            public override void Write(Utf8JsonWriter writer, Ver value, JsonSerializerOptions options) => writer.WriteStringValue(value == Ver.Third ? "true" : ((int)value + 1).ToString());
+        }
+        [JsonConverter(typeof(VersionConverter))] public enum Ver { First, Second, Third }
+        public class Enums { public Swap Swap { get; set; } public Dictionary<Swap, int> Map { get; set; } = new Dictionary<Swap, int> { [Swap.Red] = 5 }; }
+
+        [Fact]
+        public void AnEnumIsWhatItsConverterWritesEverywhere()
+        {
+            var e = Engine(new Enums());
+            string Cell(string q) { var r = e.Execute(q); return r.Rows!.Count == 0 ? "none" : Shown.Json(r.Rows.Single()[0]); }
+            Assert.Equal(("\"Blue\"", "\"Blue\"", "none"), (Cell("o | select Swap"), Cell("o | where Swap == \"Blue\" | select Swap"), Cell("o | where Swap == \"Red\" | select Swap")));
+            Assert.Equal(("{\"Blue\":5}", "5"), (Cell("o | select Map"), Cell("o | select Map[\"Blue\"]")));
+            Assert.Equal("{\"Blue\":1}", Read("{Blue: 1}", typeof(Dictionary<Swap, int>)).value);
+            Assert.Equal("\"Blue\"", Read("\"Blue\"", typeof(Swap)).value);
+            foreach (var (text, expected) in new[] { ("\"1\"", Ver.First), ("1", Ver.First), ("\"2\"", Ver.Second), ("true", Ver.Third), ("\"Third\"", Ver.Third) })
+            {
+                Assert.True(e.TryEvaluateValue(text, typeof(Ver), out var v, out _));
+                Assert.Equal(expected, v);
+            }
+            Assert.Equal("expected one of 1, 2, true", Read("7", typeof(Ver)).error);
+        }
+
+        public class Values
+        {
+            public JsonElement El { get; set; }
+            public JsonNode? Node { get; set; }
+            public Shape Shape { get; set; } = new Circle { R = 2 };
+            public Parts Parts { get; set; }
+            public (int, int) Pair { get; set; } = (1, 2);
+            public Order Order { get; set; } = new Order();
+            public decimal Exact { get; set; } = 1.234567890123456789m;
+            public List<Money> List { get; set; } = new List<Money> { new Money { Amount = 1, Currency = "A" } };
+            public System.Text.StringBuilder Text { get; set; } = new System.Text.StringBuilder("sb");
+            public JsonElement Undefined { get; set; }
+            public Place Place { get; set; } = new Place { Color = 255 };
+            public JsonDocument Closed { get { var d = JsonDocument.Parse("1"); d.Dispose(); return d; } }
+            public DateTime Day { get; set; } = new DateTime(2020, 1, 2);
+            public Plain Plain { get; set; }
+        }
+        public struct Parts { [RqlIgnore] public int Hidden { get; set; } public int Shown { get; set; } }
+
+        [Theory]
+        // A value as JSON: what it is shown as, never its members (the host or its author may have hidden them).
+        [InlineData("Shape", "\"circle 2\"")]
+        [InlineData("List", "[\"1 A\"]")]
+        [InlineData("Exact", "1.234567890123456789")]
+        [InlineData("Text", "\"sb\"")]
+        [InlineData("Day", "\"2020-01-02T00:00:00.0000000\"")]
+        [InlineData("Plain", "\"Fast\"")]
+        [InlineData("{a: Shape, b: [Exact]}", "{\"a\":\"circle 2\",\"b\":[1.234567890123456789]}")]
+        [InlineData("Parts", "!a Parts is no JSON value")]
+        [InlineData("Pair", "!a ValueTuple is no JSON value")]
+        [InlineData("[Order]", "!a Order is no JSON value")]
+        [InlineData("Closed", "!its JSON cannot be read: Cannot access a disposed object.")]
+        public void AValueAsJson(string value, string expected)
+        {
+            foreach (var member in new[] { "El", "Node" })
+            {
+                var values = new Values();
+                var r = Engine(values).Execute($"o | set {member} = {value}", options: new QueryOptions { AllowMutation = true });
+                if (expected[0] == '!') Assert.Contains(expected.Substring(1), r.Diagnostics.Single().Message);
+                else Assert.Equal((true, expected), (r.Ok, member == "El" ? values.El.GetRawText() : Shown.Json(values.Node)));
+            }
+            Assert.Contains("its JSON cannot be read", Engine(new Values()).Execute("o | set Node = Undefined", options: new QueryOptions { AllowMutation = true }).Diagnostics.Single().Message);
+        }
+
+        [Fact]
+        public void ALiveValueForAMemberWithAConverterIsThatValue()
+        {
+            var values = new Values();
+            Assert.True(Engine(values).Execute("o | set Place = {Color: Place.Color, Field: \"10\"}", options: new QueryOptions { AllowMutation = true }).Ok);
+            Assert.Equal((255, 16), (values.Place.Color, values.Place.Field));
+        }
+
+        [Fact]
+        public void AHostValueReachesTheConverterAsItIs()
+        {
+            var e = Engine();
+            Assert.True(e.TryConvertValue(JsonDocument.Parse("{\"a\": 100000000000000000000001, \"b\": 0.1234567890123456789}").RootElement, typeof(JsonNode), out var node, out _));
+            Assert.Equal("{\"a\":100000000000000000000001,\"b\":0.1234567890123456789}", Shown.Json((JsonNode)node!));
+            Assert.True(e.TryConvertValue(JsonDocument.Parse("{\"amount\": 5}").RootElement, typeof(Money), out var money, out _));
+            Assert.Equal("\"5 JPY\"", Show(money));
+            Assert.False(e.TryConvertValue("x", typeof(Money), out _, out var error));
+            Assert.Equal("MoneyConverter (JSON converter of Money) does not read it: FormatException: give it as \"5 USD\"", error);
+        }
+
+        public sealed class CatchAll : JsonConverterFactory
+        {
+            public override bool CanConvert(Type type) => !type.IsPrimitive && type != typeof(string);
+            public override JsonConverter CreateConverter(Type type, JsonSerializerOptions options) => throw new InvalidOperationException("claimed " + type.Name);
+        }
+        public sealed class NoTypes : System.Text.Json.Serialization.Metadata.IJsonTypeInfoResolver { public System.Text.Json.Serialization.Metadata.JsonTypeInfo? GetTypeInfo(Type type, JsonSerializerOptions options) => null; }
+        public sealed class HalfTextConverter : JsonConverter<HalfText>
+        {
+            public override HalfText Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => new HalfText();
+            public override void Write(Utf8JsonWriter writer, HalfText value, JsonSerializerOptions options) => writer.WriteRawValue("{\"a\":[\"\\ud800\"]}");
+        }
+        [JsonConverter(typeof(HalfTextConverter))] public class HalfText { }
+
+        [Fact]
+        public void OptionsAndConvertersThatMisbehave()
+        {
+            var e = Engine();
+            var money = new Money { Amount = 5, Currency = "A" };
+            foreach (var options in new[] { new JsonSerializerOptions { Converters = { new CatchAll() } }, new JsonSerializerOptions { TypeInfoResolver = new NoTypes() }, new JsonSerializerOptions { DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault, ReferenceHandler = ReferenceHandler.Preserve } })
+            {
+                e.JsonOptions = () => options;
+                Assert.Equal(("\"5 A\"", "\"6 B\""), (Show(money, e), Read("\"6 B\"", typeof(Money), e).value));
+                Assert.Equal("\"0\"", Only(Show(new Place(), e), "Color"));
+            }
+            // Options that change before the serializer used them.
+            var changing = new JsonSerializerOptions();
+            e.JsonOptions = () => changing;
+            Assert.Equal("{\"C\":1}", Show(new Temp(1), e));
+            changing.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
+            Assert.Equal("{\"c\":1}", Show(new Temp(1), e));
+            Assert.False(changing.IsReadOnly); // the host may go on
+            Assert.StartsWith("!HalfTextConverter (JSON converter of HalfText) does not write it: InvalidOperationException: ", Show(new HalfText(), e));
+            Assert.Equal("{\"V\":{\"$error\":\"getter-threw\"}}", Show(new { V = new HalfText() }, e));
+        }
+
+        public sealed class LiveTemp : RqlTypeAdapter<Temp> { protected override bool? Alive(Temp value) => true; }
+        [JsonConverter(typeof(MarkedConverter))] public interface IOther { }
+        public class TwoInterfaces : IMarked, IOther { public int X { get; set; } }
+
+        [Fact]
+        public void WhatIsNotWrittenOrReadByAConverter()
+        {
+            Assert.Equal("{\"X\":0}", Show(new TwoInterfaces())); // neither
+            var e = Engine();
+            e.AddAdapter(new LiveTemp());
+            Assert.Equal("{\"Celsius\":1,\"Scale\":\"\",\"Others\":null}", Show(new Temp(1), e));
+            // The host's kind of a key's type.
+            e.Mutations.LiteralKindOf = t => t == typeof(Money) ? LiteralKind.Engine : (LiteralKind?)null;
+            Assert.Equal("invalid key '1 A' for Dictionary<Money, int>", Read("{\"1 A\": 2}", typeof(Dictionary<Money, int>), e).error);
+        }
+
         [Fact]
         public void AnotherCopyOfTheSerializerIsAnError()
         {
@@ -418,6 +565,12 @@ namespace Rql.Tests
             [RqlCallable] public void Keep(Dictionary<Money, int> m) => Last = "map " + m.Count;
             [RqlCallable] public void Json(JsonElement j) => Last = "json " + j.GetRawText();
             [RqlCallable] public void Json(string s, int n = 0) => Last = "text " + s;
+            [RqlCallable] public void Keys(Dictionary<Code, int> m) => Last = "codes " + m.Count;
+            [RqlCallable] public void Keys(Dictionary<string, int> m, int n = 0) => Last = "texts " + m.Count;
+            [RqlCallable] public void Codes(Dictionary<Code, int> m) => Last = "codes " + string.Join(",", m.Keys);
+            [RqlCallable] public void Any(JsonElement j, int a, int b = 0) => Last = "never";
+            [RqlCallable] public void Any(Money m) => Last = "money " + m.Amount;
+            public Money Own { get; set; } = new Money { Amount = 9, Currency = "X" };
         }
 
         [Theory]
@@ -435,6 +588,11 @@ namespace Rql.Tests
         [InlineData("Json(\"a\")", "text a", 0)]
         [InlineData("Json({a: 1})", "json {\"a\":1}", 0)]
         [InlineData("Json(null)", "text ", 0)]
+        [InlineData("Json(Own)", "json \"9 X\"", 1)] // what its converter writes, once
+        [InlineData("Keys({\"code-blue\": 1})", "texts 1", 0)]
+        [InlineData("Keys({Blue: 1})", "codes 1", 0)]
+        [InlineData("Codes({\"code-blue\": 1, Red: 2})", "codes Blue,Red", 0)]
+        [InlineData("Any(Own)", "money 9", 0)]
         public void OverloadsAreChosenWithoutRunningConverters(string call, string expected, int runs)
         {
             var shop = new Shop();
@@ -509,6 +667,8 @@ namespace Rql.Tests
             [JsonPropertyName("Count")] public int C { get; set; }
             [JsonPropertyName("secret"), JsonIgnore] public int Hidden { get; set; }
         }
+        public class NamedOver { public NamedOver(string n) { Label = n; } public string Label { get; } [JsonPropertyName("n")] public int Count { get; set; } }
+        public class IncludedId { [JsonInclude] public int Id { get; private set; } }
         public class NamedCtor { public NamedCtor(string title) { Title = title; } [JsonPropertyName("t")] public string Title { get; } }
 
         [Theory]
@@ -517,6 +677,8 @@ namespace Rql.Tests
         [InlineData(typeof(Named), "{Class: \"a\"}", "{\"Class\":\"a\",\"Count\":0,\"A\":0,\"B\":0,\"C\":0}")]
         [InlineData(typeof(Named), "{other: 1}", "!no member 'other' on Named")] // two have it
         [InlineData(typeof(Named), "{secret: 1}", "!member 'Hidden' of Named is marked [JsonIgnore]: a literal cannot set it")]
+        [InlineData(typeof(NamedOver), "{n: \"a\"}", "{\"Label\":\"a\",\"Count\":0}")] // a parameter's own name first
+        [InlineData(typeof(IncludedId), "{Id: 5}", "!member 'Id' of IncludedId is read-only")] // an identity never changes
         [InlineData(typeof(NamedCtor), "{t: \"a\"}", "{\"Title\":\"a\"}")]
         [InlineData(typeof(NamedCtor), "{Title: \"a\"}", "{\"Title\":\"a\"}")]
         [InlineData(typeof(Included), "{Size: 5}", "{\"Size\":5,\"Plain\":0,\"Locked\":0}")]

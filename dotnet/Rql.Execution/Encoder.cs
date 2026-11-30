@@ -192,19 +192,7 @@ namespace Rql.Execution
                 _values = _whole = 0;
             }
             if (v != null && _x.Types.IsDead(v)) return null; // final guard: destroyed objects encode as null
-            if (v != null && (_x.Types.Caps & AdapterCaps.Encode) != 0)
-            {
-                var adapters = _x.Types.Info(v.GetType()).EncodeAdapters;
-                if (adapters.Length > 0)
-                {
-                    var ctx = new EncodeContext(_encode, _summary, depth);
-                    foreach (var a in adapters)
-                    {
-                        var n = a.Encode(v, ctx);
-                        if (n != null) return n;
-                    }
-                }
-            }
+            if (v != null && (_x.Types.Caps & AdapterCaps.Encode) != 0 && Adapted(v, _x.Types.Info(v.GetType()), depth) is JsonNode adapted) return adapted;
             switch (v)
             {
                 case null:
@@ -372,9 +360,17 @@ namespace Rql.Execution
             if (m.Conversion == null || v == null || V.IsAbsent(v) || _x.Types.IsDead(v)) return Encode(v, depth);
             var info = _x.Types.Info(v.GetType());
             if (info.IdentityAdapters.Length > 0 || info.LivenessAdapters.Length > 0) return Encode(v, depth);
+            return Adapted(v, info, depth) ?? Converted(m.Conversion, v, depth);
+        }
+
+        /// <summary>What the type's adapters show; null: they all defer.</summary>
+        private JsonNode? Adapted(object v, TypeInfo info, int depth)
+        {
+            if (info.EncodeAdapters.Length == 0) return null;
+            var ctx = new EncodeContext(_encode, _summary, depth);
             foreach (var a in info.EncodeAdapters)
-                if (a.Encode(v, new EncodeContext(_encode, _summary, depth)) is JsonNode n) return n;
-            return Converted(m.Conversion, v, depth);
+                if (a.Encode(v, ctx) is JsonNode n) return n;
+            return null;
         }
 
         private JsonNode? Converted(JsonConversion conversion, object v, int depth)
@@ -452,8 +448,7 @@ namespace Rql.Execution
         /// </summary>
         public QueryResult? Presented(object v, TypeInfo info)
         {
-            foreach (var a in info.EncodeAdapters)
-                if (a.Encode(v, new EncodeContext(_encode, _summary, 0)) != null) return null;
+            if (Adapted(v, info, 0) != null) return null;
             _x.BeginOutput();
             if (info.WriteConversion != null) return Scalar(v is Enum ? Encode(v) : Json(info.WriteConversion.Write(_x.Types, v), 0, cutMaps: false));
             if (Content.TryJson(v, out var json))

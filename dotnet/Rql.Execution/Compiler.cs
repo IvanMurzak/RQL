@@ -384,7 +384,7 @@ namespace Rql.Execution
         /// <summary>An absent map key reads as null (spec §3); inside has() it is missing, so has(M["k"]) tests the key.</summary>
         private static object? AbsentKey(Exec x) => x.KeyProbe > 0 ? Missing.Value : null;
 
-        internal static bool TryCoerceKey(object? key, Type? keyType, out object? result, TypeModel model)
+        internal static bool TryCoerceKey(object? key, Type? keyType, out object? result, TypeModel model, bool convert = true)
         {
             result = key;
             if (keyType == null || key == null || keyType.IsInstanceOfType(key)) return true;
@@ -404,13 +404,14 @@ namespace Rql.Execution
             if (key is string s)
             {
                 if (V.TextExample(keyType) != null) return V.TryText(s, keyType, out result);
+                if (keyType.IsEnum && convert && model.Info(keyType).EntriesByText is { } entries && entries.TryGetValue(s, out result)) return true;
                 if (keyType.IsEnum && EnumNames.Resolve(keyType, s, model.AliasesOf(keyType), out result, out _) == EnumNames.Outcome.Found) return true;
                 if (V.IsNumericType(keyType) && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var dv))
                 {
                     try { result = Convert.ChangeType(dv, keyType, CultureInfo.InvariantCulture); return true; } catch { return false; }
                 }
                 // The text a converter writes the key as.
-                if (model.Info(keyType).ReadConversion is JsonConversion c) return c.TryRead(model, s, keyType, out result, out _) && result != null;
+                if (convert && model.Info(keyType).ReadConversion is JsonConversion c) return c.TryRead(model, s, keyType, out result, out _) && result != null;
             }
             return false;
         }
@@ -674,7 +675,7 @@ namespace Rql.Execution
 
         /// <summary>A text scalar equals the text that stands for its value (spec §4.1); unknown for other values.</summary>
         private static bool? TextEqual(object v, string text) =>
-            V.TextExample(v.GetType()) == null ? (bool?)null : V.TryText(text, v.GetType(), out var other) && V.ScalarEquals(v, other!);
+            V.TextExample(v.GetType()) == null ? (bool?)null : V.TryTextFor(text, v, out var other) && V.ScalarEquals(v, other!);
 
         /// <summary>
         /// Two structs of one type compare member by member, recursively (spec §4.1): the members their encoding shows, without
@@ -812,15 +813,15 @@ namespace Rql.Execution
             }
             if (V.IsString(a) && V.IsString(b)) return Math.Sign(string.CompareOrdinal(V.AsString(a), V.AsString(b)));
             // A text scalar with the value a text stands for.
-            if (V.IsString(b) && V.TextExample(a.GetType()) != null) { if (!V.TryText(V.AsString(b), a.GetType(), out b)) return null; }
-            else if (V.IsString(a) && V.TextExample(b!.GetType()) != null && !V.TryText(V.AsString(a), b.GetType(), out a)) return null;
+            if (V.IsString(b) && V.TextExample(a.GetType()) != null) { if (!V.TryTextFor(V.AsString(b), a, out b)) return null; }
+            else if (V.IsString(a) && V.TextExample(b!.GetType()) != null && !V.TryTextFor(V.AsString(a), b, out a)) return null;
             if (a!.GetType() == b!.GetType() && a is IComparable c && TypeModel.IsScalarType(a.GetType())) return Math.Sign(c.CompareTo(b));
             return null;
         }
 
         private static bool TryParseEnum(TypeModel? model, Type t, string s, out object? value) =>
-            EnumNames.Resolve(t, s, model?.AliasesOf(t), out value, out _) == EnumNames.Outcome.Found
-            || (model?.Info(t).ReadConversion is JsonConversion c && c.TryRead(model, s, t, out value, out _)); // the text it is shown as
+            (model?.Info(t).EntriesByText is { } entries && entries.TryGetValue(s, out value)) // the text it is shown as
+            || EnumNames.Resolve(t, s, model?.AliasesOf(t), out value, out _) == EnumNames.Outcome.Found;
 
         private static object Ord(TypeModel model, object? a, object? b, Func<int, bool> test)
         {
@@ -1110,6 +1111,9 @@ namespace Rql.Execution
             }
             return result;
         }
+
+        /// <summary>A text, number or bool as the text it is written as; null for other values.</summary>
+        internal static string? ScalarKey(object? v) => v is string || v is bool || V.IsNumber(v) ? ToText(v) : null;
 
         internal static string ToText(object? v) => v switch
         {
