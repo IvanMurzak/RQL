@@ -1162,10 +1162,10 @@ namespace Rql.Execution
 
         private int CompareOne(object? a, object? b, bool desc)
         {
-            // JSON by its content (spec §6).
-            if (Content.TryPlain(a, out var pa)) a = pa;
-            if (Content.TryPlain(b, out var pb)) b = pb;
             int ra = Rank(a), rb = Rank(b);
+            // JSON by its content (spec §6).
+            if (ra == 3 && Content.TryPlain(a, out var pa)) ra = Rank(a = pa);
+            if (rb == 3 && Content.TryPlain(b, out var pb)) rb = Rank(b = pb);
             if (ra == 9 || rb == 9) return ra.CompareTo(rb); // nulls last in both directions
             if (ra != rb) return desc ? rb.CompareTo(ra) : ra.CompareTo(rb);
             int c;
@@ -1190,17 +1190,12 @@ namespace Rql.Execution
 
         private bool Equals(object? a, object? b, int depth)
         {
-            if (Content.IsJsonValue(a) || Content.IsJsonValue(b))
-            {
-                bool pa = Content.TryPlain(a, out var x), pb = Content.TryPlain(b, out var y);
-                if (pa || pb) return Equals(pa ? x : a, pb ? y : b, depth);
-                return Content.IsJsonValue(a) && Content.IsJsonValue(b) && Content.Same(a!, b!) == true;
-            }
-            if (a == null || b == null) return a == null && b == null;
+            if (a == null || b == null) return (a == null && b == null) || JsonEquals(a, b, depth);
             if (V.TryNumber(a, out var da) && V.TryNumber(b, out var db)) return da.Equals(db) && V.ExactOrder(a, b, da) == 0; // NaN groups with NaN
             if (a is Enum && b is Enum) return a.Equals(b);
             if (V.IsString(a) && V.IsString(b)) return V.AsString(a) == V.AsString(b);
             if (a is bool ba && b is bool bb) return ba == bb;
+            if (Content.IsJsonValue(a) || Content.IsJsonValue(b)) return JsonEquals(a, b, depth);
             if (a is RowValue ra && b is RowValue rb)
             {
                 if (ra.Values.Length != rb.Values.Length) return false;
@@ -1226,6 +1221,13 @@ namespace Rql.Execution
             if (ReferenceEquals(a, b)) return true;
             if (a.GetType() != b.GetType()) return false;
             return TypeModel.IsScalarType(a.GetType()) ? V.ScalarEquals(a, b) : _model.Info(a.GetType()).WriteConversion != null && V.OwnEquals(a, b); // Uri, Version
+        }
+
+        private bool JsonEquals(object? a, object? b, int depth)
+        {
+            bool pa = Content.TryPlain(a, out var x), pb = Content.TryPlain(b, out var y);
+            if (pa || pb) return Equals(pa ? x : a, pb ? y : b, depth);
+            return Content.IsJsonValue(a) && Content.IsJsonValue(b) && Content.Same(a!, b!) == true;
         }
 
         /// <summary>Struct levels a key looks into: the struct and two nested levels (spec §5 "Struct keys"), like encoding.</summary>
@@ -1286,6 +1288,7 @@ namespace Rql.Execution
             if (o == null) return 0;
             if (V.TryNumber(o, out var d)) return d.GetHashCode();
             if (V.IsString(o)) return V.AsString(o).GetHashCode();
+            if (o is Enum) return o.GetHashCode();
             if (Content.IsJsonValue(o)) return Content.TryPlain(o, out var plain) ? Hash(plain, depth) : 5;
             if (o is RowValue row)
             {

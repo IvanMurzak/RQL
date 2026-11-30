@@ -642,25 +642,20 @@ namespace Rql.Execution
         /// <summary>Nesting of lists compared by value (spec §4.1): deeper (or self-containing) lists compare as unknown.</summary>
         internal const int MaxCompareDepth = 32;
 
+        // JSON by its content (spec §6): a text, number, bool or null as that, objects and lists as JSON. Asked where two values are not comparable.
+        private static bool? JsonEqual(TypeModel? model, RqlKernel? kernel, object? a, object? b, int depth, bool? otherwise)
+        {
+            if (!Content.IsJsonValue(a) && !Content.IsJsonValue(b)) return otherwise;
+            bool pa = Content.TryPlain(a, out var x), pb = Content.TryPlain(b, out var y);
+            if (pa || pb) return Equal(model, kernel, pa ? x : a, pb ? y : b, depth);
+            return Content.IsJsonValue(a) && Content.IsJsonValue(b) ? Content.Same(a!, b!) : otherwise;
+        }
+
         private static bool? Equal(TypeModel? model, RqlKernel? kernel, object? a, object? b, int depth = 0)
         {
-            var r = EqualCore(model, kernel, a, b, depth);
-            // Also against null: JSON has one of its own.
-            return (r == null || a == null || b == null) && (Content.IsJsonValue(a) || Content.IsJsonValue(b)) ? JsonEqual(model, kernel, a, b, depth) : r;
-        }
-
-        // JSON by its content (spec §6): a text, number or bool as that, objects and lists as JSON.
-        private static bool? JsonEqual(TypeModel? model, RqlKernel? kernel, object? a, object? b, int depth)
-        {
-            bool pa = Content.TryPlain(a, out var x), pb = Content.TryPlain(b, out var y);
-            if (pa || pb) return EqualCore(model, kernel, pa ? x : a, pb ? y : b, depth);
-            return Content.IsJsonValue(a) && Content.IsJsonValue(b) ? Content.Same(a!, b!) : (bool?)null;
-        }
-
-        private static bool? EqualCore(TypeModel? model, RqlKernel? kernel, object? a, object? b, int depth)
-        {
             if (V.IsAbsent(a) || V.IsAbsent(b)) return null;
-            if (a == null || b == null) return a == null && b == null;
+            if (a == null) return b == null || JsonEqual(model, kernel, a, b, depth, false) == true;
+            if (b == null) return JsonEqual(model, kernel, a, b, depth, false) == true;
             if (model != null && (model.Caps & AdapterCaps.Equality) != 0 && AdapterEqual(model, kernel!, a, b) is bool adapted) return adapted;
             if (V.TryNumber(a, out var da, out var sa))
             {
@@ -670,19 +665,19 @@ namespace Rql.Execution
                     return da == db && V.ExactOrder(a, b, da) == 0;
                 }
                 if (b is Enum eb) return EnumEqual(model, eb, a);
-                return null;
+                return JsonEqual(model, kernel, a, b, depth, null);
             }
-            if (a is Enum ea) return EnumEqual(model, ea, b);
-            if (b is Enum eb2) return EnumEqual(model, eb2, a);
-            if (V.IsString(a)) return V.IsString(b) ? string.Equals(V.AsString(a), V.AsString(b), StringComparison.Ordinal) : TextEqual(b, V.AsString(a));
-            if (a is bool ba) return b is bool bb ? ba == bb : (bool?)null;
+            if (a is Enum ea) return EnumEqual(model, ea, b) ?? JsonEqual(model, kernel, a, b, depth, null);
+            if (b is Enum eb2) return EnumEqual(model, eb2, a) ?? JsonEqual(model, kernel, a, b, depth, null);
+            if (V.IsString(a)) return V.IsString(b) ? string.Equals(V.AsString(a), V.AsString(b), StringComparison.Ordinal) : TextEqual(b, V.AsString(a)) ?? JsonEqual(model, kernel, a, b, depth, null);
+            if (a is bool ba) return b is bool bb ? ba == bb : JsonEqual(model, kernel, a, b, depth, null);
             var ta = a.GetType();
             bool la = V.IsList(a), lb = V.IsList(b);
             if (la && lb) return ListEqual(model, kernel, a, b, depth);
             var tb = b.GetType();
             if (ta == tb && TypeModel.IsScalarType(ta)) return V.ScalarEquals(a, b); // also classes: Uri, Version
+            if (Content.IsJsonValue(a) || Content.IsJsonValue(b)) return JsonEqual(model, kernel, a, b, depth, null);
             if (V.IsString(b)) return TextEqual(a, V.AsString(b));
-            if (Content.IsJsonValue(a) || Content.IsJsonValue(b)) return null; // JsonEqual
             if (ta.IsValueType || tb.IsValueType)
             {
                 // Structs of one type compare member by member (spec §4.1).
@@ -812,15 +807,13 @@ namespace Rql.Execution
 
         internal static int? Compare(RqlKernel kernel, object? a, object? b) => Compare(kernel.Types, kernel, a, b);
 
-        private static int? Compare(TypeModel? model, RqlKernel? kernel, object? a, object? b)
+        private static int? JsonCompare(TypeModel? model, RqlKernel? kernel, object? a, object? b)
         {
-            var r = CompareCore(model, kernel, a, b);
-            if (r != null || !(Content.IsJsonValue(a) || Content.IsJsonValue(b))) return r;
             bool pa = Content.TryPlain(a, out var x), pb = Content.TryPlain(b, out var y);
-            return pa || pb ? CompareCore(model, kernel, pa ? x : a, pb ? y : b) : null;
+            return pa || pb ? Compare(model, kernel, pa ? x : a, pb ? y : b) : null;
         }
 
-        private static int? CompareCore(TypeModel? model, RqlKernel? kernel, object? a, object? b)
+        private static int? Compare(TypeModel? model, RqlKernel? kernel, object? a, object? b)
         {
             if (a == null || b == null || V.IsAbsent(a) || V.IsAbsent(b)) return null;
             if (model != null && (model.Caps & AdapterCaps.Ordering) != 0 && AdapterCompare(model, kernel!, a, b) is int adapted) return adapted;
@@ -832,7 +825,7 @@ namespace Rql.Execution
                     return da == db ? V.ExactOrder(a, b, da) : da.CompareTo(db);
                 }
                 if (b is Enum eb) return da.CompareTo(Convert.ToDouble(eb, CultureInfo.InvariantCulture));
-                return null;
+                return JsonCompare(model, kernel, a, b);
             }
             if (a is Enum ea)
             {
@@ -843,6 +836,7 @@ namespace Rql.Execution
                 return null;
             }
             if (V.IsString(a) && V.IsString(b)) return Math.Sign(string.CompareOrdinal(V.AsString(a), V.AsString(b)));
+            if (Content.IsJsonValue(a) || Content.IsJsonValue(b)) return JsonCompare(model, kernel, a, b);
             // A text scalar with the value a text stands for.
             if (V.IsString(b) && V.TextExample(a.GetType()) != null) { if (!V.TryTextFor(V.AsString(b), a, out b)) return null; }
             else if (V.IsString(a) && V.TextExample(b!.GetType()) != null && !V.TryTextFor(V.AsString(a), b, out a)) return null;
