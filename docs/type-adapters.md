@@ -64,7 +64,8 @@ sealed class RendererAdapter : RqlTypeAdapter<Renderer>
 (closed type, then its open generic definition, at each level), then interfaces, then open generic interfaces. Ties go
 by `Priority` (higher first), then registration order. Member configuration runs in the reverse order (least specific
 first), so a `Renderer` adapter refines what the `UnityEngine.Object` adapter configured. `engine.Types.Explain(type)`
-prints the resolved order.
+prints the resolved order. A host that skips work for types no adapter handles asks `TypeInfo.ValueAdapters`: adapters that
+only configure members or describe a type (`HasValueCapabilities` is false), e.g. one for `typeof(object)`, are not in it.
 
 **Safety rules.** Validation runs before any write, and a setter that throws triggers the normal rollback. Virtual
 setters should round-trip their getter (the rollback writes the old value back through the setter; a write-only member has none and is written last). Virtual setters on

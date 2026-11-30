@@ -35,6 +35,7 @@ namespace Rql.Execution
             CopyOnRead = m.CopyOnRead; WriteDenied = m.WriteDenied; CanRead = m.CanRead;
             Stored = m.Stored; InitOnly = m.InitOnly;
             IgnoredBy = m.IgnoredBy; JsonName = m.JsonName; LiteralOnly = m.LiteralOnly; Conversion = m.Conversion;
+            HasHostGetter = m.HasHostGetter;
         }
 
         /// <param name="get">Null: a write-only member (spec §3).</param>
@@ -43,7 +44,7 @@ namespace Rql.Execution
         {
             var m = new MemberAccessor(name, type, declaring, get ?? Unreadable(name), order)
             {
-                Setter = set, CanWrite = set != null, Validate = validate, Description = description, Owning = owning, CanRead = get != null,
+                Setter = set, CanWrite = set != null, Validate = validate, Description = description, Owning = owning, CanRead = get != null, HasHostGetter = get != null,
             };
             return m;
         }
@@ -82,6 +83,7 @@ namespace Rql.Execution
                 Validate = validate == null || own == null ? validate ?? own : (o, v) => validate(o, v) ?? own(o, v),
                 // A failed change reads and restores through the wrapper too.
                 Stored = CanRead && get != null ? null : Stored,
+                HasHostGetter = HasHostGetter || (CanRead && get != null),
             };
         }
 
@@ -97,6 +99,10 @@ namespace Rql.Execution
         internal bool IsGetterPending => _getter.IsPending;
         /// <summary>Reads what is stored, destroyed objects included, so a failed change can put it back; null: the same as <see cref="Getter"/>.</summary>
         internal Func<object, object?>? Stored { get; private set; }
+        /// <summary>For hosts that only look at a value: reads the member without asking whether what it holds is alive (<see cref="Getter"/> asks the host).</summary>
+        public Func<object, object?> StoredGetter => Stored ?? Getter;
+        /// <summary>An adapter reads the member (a virtual member, a wrapped getter): reading it runs the host's code.</summary>
+        public bool HasHostGetter { get; private set; }
         /// <summary>
         /// False for a write-only member (a property with a public setter only, spec §3): it can be set and is never read,
         /// so it is no <see cref="TypeInfo.ImplicitMembers">implicit member</see>.
@@ -309,6 +315,11 @@ namespace Rql.Execution
         /// <summary>Applicable type adapters, most specific first (spec §13).</summary>
         public IReadOnlyList<RqlTypeAdapter> Adapters => AdapterArray;
         internal RqlTypeAdapter[] AdapterArray = Array.Empty<RqlTypeAdapter>();
+        /// <summary>
+        /// Those of <see cref="Adapters"/> that answer for values of the type (<see cref="RqlTypeAdapter.HasValueCapabilities"/>): without any, values
+        /// are shown, written and compared as without adapters, whatever the others say of members and texts.
+        /// </summary>
+        public IReadOnlyList<RqlTypeAdapter> ValueAdapters { get; internal set; } = Array.Empty<RqlTypeAdapter>();
         // Per-capability subsets, so lookups only visit adapters that answer.
         internal RqlTypeAdapter[] EncodeAdapters = Array.Empty<RqlTypeAdapter>();
         internal RqlTypeAdapter[] CoerceAdapters = Array.Empty<RqlTypeAdapter>();
@@ -723,6 +734,7 @@ namespace Rql.Execution
                 FriendlyName = FriendlyNameOf(t),
                 Description = adapters.Select(a => a.Description).FirstOrDefault(d => d != null) ?? t.GetCustomAttribute<RqlDescriptionAttribute>()?.Text,
                 AdapterArray = adapters,
+                ValueAdapters = adapters.Where(a => a.HasValueCapabilities).ToArray(),
                 LiteralSchema = adapters.Select(a => a.LiteralSchema).FirstOrDefault(s => s != null),
                 EncodeAdapters = With(adapters, AdapterCaps.Encode),
                 CoerceAdapters = With(adapters, AdapterCaps.Coerce),

@@ -116,6 +116,13 @@ namespace Rql.Execution
 
         internal AdapterCaps Caps { get; private set; }
 
+        /// <summary>
+        /// Whether the adapter overrides a capability about values (encoding, coercion, equality, ordering, identity, liveness, arithmetic,
+        /// literals), so its code runs when one is shown, written or compared; false for one that only configures members or describes the type.
+        /// Known once the adapter is registered.
+        /// </summary>
+        public bool HasValueCapabilities => Caps != AdapterCaps.None;
+
         internal void DetectCaps()
         {
             var caps = AdapterCaps.None;

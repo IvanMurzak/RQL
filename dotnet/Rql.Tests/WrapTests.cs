@@ -215,5 +215,50 @@ namespace Rql.Tests
             Assert.False(e.TryEvaluateValue("{Names: [\"bad\"]}", typeof(Late), out _, out var error));
             Assert.Contains("cannot be checked", error);
         }
+
+        public class Plain { public int A { get; set; } public int B { get; set; } public object? C { get; set; } }
+        private sealed class AnyMembers : RqlTypeAdapter
+        {
+            public AnyMembers(Type target) : base(target) { }
+            public override string Description => "described";
+            public override void ConfigureMembers(MemberTable m)
+            {
+                if (m.Type == typeof(Plain)) m.Wrap("A", validate: (_, _) => null).Wrap("B", get: _ => 7).Add("D", typeof(int), _ => 8);
+            }
+        }
+        private sealed class AnyAlive : RqlTypeAdapter { public AnyAlive() : base(typeof(Plain)) { } public override bool? IsAlive(object value) => false; }
+        private sealed class AnyId : RqlTypeAdapter<Plain> { protected override string? Id(Plain value) => "1"; }
+        private sealed class AnyTuple : NumericTupleAdapter<Pair> { protected override string Expected => ""; protected override int Width => 1; protected override float Part(Pair v, int i) => v.X; protected override Pair? Make(float[] f) => null; }
+        public struct Pair { public float X; }
+
+        [Fact]
+        public void AdaptersOfMembersDoNotAnswerForValues()
+        {
+            var e = new RqlEngine();
+            e.AddAdapter(new AnyMembers(typeof(object))).AddAdapter(new AnyMembers(typeof(ValueType)));
+            foreach (var t in new[] { typeof(int), typeof(string), typeof(DayOfWeek), typeof(List<int>), typeof(Plain), typeof(Pair) })
+            {
+                Assert.NotEmpty(e.Types.Info(t).Adapters);
+                Assert.Empty(e.Types.Info(t).ValueAdapters);
+            }
+            e.AddAdapter(new AnyAlive()).AddAdapter(new AnyId()).AddAdapter(new AnyTuple());
+            Assert.Equal(2, e.Types.Info(typeof(Plain)).ValueAdapters.Count);
+            Assert.IsType<AnyTuple>(Assert.Single(e.Types.Info(typeof(Pair)).ValueAdapters));
+            Assert.Empty(e.Types.Info(typeof(int)).ValueAdapters);
+        }
+
+        [Fact]
+        public void MembersThatAnAdapterReadsAreKnown()
+        {
+            var e = new RqlEngine();
+            e.AddAdapter(new AnyMembers(typeof(object))).AddAdapter(new AnyAlive());
+            var members = e.Types.Info(typeof(Plain)).Members.ToDictionary(m => m.Name);
+            Assert.Equal(new[] { "B", "D" }, members.Values.Where(m => m.HasHostGetter).Select(m => m.Name).OrderBy(n => n));
+            // Whether it is alive is asked of the host.
+            var dead = new Plain();
+            Assert.Null(members["C"].Getter(new Plain { C = dead }));
+            Assert.Same(dead, members["C"].StoredGetter(new Plain { C = dead }));
+            Assert.Equal(7, members["B"].StoredGetter(dead));
+        }
     }
 }
