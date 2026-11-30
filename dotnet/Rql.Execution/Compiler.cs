@@ -1757,7 +1757,7 @@ namespace Rql.Execution
             if (v == null || V.IsAbsent(v) || v is string) return null;
             var info = x.Types.Info(v.GetType());
             if (info.IsMap) return V.EnumerateMap(v, info);
-            if (info.IsList) return x.Types.LivenessOn ? V.Iterate(v).Select(x.Types.Live) : V.Iterate(v);
+            if (info.IsList) return x.Types.LivenessOn ? V.Iterate(v, info).Select(x.Types.Live) : V.Iterate(v, info);
             return null;
         }
 

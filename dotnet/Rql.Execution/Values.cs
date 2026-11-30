@@ -100,7 +100,7 @@ namespace Rql.Execution
         public static bool TryNumber(object? v, out double d, out bool single)
         {
             single = false;
-            if (v is string) { d = 0; return false; } // the usual other operand, before every numeric type
+            if (v is string || v is bool) { d = 0; return false; } // the usual other operands, before every numeric type
             switch (v)
             {
                 case double x: d = x; return true;
@@ -406,17 +406,19 @@ namespace Rql.Execution
         public static IEnumerable<object?> Enumerate(object v)
         {
             var info = TypeModel.Get(v.GetType());
-            return info.IsMap ? EnumerateMap(v, info) : Iterate(v);
+            return info.IsMap ? EnumerateMap(v, info) : Iterate(v, info);
         }
 
         /// <summary>
         /// Elements of a list value. One-dimensional arrays, <c>List&lt;T&gt;</c> and <c>HashSet&lt;T&gt;</c> are read directly (lists index-based: no
         /// boxed enumerator, no LINQ); anything else may be endless or throw, so it is read through <see cref="Guard"/> (spec §10 "Reading collections").
         /// </summary>
-        public static IEnumerable<object?> Iterate(object list)
+        public static IEnumerable<object?> Iterate(object list) => Iterate(list, TypeModel.Get(list.GetType()));
+
+        /// <param name="info">The list's type in any model.</param>
+        public static IEnumerable<object?> Iterate(object list, TypeInfo info)
         {
             if (list is Array a && !IsPlain(a)) return Rows(a);
-            var info = TypeModel.Get(list.GetType());
             // Reference-type lists are covariantly IEnumerable<object>: no wrapper allocation at all.
             if (info.IsStored) return list as IEnumerable<object?> ?? IterateStored(list);
             return info.InlineLength > 0 ? InlineArrays.Read(list) : Guard(list, ((IEnumerable)list).GetEnumerator);
