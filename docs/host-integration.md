@@ -213,6 +213,7 @@ The recommended tool surface is `rql_query` (read-only), `rql_mutate` (`dry_run`
 agents read:
 
 ```csharp
+engine.Present(returned, method.ReturnType);                          // a tool's value as a result; names its type where that is another one
 AgentFormat.Render(result, OutputFormat.Table);                       // receipts: first 50 rows + count
 AgentFormat.Render(result, OutputFormat.Table, maxReceiptRows: 0);    // every receipt row
 AgentFormat.Render(result, OutputFormat.Table, 50, moreRowsNote: "query the rest by name");   // "" drops the note

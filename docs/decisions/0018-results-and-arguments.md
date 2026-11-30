@@ -50,8 +50,7 @@ identity of a plain object and boolean or character keys were shown and not take
 * An object inside itself, and what a budget cut (`"…"`, `"…+N"`): the reference or marker is no value of the type.
 * Objects that only their host makes (engine objects by a literal, delegates, interfaces without `"$type"`), keys of classes with their own
   `ToString`, elements of sequences that failed.
-* The agent text leaves out the quotes of texts that are not words (ids, dates, versions, a path): inside a literal these must be quoted
-  again. It shows 15 digits of a fraction, so a longer one copied from it is another number by display (§6 "Display numbers").
+* (Until ADR-0021: the agent text left out the quotes of texts that are not words.) It showed 15 digits of a fraction, so a longer one copied from it is another number by display (§6 "Display numbers").
 * Keys that share one text (vectors that differ past their displayed digits): the later ones are counted in `"…": "+N"`.
 
 ## Not done

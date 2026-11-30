@@ -221,7 +221,10 @@ per-group aggregates.
 An object literal behaves as a map when read; on a write it builds a value
 ([§4.5](../spec/semantics.md#45-object-literals)): a map entry by entry, or an object / struct whose named members are
 assigned (members left out keep the type's defaults; `$type` picks a concrete subtype, and a misspelt one is answered
-with the closest names: "no concrete type named 'BoxMsh' derives from Mesh (did you mean 'BoxMesh'?)"). Each type has a **literal
+with the closest names: "no concrete type named 'BoxMsh' derives from Mesh (did you mean 'BoxMesh'?)"). A literal with a `$ref` from a result
+(`{$ref: "Enemy#12"}`) is that object, and so is the text `"Enemy#12(Goblin)"` where an object is expected
+([§7](../spec/semantics.md#7-references-and-identity)). Values given to a host outside of a query, such as tool arguments, may also hold `Enemy#12(Goblin)` without quotes, and in
+.NET `{$type: "Game.Item", …}` (the full name) where any value is taken. Each type has a **literal
 kind**:
 
 - **value**: built from the literal (plain data, and value-like assets the host marks, such as Godot resources); in .NET a

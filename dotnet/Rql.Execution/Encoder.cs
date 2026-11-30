@@ -228,14 +228,14 @@ namespace Rql.Execution
         /// The elements of a list as items, up to the byte budget. The total is the list's own count or, for a sequence without
         /// one, counted within the budgets; when it cannot be (endless, too slow, it throws) the result has none and is truncated.
         /// </summary>
-        public QueryResult Sequence(object list)
+        public QueryResult Sequence(object list, Type? declared = null)
         {
             var r = new QueryResult { Ok = true, Kind = ResultKind.Items, Items = new List<JsonNode?>() };
             _x.BeginOutput();
             long bytes = 0, read = 0;
             bool cut = false;
             int? known = V.KnownCount(list);
-            var element = IsResult ? _x.Types.Info(list.GetType()).ElementType ?? typeof(object) : null;
+            var element = ElementOf(_x.Types.Info(list.GetType()), declared);
             // A stored list is copied, so a getter that changes it while it is encoded does not matter.
             var elements = TypeModel.Get(list.GetType()).IsStored ? V.Iterate(list).ToList() : V.Iterate(list);
             try
@@ -421,7 +421,8 @@ namespace Rql.Execution
                     {
                         Charge(2);
                         var arr = new JsonArray();
-                        var rest = Read(v, V.Iterate(v), el => { arr.Add(Encode(el, depth + 1, info.ElementType ?? typeof(object))); return true; }, out var failed);
+                        var element = ElementOf(info, declared);
+                        var rest = Read(v, V.Iterate(v), el => { arr.Add(Encode(el, depth + 1, element)); return true; }, out var failed);
                         if (failed != null)
                         {
                             var error = Encode(new RqlError(failed.Code, failed.Message), depth + 1);
@@ -440,13 +441,14 @@ namespace Rql.Execution
                     {
                         Charge(2);
                         var obj = new JsonObject();
+                        var element = ElementOf(info, declared);
                         var rest = Read(v, V.EnumerateMap(v, info), e =>
                         {
                             var me = (MapEntry)e!;
                             var key = KeyText(me.Key);
                             if (obj.ContainsKey(key)) return false;
                             Charge(key.Length + 3);
-                            obj[key] = Encode(me.Value, depth + 1, info.ElementType ?? typeof(object));
+                            obj[key] = Encode(me.Value, depth + 1, element);
                             return true;
                         }, out var failed);
                         if (failed != null)
@@ -601,7 +603,7 @@ namespace Rql.Execution
                     }
                     if ((mi.IsList || mi.IsMap) && depth < Levels)
                     {
-                        var part = Encode(mv, depth + 1);
+                        var part = Encode(mv, depth + 1, m.Type);
                         if (depth >= TightExpand && part != null && !(part is JsonValue))
                             _cuts[part] = () => JsonValue.Create(TypeModel.FriendlyName(mv.GetType()) + "[" + (V.KnownCount(mv)?.ToString(CultureInfo.InvariantCulture) ?? "?") + "]");
                         obj[m.Name] = part;
@@ -623,13 +625,25 @@ namespace Rql.Execution
         private void AddType(JsonObject obj, TypeInfo info, Type? declared)
         {
             if (!IsResult || _forKeys || declared == null || declared == info.Type || Nullable.GetUnderlyingType(declared) == info.Type || info.HasHostIdentity) return;
+            _typeNames ??= new Dictionary<(Type, Type), string?>();
             if (!_typeNames.TryGetValue((info.Type, declared), out var name)) _typeNames[(info.Type, declared)] = name = Coerce.NameIn(_x.Kernel, info.Type, declared);
-            if (name == null || info.Find("$type") != null) return;
+            if (name == null) return;
             obj["$type"] = Charged(JsonValue.Create(name));
             Charge(8);
         }
 
-        private readonly Dictionary<(Type, Type), string?> _typeNames = new Dictionary<(Type, Type), string?>();
+        private Dictionary<(Type, Type), string?>? _typeNames;
+
+        /// <summary>
+        /// What the place of a list or map says of its elements or values: a list of a base type may hold a list of another one, and where any
+        /// value is taken nothing is said of them.
+        /// </summary>
+        private Type? ElementOf(TypeInfo list, Type? declared)
+        {
+            if (!IsResult) return null;
+            if (declared == null || declared == list.Type) return list.ElementType ?? typeof(object);
+            return _x.Types.Info(Nullable.GetUnderlyingType(declared) ?? declared) is { } place && (place.IsList || place.IsMap) ? place.ElementType ?? typeof(object) : typeof(object);
+        }
 
         /// <summary>Whether <paramref name="literal"/> is what a result shows of a member (spec §8): the same parts as far as it names them.</summary>
         public bool Shows(MemberAccessor m, object? value, object? literal)
@@ -664,18 +678,24 @@ namespace Rql.Execution
             {
                 // The same object, however much of it is shown.
                 if (s["$ref"] is JsonValue a && g["$ref"] is JsonValue b) return a.ToString() == ReferenceOf(b.ToString());
-                return g.All(kv => kv.Key == "$type" || (s.TryGetPropertyValue(kv.Key, out var part) && Same(part, kv.Value)));
+                return s.Count == g.Count && g.All(kv => s.TryGetPropertyValue(kv.Key, out var part) && Same(part, kv.Value));
             }
             if (shown is JsonArray x && given is JsonArray y) return x.Count == y.Count && x.Zip(y, (p, q) => Same(p, q)).All(same => same);
             if (shown is JsonValue v && given is JsonValue w)
             {
+                // Whole numbers by every digit; fractions as they are written.
                 if (v.GetValueKind() == JsonValueKind.Number && w.GetValueKind() == JsonValueKind.Number)
-                    return v.ToJsonString() == w.ToJsonString() || (double.TryParse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
-                        && double.TryParse(w.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var e) && d == e);
+                {
+                    string one = v.ToJsonString(), other = w.ToJsonString();
+                    return one == other || ((one.IndexOfAny(Fraction) >= 0 || other.IndexOfAny(Fraction) >= 0) && double.TryParse(one, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
+                        && double.TryParse(other, NumberStyles.Float, CultureInfo.InvariantCulture, out var e) && d == e);
+                }
                 return v.GetValueKind() == w.GetValueKind() && v.ToString() == w.ToString();
             }
             return false;
         }
+
+        private static readonly char[] Fraction = { '.', 'e', 'E' };
 
         private static string ReferenceOf(string text) => Parsing.ReferenceText.TryParse(text, out var reference, out _) ? reference : text;
 

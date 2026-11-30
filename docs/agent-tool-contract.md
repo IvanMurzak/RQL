@@ -14,7 +14,8 @@ recommended for MCP integrations.
 * **table** (default for agents): optional diagnostic lines (`error|warning <code>: <message> — hint: <hint>`),
   a header line (`N results`, `N of M (truncated; …)` or, for a sequence too long or endless to count, `N of an unknown total (truncated)`, `DRY RUN — nothing changed;` for dry runs),
   then `col|col|…` and one row per line. Objects render as `Type#id(Name)`, structs/maps as
-  `{k:v,…}`, lists as `[a,b]`, strings unquoted unless ambiguous (quoted strings escape only `"`, `\` and control
+  `{k:v,…}`, lists as `[a,b]`. A string on its own is unquoted unless it would break the row; inside `{…}` / `[…]` it is quoted unless it reads back as that word, so a
+  copied value is that value, and what was left out (`…+N`, `"abc d"…+N`) is no value (spec §6 "Agent text") (quoted strings escape only `"`, `\` and control
   characters; other Unicode, emoji included, stays raw). Fractional numbers show 15 significant digits where those are
   the number, else all it has (display numbers, spec §6), so a copied number is that number.
   A value longer than 32 768 bytes is shortened (`…+N`), with a warning that says where and how to read the rest.

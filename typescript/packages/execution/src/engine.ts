@@ -604,13 +604,13 @@ export class RqlEngine {
     return reachableTypes(this.types, roots).map((t) => typeDescriptor(this.types, t, this.mutations.enabled));
   }
 
-  /** Resolves a reference; tolerates copied display forms such as "Enemy#12(Goblin_0012)". */
-  resolveRef(reference: string, x?: Exec): RefResolution {
+  /** Resolves a reference; tolerates copied display forms such as "Enemy#12(Goblin_0012)" unless only its whole id counts. */
+  resolveRef(reference: string, x?: Exec, tolerant = true): RefResolution {
     // Ids may contain spaces / parentheses (asset paths): the exact text wins; copied display forms such as
     // "Enemy#12(Goblin_0012)" or "Enemy#12 Goblin" resolve through their trimmed prefix.
     const exact = reference.trim();
     const cut = exact.search(/[ (\t]/);
-    const forms = cut > 0 ? [exact, exact.slice(0, cut)] : [exact];
+    const forms = cut > 0 && tolerant ? [exact, exact.slice(0, cut)] : [exact];
     const parsed = forms.map(parseRef);
     const first = parsed[0];
     if (first === undefined) {

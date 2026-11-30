@@ -295,8 +295,9 @@ private:
     mutable size_t subtypes_registered_ = 0;
     std::vector<const TypeDescriptor*> subtypes_named(const TypeDescriptor* target, const std::string& name) const;
     /// The names subtypes_named accepts for `target`: what a misspelt "$type" is compared with (spec §4.5, §10).
-    bool knows_object_type(const std::string& name) const;
     std::vector<std::string> subtype_names(const TypeDescriptor* target) const;
+    /// Whether an object type registered under this name is such a type.
+    bool any_object_type(const std::string& name, const std::function<bool(const TypeDescriptor&)>& of) const;
     /// The per-target index of subtypes_named; the caller holds subtypes_mutex_.
     const std::unordered_map<std::string, std::vector<const TypeDescriptor*>>& subtype_index_locked(const TypeDescriptor* target) const;
     /// Some adapter, or a type exclusion that actually removes a member of a registered type: only then
@@ -324,6 +325,7 @@ private:
     /// "#id" part of a stable reference: adapter stable_id first, then the id member; nullopt = none.
     std::optional<std::string> stable_id_of(const Value& object, detail::Exec* x);
     Value resolve_ref(const std::string& reference, std::string& error, detail::Exec* x);
+    Value resolve_exact_ref(const std::string& reference, std::string& error, detail::Exec* x);
     /// `fallback`: the trimmed display form, tried when the exact text does not resolve (stable refs of the
     /// same type are matched in ONE source-search pass, exact id preferred).
     Value resolve_ref_core(const std::string& reference, std::string& error, detail::Exec* x, const std::string* fallback);

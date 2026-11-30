@@ -235,9 +235,9 @@ std::vector<std::string> Engine::subtype_names(const TypeDescriptor* target) con
     return names;
 }
 
-bool Engine::knows_object_type(const std::string& name) const {
+bool Engine::any_object_type(const std::string& name, const std::function<bool(const TypeDescriptor&)>& of) const {
     const std::vector<const TypeDescriptor*> registered = types_->registered();
-    return std::any_of(registered.begin(), registered.end(), [&](const TypeDescriptor* t) { return t->kind == TypeKind::Object && t->name == name; });
+    return std::any_of(registered.begin(), registered.end(), [&](const TypeDescriptor* t) { return t->kind == TypeKind::Object && t->name == name && of(*t); });
 }
 
 size_t Engine::retained_literal_objects() noexcept {
@@ -316,7 +316,8 @@ std::vector<const TypeDescriptor*> Exec::subtypes_named(const TypeDescriptor* ta
     return engine.subtypes_named(target, name);
 }
 std::vector<std::string> Exec::subtype_names(const TypeDescriptor* target) { return engine.subtype_names(target); }
-bool Exec::knows_object_type(const std::string& name) const { return engine.knows_object_type(name); }
+bool Exec::any_object_type(const std::string& name, const std::function<bool(const TypeDescriptor&)>& of) const { return engine.any_object_type(name, of); }
+Value Exec::resolve_exact_ref(const std::string& reference, std::string& error) { return engine.resolve_exact_ref(reference, error, this); }
 Exec::~Exec() {
     // Literal-built objects of a non-dry-run query may now be linked from the graph or host state
     // (also after a failed rollback): the engine retains them (spec §4.5 ownership).
@@ -557,6 +558,8 @@ Value Engine::resolve_ref(const std::string& reference_in, std::string& error, d
     const std::string trimmed = reference.substr(0, cut);
     return resolve_ref_core(reference, error, x, &trimmed);
 }
+
+Value Engine::resolve_exact_ref(const std::string& reference, std::string& error, detail::Exec* x) { return resolve_ref_core(reference, error, x, nullptr); }
 
 namespace {
 bool split_ref(const std::string& reference, std::string& type, std::string& id, char& kind) {

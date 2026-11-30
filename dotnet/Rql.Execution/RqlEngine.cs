@@ -676,6 +676,12 @@ namespace Rql.Execution
         }
 
         /// <summary>
+        /// Host API: whether a text, given where <paramref name="target"/> is expected, is a reference as results show it (spec §7 "References as
+        /// text") and so never another text, such as a name: it has an object's name in parentheses, or a type of the host's objects is called so.
+        /// </summary>
+        public bool IsReference(string text, Type target) => Coerce.IsReference(new RqlKernel(Types, Mutations), text, target);
+
+        /// <summary>
         /// Host API: as <see cref="TryEvaluateValue"/> for a value that needs no evaluation, coerced as it is; a
         /// <see cref="System.Text.Json.JsonElement"/> reaches a type's converter, or a JSON value, with every digit it has.
         /// </summary>
@@ -761,7 +767,7 @@ namespace Rql.Execution
             }
             if (value == null || info!.Kind == TypeKind.Scalar || info.Kind == TypeKind.Enum)
                 return enc.Scalar(value);
-            var r = info.Kind == TypeKind.List ? enc.Sequence(value) : enc.Items(new List<object?> { value }, declared);
+            var r = info.Kind == TypeKind.List ? enc.Sequence(value, declared) : enc.Items(new List<object?> { value }, declared);
             r.CellErrors.AddRange(x.CellErrors);
             return r;
         }
@@ -925,11 +931,16 @@ namespace Rql.Execution
                 : $"the object may be gone or its $ref stale; re-query it ({find}) to get a fresh $ref";
         }
 
-        internal object? ResolveRef(string reference, out string? error, Exec? x = null)
+        internal object? ResolveRef(string reference, out string? error, Exec? x = null) => ResolveRef(reference, out error, x, tolerant: true);
+
+        /// <summary>As <see cref="ResolveRef(string, out string, Exec)"/> of nothing but the whole id (spec §7 "References as text").</summary>
+        internal object? ResolveExactRef(string reference, out string? error, Exec x) => ResolveRef(reference, out error, x, tolerant: false);
+
+        private object? ResolveRef(string reference, out string? error, Exec? x, bool tolerant)
         {
             error = null;
             reference = reference.Trim();
-            int i = reference.IndexOfAny(new[] { '#', '@' });
+            int i = reference.IndexOfAny(Parsing.ReferenceText.Marks);
             if (i <= 0 || i == reference.Length - 1)
             {
                 error = $"malformed reference '{reference}' (expected Type#id or Type@handle)";
@@ -940,7 +951,7 @@ namespace Rql.Execution
             // Ids may contain spaces / parentheses (asset paths), so the exact id is preferred; copied display forms such as
             // "Enemy#12(Goblin_0012)" or "Enemy#12 Goblin" still resolve through the id up to the first space / "(".
             int cut = id.IndexOfAny(new[] { ' ', '(', '\t' });
-            string? display = cut > 0 ? id.Substring(0, cut) : null;
+            string? display = cut > 0 && tolerant ? id.Substring(0, cut) : null;
             object? found = null;
             if (reference[i] == '@')
             {
@@ -980,7 +991,7 @@ namespace Rql.Execution
         /// </summary>
         private object? SearchSources(string type, string id, string? display, Exec? x)
         {
-            var key = type + "#" + id;
+            var key = type + "#" + id + (display == null ? "" : "\n" + display);
             if (x != null && x.RefCache.TryGetValue(key, out var cached)) return cached;
             var found = SearchSourcesCore(type, id, display, x);
             if (x != null) x.RefCache[key] = found;

@@ -1115,7 +1115,7 @@ export interface CoerceRules {
   /** A destroyed object as null (spec §13), so one a host's function hands over arrives as it reads. */
   live?: (v: unknown) => unknown;
   /** What a reference names, and whether some type is called so (spec §7 "References as text"). */
-  refs?: { resolve: (reference: string) => RefResolution; knows: (type: string) => boolean; of: (o: object) => string };
+  refs?: { resolve: (reference: string) => RefResolution; knows: (type: string, target: TypeRef) => boolean; of: (o: object) => string };
   /**
    * Set while overloads are tried without the conversions added later (numbers as enum values without an entry), so a call that
    * resolved before resolves the same way; `skipped` then says that a value needed one (spec §8).
@@ -1138,8 +1138,15 @@ export function hostRules(x: Exec): CoerceRules {
     kinds: new Map(),
     live: x.liveness ? (v) => x.live(v) : undefined,
     refs: {
-      resolve: (reference) => x.engine.resolveRef(reference, x),
-      knows: (type) => x.types.registeredTypes.some((c) => x.types.infoForCtor(c)?.kind !== 'struct' && (c.name === type || x.types.infoForCtor(c)?.shortName === type)),
+      resolve: (reference) => x.engine.resolveRef(reference, x, false),
+      knows: (type, target) =>
+        x.types.registeredTypes.some((c) => {
+          const ti = x.types.infoForCtor(c);
+          if (ti?.kind === 'struct' || (c.name !== type && ti?.shortName !== type)) return false;
+          const set = x.types.adapterSetFor(c);
+          const of = typeof target === 'object' && !(target instanceof EnumType) && target.kind === 'class' ? target.ctor : undefined;
+          return set.stableId.length + set.isAlive.length > 0 || (of !== undefined && (c === of || c.prototype instanceof of));
+        }),
       of: (o) => x.engine.refOf(o),
     },
   };
@@ -1282,20 +1289,43 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
   }
 }
 
-/** A reference (an id may hold anything), and one with the object's name as results show it. */
+/** A reference (an id may hold anything), and one with the object's name in parentheses as results show it. */
 const REFERENCE = /^([A-Za-z_][\p{L}\p{N}_.]*(?:<[^#@]*>)?)(?:#|@(?=[0-9]))./u;
-const NAMED = /^[A-Za-z_][A-Za-z0-9_.]*(?:#[^\s(){}[\],;|"'`…]+|@[0-9]+)\([^]*\)$/;
+const NAMED = /^([A-Za-z_][A-Za-z0-9_.]*(?:#[^\s(){}[\],;|"'`…]+|@[0-9]+))\(/;
+
+/** The forms of a reference that a text may be: itself, and the one before the name it ends with; nothing else is left out. */
+function referenceForms(text: string): { forms: string[]; named: boolean } {
+  const m = NAMED.exec(text);
+  if (m !== null && nameEnd(text, m[0].length) === text.length) return { forms: [text, m[1]!], named: true };
+  if (!text.endsWith(')')) return { forms: [text], named: false };
+  let depth = 0;
+  let i = text.length;
+  while (--i >= 0) {
+    if (text[i] === ')') depth++;
+    else if (text[i] === '(' && --depth === 0) break;
+  }
+  return { forms: i > text.search(/[#@]/) + 1 && !/\s/.test(text[i - 1]!) ? [text, text.slice(0, i)] : [text], named: false };
+}
+
+/** Where a name in parentheses ends: a quoted one, else at the one that closes the first and is followed by what may follow a value. */
+function nameEnd(text: string, from: number): number {
+  const quoted = /^"(?:[^"\\]|\\[^])*"\)/.exec(text.slice(from));
+  if (quoted !== null || text[from] === '"') return quoted === null ? -1 : from + quoted[0].length;
+  for (let depth = 0, i = from; i < text.length && text[i] !== '\n'; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')' && depth > 0) depth--;
+    else if (text[i] === ')' && /^\s*(?:$|[,}\])])/.test(text.slice(i + 1))) return i + 1;
+  }
+  return -1;
+}
 
 /**
  * An object by what results show of it (spec §7 "References as text"): its `$ref` as text, with its name or not, or a literal with that
  * `$ref`. undefined: the value is another one.
  */
 function referenced(model: TypeModel, v: unknown, t: TypeRef, rules: CoerceRules): Coerced | undefined {
-  if (rules.refs === undefined || (typeof v !== 'string' && !(v instanceof ObjectValue))) return undefined;
   const literal = v instanceof ObjectValue ? v : undefined;
-  const text = literal !== undefined ? literal.get('$ref') : v;
-  const m = typeof text === 'string' ? REFERENCE.exec(text.trim()) : null;
-  if (m === null || typeof text !== 'string') return undefined;
+  if (rules.refs === undefined || (literal === undefined && typeof v !== 'string')) return undefined;
   if (t === 'any') {
     if (literal === undefined) return undefined;
   } else {
@@ -1305,8 +1335,20 @@ function referenced(model: TypeModel, v: unknown, t: TypeRef, rules: CoerceRules
     if (ti?.kind === 'struct') return undefined;
     if (literal !== undefined ? ti?.find('$ref') !== undefined : ti?.idMember === undefined && set.stableId.length + set.isAlive.length + set.coerce.length === 0) return undefined;
   }
-  const res = rules.refs.resolve(text);
-  if (!res.ok) return literal === undefined && !NAMED.test(text.trim()) && !rules.refs.knows(m[1]!) ? undefined : { ok: false, why: res.error };
+  const given = literal !== undefined ? literal.get('$ref') : v;
+  if (typeof given !== 'string') return undefined;
+  const text = given.trim();
+  const m = REFERENCE.exec(text);
+  if (m === null) return undefined;
+  const { forms, named } = referenceForms(text);
+  let res: RefResolution = { ok: false, error: '' };
+  try {
+    for (const form of forms) if ((res = rules.refs.resolve(form)).ok) break;
+  } catch (e) {
+    if (e instanceof RqlError) throw e;
+    return { ok: false, why: `reading the reference failed: ${errorMessage(e)}` };
+  }
+  if (!res.ok) return literal === undefined && !named && !rules.refs.knows(m[1]!, t) ? undefined : { ok: false, why: res.error };
   const found: object = res.value;
   if (t !== 'any' && typeof t === 'object' && !(t instanceof EnumType) && t.kind === 'class' && model.adapterSetFor(t.ctor).coerce.length === 0) {
     const ti = model.infoForCtor(t.ctor);

@@ -297,7 +297,7 @@ Assert.Equal("budget-exceeded", InTime(() => Assert.Throws<RqlException>(() => e
             var shown = InTime(() => Engine(null).Present(Growing.All));
             Assert.Equal((2, 2L), (shown.Items!.Count, shown.Total));
             Growing.All = new List<Growing> { new Growing(), new Growing() };
-            Assert.Equal($"{{\"V\":[{{\"Seen\":1}},{Failed}]}}", InTime(() => Json(Engine(null).Present(new Box { V = Growing.All }, 5).Items![0])));
+            Assert.Equal($"{{\"V\":[{{\"Seen\":1}},{Failed}]}}", InTime(() => Data(Engine(null).Present(new Box { V = Growing.All }, 5).Items![0])));
         }
 
         public class OneShot : IEnumerable<int>

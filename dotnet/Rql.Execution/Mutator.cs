@@ -1017,113 +1017,249 @@ namespace Rql.Execution
         {
             if (!Nameable(kernel, type) || !declared.IsAssignableFrom(type)) return null;
             var model = kernel.Types;
-            if (declared == typeof(object)) return type.IsGenericType ? null : type.FullName;
+            if (model.Info(type).Find("$type") != null) return null;
+            if (declared == typeof(object)) return type.FullName is string full && NamedType(kernel, full) == type ? full : null;
             if (type.IsConstructedGenericType) return model.FriendlyNameOf(type);
             var name = TypeModel.ShortName(type);
-            return SubtypesOf(declared).Named(name).Count(t => !model.IsExcludedType(t)) == 1 ? name : type.FullName;
+            return SubtypesOf(declared).Named(name).Count(t => !model.IsExcludedType(t)) == 1
+                && (!(model.Info(declared).Discriminators?.Find(name) is Type author) || author == type) ? name : type.FullName;
         }
 
-        private static bool Nameable(RqlKernel kernel, Type type) => type.IsVisible && !type.IsAbstract && !type.ContainsGenericParameters
-            && !RuntimeLibrary(type) && !typeof(IDisposable).IsAssignableFrom(type) && !kernel.Types.IsExcludedType(type) && kernel.KindOf(type) != LiteralKind.Engine;
+        private static bool Nameable(RqlKernel kernel, Type type) => type.IsVisible && !type.IsAbstract && !type.ContainsGenericParameters && !type.IsPointer && !type.IsByRef
+            && type.Assembly != typeof(Construction).Assembly && !Construction.IsOfRuntime(type) && !Construction.IsResource(type) && !kernel.Types.IsExcludedType(type) && kernel.KindOf(type) != LiteralKind.Engine;
 
-        // Types of these are no data of a game or a tool, and some do things when their members are assigned.
-        private static bool RuntimeLibrary(Type type)
-        {
-            if (type.Assembly == typeof(object).Assembly) return true;
-            var name = type.Assembly.GetName().Name ?? "";
-            return name == "System" || name == "mscorlib" || name == "netstandard" || name.StartsWith("System.", StringComparison.Ordinal) || name.StartsWith("Microsoft.", StringComparison.Ordinal);
-        }
+        // By full name: looked up once per name while the same assemblies are loaded. Only their own types, in the order they were loaded.
+        private static readonly object FullNamesGate = new object();
+        private static Dictionary<string, TypeRef[]> _fullNames = new Dictionary<string, TypeRef[]>(StringComparer.Ordinal);
+        private static int _fullNamesOf;
 
-        /// <summary>The type an object literal for a place of any type names, by its full name; null: it is a map.</summary>
-        private static Type? NamedType(RqlKernel kernel, ObjectValue literal)
+        private static TypeRef[] FullNamed(string name)
         {
-            if (!literal.TryGetValue("$type", out var given) || !(given is string name) || name.Length == 0) return null;
-            Type? found = null;
+            int loaded = LoadedAssemblies();
+            lock (FullNamesGate)
+            {
+                if (_fullNamesOf != loaded || _fullNames.Count >= 1024) (_fullNamesOf, _fullNames) = (loaded, new Dictionary<string, TypeRef[]>(StringComparer.Ordinal));
+                if (_fullNames.TryGetValue(name, out var known)) return known;
+            }
+            var found = new List<TypeRef>();
             foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
             {
                 Type? t;
                 try { t = assembly.GetType(name, throwOnError: false); }
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { continue; } // no name of a type
-                if (t == null || !Nameable(kernel, t)) continue;
-                // A plugin loaded again: the last copy, and none of a context that can be unloaded where there is another.
-                if (found == null || !Collectible.IsForeign(t) || Collectible.IsForeign(found)) found = t;
+                if (t != null) found.Add(new TypeRef(t));
             }
+            var types = found.ToArray();
+            lock (FullNamesGate) if (_fullNamesOf == loaded) _fullNames[name] = types;
+            return types;
+        }
+
+        private static readonly char[] NoTypeName = { '[', ']', ',', '*', '&', '`' };
+
+        /// <summary>The type an object literal for a place of any value names; null: the literal is a map.</summary>
+        private static Type? NamedType(RqlKernel kernel, string name)
+        {
+            if (name.Length == 0 || name.Length > 500 || name.IndexOfAny(NoTypeName) >= 0) return null; // nothing that loads an assembly
+            Type? found = null;
+            foreach (var reference in FullNamed(name))
+                // A plugin loaded again: the last copy, and none of a context that can be unloaded where there is another.
+                if (reference.Type is Type t && Nameable(kernel, t) && (found == null || !Collectible.IsForeign(t) || Collectible.IsForeign(found))) found = t;
             return found != null && kernel.Types.Info(found) is { } info && (info.IsObject || info.IsStruct) ? found : null;
+        }
+
+        /// <summary>
+        /// A literal where any value is taken: the maps and lists in it stay what they are, except that those which are references or name a
+        /// type become that, and nothing in it may have failed. <paramref name="build"/> false: only references.
+        /// </summary>
+        private static bool TryAny(RqlKernel kernel, object? v, Type target, bool probe, bool build, object? outer, out object? result, out string why, out int depth)
+        {
+            result = v;
+            why = "";
+            depth = 0;
+            if (v is Missing || v is Unknown || v is RqlError)
+            {
+                why = "value is " + V.Describe(v);
+                return false;
+            }
+            if (!(v is ObjectValue) && !(v is List<object?>)) return true;
+            return Any(kernel, v, target == typeof(object) ? null : target, probe, build, outer, new HashSet<object>(RefEq.Instance), ref result, ref why, ref depth);
+        }
+
+        // {$ref:Enemy#12} without quotes is how an object is shown: a map's own text has them, or it is no map.
+        private static bool NotItsRef(RqlKernel kernel, ObjectValue literal, Type map, out string why)
+        {
+            why = "";
+            if (!literal.TryGetValue("$ref", out var given) || given == null || given is string || given is RqlError || !kernel.Types.Info(given.GetType()).IsObject) return false;
+            why = $"{{$ref: …}} is an object, not {TypeModel.FriendlyName(map)} (a map's own $ref is a text, in quotes)";
+            return true;
+        }
+
+        private static bool Any(RqlKernel kernel, object v, Type? map, bool probe, bool build, object? outer, HashSet<object> open, ref object? result, ref string why, ref int depth)
+        {
+            result = v;
+            if (open.Count > RqlParser.MaxNesting || !open.Add(v)) return true; // a list of the host's that holds itself
+            try
+            {
+                if (v is ObjectValue literal)
+                {
+                    if (map != null && NotItsRef(kernel, literal, map, out why)) return false;
+                    object found = v;
+                    switch (map != null ? false : Referenced(kernel, literal, typeof(object), null, out found, out why))
+                    {
+                        case null: return false;
+                        case true: result = found; return true;
+                    }
+                    if (build && map == null && literal.TryGetValue("$type", out var named) && named is string name && NamedType(kernel, name) is Type type)
+                        return TryConstruct(kernel, literal, type, probe, outer, out result, out why, out depth);
+                    ObjectValue? copy = null;
+                    foreach (var kv in literal)
+                    {
+                        if (!Part(kv.Value, out var part, ref why, ref depth)) { why = $"'{kv.Key}': {why}"; return false; }
+                        if (ReferenceEquals(part, kv.Value)) continue;
+                        if (copy == null)
+                        {
+                            copy = new ObjectValue();
+                            foreach (var all in literal) copy[all.Key] = all.Value;
+                        }
+                        copy[kv.Key] = part;
+                    }
+                    result = copy ?? v;
+                    return true;
+                }
+                var list = (List<object?>)v;
+                List<object?>? changed = null;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (!Part(list[i], out var part, ref why, ref depth)) { why = $"[{i}]: {why}"; return false; }
+                    if (ReferenceEquals(part, list[i])) continue;
+                    changed ??= new List<object?>(list);
+                    changed[i] = part;
+                }
+                result = changed ?? v;
+                return true;
+            }
+            finally { open.Remove(v); }
+
+            bool Part(object? value, out object? part, ref string reason, ref int at)
+            {
+                part = value;
+                if (value is Missing || value is Unknown || value is RqlError) { reason = "value is " + V.Describe(value); at = 1; return false; }
+                if (!(value is ObjectValue) && !(value is List<object?>)) return true;
+                if (Any(kernel, value, null, probe, build, outer, open, ref part, ref reason, ref at)) return true;
+                at++;
+                return false;
+            }
         }
 
         // ------------------------------------------------------------ references (spec §7 "References as text")
 
         /// <summary>
         /// An object by what results show of it: its <c>$ref</c> as text, with its name or not, or a literal with that <c>$ref</c>. True: the value
-        /// is now that object; false: it is another value; null: it is a reference that names no object of use (<paramref name="why"/>).
+        /// is that object; false: it is another value; null: it is a reference that names no object of use (<paramref name="why"/>).
         /// </summary>
-        private static bool? Referenced(RqlKernel kernel, object v, Type target, out object found, out string why)
+        private static bool? Referenced(RqlKernel kernel, object v, Type target, JsonConversion? conversion, out object found, out string why)
         {
             why = "";
             found = v;
-            if (!(Exec.Running is Exec x) || !ReferenceEquals(x.Types, kernel.Types)) return false;
             var literal = v as ObjectValue;
-            if (literal == null && !(v is string { Length: > 2 } typed && typed.IndexOfAny(RefMarks) > 0)) return false;
             object? given = v;
-            if (literal != null && !literal.TryGetValue("$ref", out given)) return false;
+            if (literal != null) { if (!literal.TryGetValue("$ref", out given)) return false; }
+            else if (!(v is string { Length: > 2 } typed) || (typed.IndexOfAny(RefMarks) < 0 && typed.IndexOf("ref", StringComparison.Ordinal) < 0)) return false;
+            if (!(Exec.Running is Exec x) || !ReferenceEquals(x.Types, kernel.Types)) return false;
             var info = kernel.Types.Info(target);
             bool any = target == typeof(object);
-            if (any ? literal == null : !info.IsObject || info.IsReflection || info.IsContent || (info.ReadConversion != null && info.CoerceAdapters.Length == 0)) return false;
-            if (literal != null ? info.FindKey("$ref") != null : !(info.HasHostIdentity || info.IdMember != null || info.CoerceAdapters.Length > 0)) return false;
-            if (given is string text)
+            if (any ? literal == null : !info.IsObject || info.IsReflection || info.IsContent) return false;
+            // Its own code reads what it wrote (spec §13), except of the host's objects.
+            bool adapted = info.CoerceAdapters.Length > 0;
+            if (!any && ((conversion != null && info.IdentityAdapters.Length == 0) || (info.ReadConversion != null && !adapted && kernel.KindOf(target) != LiteralKind.Engine))) return false;
+            if (literal != null ? info.FindKey("$ref") != null : !(info.HasHostIdentity || info.IdMember != null || adapted)) return false;
+            try
             {
-                if (!(Parsing.ReferenceText.TypeOf(text) is string type)) return false;
-                if (x.Engine.ResolveRef(text, out var error, x) is object resolved) found = resolved;
-                else
+                if (given is string text)
                 {
-                    // "Enemy#2" may be a name as well, where no type is named so.
-                    if (literal == null && !(Parsing.ReferenceText.TryParse(text, out _, out bool named) && named) && !KnownType(kernel, type, target)) return false;
-                    why = error ?? $"reference '{text}' does not resolve to a live object";
+                    if (!(Parsing.ReferenceText.TypeOf(text) is string type))
+                    {
+                        if (literal != null && !any && (info.HasHostIdentity || adapted)) why = $"malformed reference '{text}' (expected Type#id or Type@handle)";
+                        else if (literal == null && Written.IsMatch(text)) why = "a reference is written without quotes, not as text";
+                        return why.Length > 0 ? (bool?)null : false;
+                    }
+                    bool named = Parsing.ReferenceText.TryParse(text, out _, out bool hasName) && hasName;
+                    // "Enemy#2" may be a name as well, where no type is named so: never worth a walk of the sources.
+                    bool sure = literal != null || named;
+                    if (!sure && x.Engine.ResolveStableRef == null && text.IndexOf('#') >= 0 && !KnownType(kernel, type, target)) return false;
+                    object? resolved = null;
+                    string? error = null;
+                    foreach (var form in Parsing.ReferenceText.Forms(text))
+                        if ((resolved = x.Engine.ResolveExactRef(form, out error, x)) != null) break;
+                    if (resolved == null)
+                    {
+                        if (!sure && !KnownType(kernel, type, target)) return false;
+                        why = error ?? $"reference '{text}' does not resolve to a live object";
+                        return null;
+                    }
+                    found = resolved;
+                }
+                // As written without quotes, {$ref: Enemy#12}.
+                else if (literal != null && given != null && kernel.Types.Info(given.GetType()).IsObject) found = given;
+                else return false;
+                if (!any && !target.IsInstanceOfType(found) && !adapted)
+                {
+                    why = $"{x.Engine.RefOf(found)} is no {info.ShortName}";
                     return null;
                 }
+                if (literal != null && Contradicts(kernel, x, literal, found) is string other)
+                {
+                    why = other;
+                    return null;
+                }
+                return true;
             }
-            // As results write it without quotes, {$ref:Enemy#12}.
-            else if (literal != null && given != null && kernel.Types.Info(given.GetType()).IsObject) found = given;
-            else return false;
-            if (!any && !target.IsInstanceOfType(found) && info.CoerceAdapters.Length == 0)
-            {
-                why = $"{x.Engine.RefOf(found)} is no {info.ShortName}";
-                return null;
-            }
-            if (literal != null && Contradicts(kernel, x, literal, found) is string other)
-            {
-                why = other;
-                return null;
-            }
-            return true;
+            catch (RqlException ex) { why = ex.Message; return null; }
+            catch (Exception ex) when (V.Host(ex)) { why = $"reading the reference failed: {ex.Message}"; return null; } // the host's lookup or a source
         }
+
+        // ref("…") or {$ref: …} that was quoted once more.
+        private static readonly System.Text.RegularExpressions.Regex Written =
+            new System.Text.RegularExpressions.Regex(@"^\s*(ref\s*\(\s*[""'].*\)|\{\s*[""']?\$ref[""']?\s*:.*\})\s*$", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
 
         // The other keys beside a "$ref" are what the result showed of the object: one that says something else is no reference to it.
         private static string? Contradicts(RqlKernel kernel, Exec x, ObjectValue literal, object found)
         {
             var info = x.Types.Info(found.GetType());
+            Encoder? encoder = null;
             foreach (var kv in literal)
             {
-                if (kv.Key == "$ref" || kv.Key == "$type" || (kv.Key == "name" && literal.Count == 2)) continue; // the name only says which it is
-                if (Referenced(kernel, kv.Value ?? "", typeof(object), out var part, out var why) == null) return $"'{kv.Key}': {why}";
-                if (kv.Value == null) part = null!;
+                if (kv.Key == "$ref" || (kv.Key == "name" && literal.Count == 2)) continue; // the name only says which it is
+                if (kv.Key == "$type")
+                {
+                    if (kv.Value is string named && (info.IsA(named) || found.GetType().FullName == named)) continue;
+                    return $"{x.Engine.RefOf(found)} is no {Compiler.ToText(kv.Value)}";
+                }
+                if (!TryAny(kernel, kv.Value, typeof(object), probe: false, build: false, null, out var part, out var why, out _)) return $"'{kv.Key}': {why}";
                 var m = info.FindKey(kv.Key);
                 if (m == null || !m.CanRead) return $"no member '{kv.Key}' on {info.ShortName} (a literal with $ref is that object)";
                 object? now;
                 try { now = m.Getter(found); }
                 catch (Exception ex) when (V.Host(ex)) { return $"{kv.Key} of {x.Engine.RefOf(found)} cannot be read: {ex.Message}"; }
-                if (!new Encoder(x, RqlEngine.MaxPresentLevels).Shows(m, now, part))
+                if (!(encoder ??= new Encoder(x, RqlEngine.MaxPresentLevels)).Shows(m, now, part))
                     return $"{kv.Key} of {x.Engine.RefOf(found)} is another value now: a literal with $ref is that object and changes nothing of it (leave the key out; set changes it)";
             }
             return null;
         }
 
+        /// <summary>Whether a text is a reference and no other text (spec §7 "References as text"): it has a name in parentheses, or a type of the host's is called so.</summary>
+        internal static bool IsReference(RqlKernel kernel, string text, Type target) =>
+            (Parsing.ReferenceText.TryParse(text, out _, out bool named) && named) || (Parsing.ReferenceText.TypeOf(text) is string type && KnownType(kernel, type, target));
+
         // A type the host's objects, or those of the target, may have.
         private static bool KnownType(RqlKernel kernel, string name, Type target)
         {
-            bool Has(Type t) => !t.ContainsGenericParameters && SubtypesOf(t) is var known
-                && (known.Named(name).Length > 0 || (kernel.Types.TypeDisplayName != null && known.All.Any(s => kernel.Types.NameOf(s) == name)));
-            return Has(target) || kernel.Types.Adapters.Any(a => a.Target != typeof(object) && !a.Target.ContainsGenericParameters && kernel.Types.Info(a.Target).HasHostIdentity && Has(a.Target));
+            var model = kernel.Types;
+            bool Has(Type t) => SubtypesOf(t) is var known && (known.Named(name).Length > 0 || (model.TypeDisplayName != null && known.All.Any(s => model.NameOf(s) == name)));
+            if (target != typeof(object) && !target.ContainsGenericParameters && Has(target)) return true;
+            foreach (var t in model.Adapters.Select(a => a.Target).Distinct())
+                if (t != typeof(object) && !t.ContainsGenericParameters && model.Info(t).HasHostIdentity && Has(t)) return true;
+            return false;
         }
 
         private static bool TryInstantiate(Type t, out object instance, out string why)
@@ -1194,6 +1330,7 @@ namespace Rql.Execution
                     depth = 1;
                     return false;
                 }
+                if (NotItsRef(kernel, literal, target, out why)) return false;
                 foreach (var kv in literal)
                 {
                     if (!TryKey(kernel, kv.Key, keyType, out var key, probe, convert, outer) || (key == null && !probe))
@@ -1801,7 +1938,7 @@ namespace Rql.Execution
                 return false;
             }
             if (under != null) target = under;
-            switch (Referenced(kernel, v, target, out var referenced, out var unresolved))
+            switch (Referenced(kernel, v, target, IsLiteral(v) ? conversion : null, out var referenced, out var unresolved))
             {
                 case null:
                     why = unresolved;
@@ -1811,8 +1948,7 @@ namespace Rql.Execution
                     conversion = null;
                     break;
             }
-            if (target == typeof(object) && conversion == null && v is ObjectValue anything && NamedType(kernel, anything) is Type named)
-                return TryConstruct(kernel, anything, named, probe, outer, out result, out why, out depth);
+            if ((v is ObjectValue || v is List<object?>) && conversion == null && target.IsInstanceOfType(v)) return TryAny(kernel, v, target, probe, build: true, outer, out result, out why, out depth);
             // A literal for a member with its own converter is its JSON form, also where it happens to be of the member's type.
             if ((conversion == null || !IsLiteral(v)) && (target == typeof(object) || target.IsInstanceOfType(v))) { result = v; return true; }
 

@@ -8,6 +8,9 @@ namespace Rql.Parsing
     /// </summary>
     public static class ReferenceText
     {
+        // Asked at every name of a value: never reads far ahead.
+        private const int MaxType = 256;
+
         /// <summary>The reference at <paramref name="start"/> of a text and where it ends with its name; false: there is none.</summary>
         public static bool TryRead(string text, int start, out string reference, out int end, out bool named)
         {
@@ -16,7 +19,7 @@ namespace Rql.Parsing
             end = start;
             int n = text.Length, i = start;
             if (i >= n || !Lexer.IsIdentStart(text[i])) return false;
-            while (i < n && (Lexer.IsIdentStart(text[i]) || Lexer.IsDigit(text[i]) || text[i] == '.')) i++;
+            while (i < n && i - start <= MaxType && (Lexer.IsIdentStart(text[i]) || Lexer.IsDigit(text[i]) || text[i] == '.')) i++;
             if (i >= n || (text[i] != '#' && text[i] != '@')) return false;
             bool handle = text[i++] == '@';
             int id = i;
@@ -41,23 +44,44 @@ namespace Rql.Parsing
         {
             text = text.Trim();
             if (text.Length == 0 || !Lexer.IsIdentStart(text[0])) return null;
-            int mark = text.IndexOfAny(new[] { '#', '@' }), depth = 0;
+            int mark = text.IndexOfAny(Marks), depth = 0;
             if (mark < 0 || mark == text.Length - 1 || (text[mark] == '@' && !Lexer.IsDigit(text[mark + 1]))) return null;
             for (int i = 0; i < mark; i++)
             {
                 if (text[i] == '<') depth++;
-                else if (text[i] == '>') depth--;
+                else if (text[i] == '>') { if (--depth == 0 && i != mark - 1) return null; }
                 else if (depth == 0 && (char.IsWhiteSpace(text[i]) || !(char.IsLetterOrDigit(text[i]) || text[i] == '_' || text[i] == '.'))) return null;
             }
             return text.Substring(0, mark);
         }
 
-        /// <summary>A reference as a value reads it back; <c>ref("…")</c> when its own text would not.</summary>
-        public static string Show(string reference, string? name, Func<string, string> quote)
+        /// <summary>What ends the type of a reference.</summary>
+        public static readonly char[] Marks = { '#', '@' };
+
+        /// <summary>A reference as a value reads it back; null: its text would be read as something else.</summary>
+        public static string? Show(string reference, string? name, Func<string, string> quote)
         {
             foreach (var shown in name == null ? new[] { reference } : new[] { reference + "(" + name + ")", reference + "(" + quote(name) + ")" })
                 if (shown.IndexOf('\n') < 0 && TryRead(shown + ",", 0, out var read, out int end, out _) && end == shown.Length && read == reference) return shown;
-            return "ref(" + quote(reference) + ")";
+            return null;
+        }
+
+        /// <summary>
+        /// The forms of a reference that a text may be, as <see cref="TypeOf"/> found one: the text itself, whose id may hold anything, and
+        /// the one before the name in parentheses it ends with. Nothing else of it is ever left out.
+        /// </summary>
+        public static string[] Forms(string text)
+        {
+            text = text.Trim();
+            if (TryParse(text, out var reference, out bool named)) return named ? new[] { text, reference } : new[] { text };
+            if (text[text.Length - 1] != ')') return new[] { text };
+            int depth = 0, i = text.Length;
+            while (--i >= 0)
+            {
+                if (text[i] == ')') depth++;
+                else if (text[i] == '(' && --depth == 0) break;
+            }
+            return i > text.IndexOfAny(Marks) + 1 && !char.IsWhiteSpace(text[i - 1]) ? new[] { text, text.Substring(0, i) } : new[] { text };
         }
 
         private static bool IsIdPart(char c) => !char.IsWhiteSpace(c) && !char.IsControl(c) && "(){}[],;|\"'`…".IndexOf(c) < 0;

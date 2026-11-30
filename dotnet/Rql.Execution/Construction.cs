@@ -281,14 +281,22 @@ namespace Rql.Execution
         private static bool Allowed(Type t)
         {
             if (t.IsAbstract || t.IsInterface || IsByRefLike(t) || t.ContainsGenericParameters || typeof(Delegate).IsAssignableFrom(t)
-                || t.Assembly == typeof(Construction).Assembly || typeof(IDisposable).IsAssignableFrom(t)
-                || t.GetInterfaces().Any(i => i.FullName == "System.IAsyncDisposable")) return false;
+                || t.Assembly == typeof(Construction).Assembly || IsResource(t)) return false;
             if (t.IsValueType || (t.IsGenericType && t.FullName!.StartsWith("System.Tuple`", StringComparison.Ordinal))) return true;
-            var asm = t.Assembly;
-            if (asm == typeof(object).Assembly) return false;
-            var name = asm.GetName().Name ?? "";
-            return name != "System" && name != "mscorlib" && name != "netstandard"
-                && !name.StartsWith("System.", StringComparison.Ordinal) && !name.StartsWith("Microsoft.Win32.", StringComparison.Ordinal);
+            return !IsOfRuntime(t);
         }
+
+        /// <summary>A type of the runtime's own libraries: no data of a game or a tool.</summary>
+        internal static bool IsOfRuntime(Type t)
+        {
+            var asm = t.Assembly;
+            if (asm == typeof(object).Assembly) return true;
+            var name = asm.GetName().Name ?? "";
+            return name == "System" || name == "mscorlib" || name == "netstandard"
+                || name.StartsWith("System.", StringComparison.Ordinal) || name.StartsWith("Microsoft.Win32.", StringComparison.Ordinal);
+        }
+
+        /// <summary>A type whose values hold something that is released.</summary>
+        internal static bool IsResource(Type t) => typeof(IDisposable).IsAssignableFrom(t) || t.GetInterfaces().Any(i => i.FullName == "System.IAsyncDisposable");
     }
 }

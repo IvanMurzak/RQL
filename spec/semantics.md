@@ -346,10 +346,10 @@ unique (`syntax-error` / `invalid-plan` otherwise); `{}` is empty. It behaves as
 `len({…})`, encoding as a JSON object, equality is unknown). Its purpose is writes: when coerced to a member type
 (§8),
 
-* type adapters' coercion (§13) runs first;
+* references (§7 "References as text"), then type adapters' coercion (§13) come first;
 * a **map** type is built entry by entry (keys coerced to the key type, values to the value type);
 * where **any value** is taken (`object`), it stays a map, unless `"$type"` is the full name of a public concrete class or struct that is
-  data: no host object, no resource (.NET `IDisposable`), not excluded, not of the runtime's own libraries. That type is built as below (.NET), so a shown value (§6 "Results") can be given back;
+  data: no host object, no resource (.NET `IDisposable`), not excluded, not of the runtime's own libraries. That type is built as below, also inside the lists and maps of such a value, where references are objects as well and nothing may have failed (.NET), so a shown value (§6 "Results") can be given back;
 * an **object or struct** type is constructed and its members assigned: the concrete type is the target type, or the
   type named by the key `"$type"` (short or full name; in .NET also a constructed generic type as schemas write it, `"Pair<int, Vector3>"`)
   among concrete types assignable to the target, which includes
@@ -535,8 +535,8 @@ It is encoded as above with these differences, because the agent may have no oth
   `$ref` gives back that very object; otherwise the summary would be all that is left of it. A top-level one that `ref()` gives
   back shows its `$ref` before its members. The search (the host's lookup, or one walk of the sources per result) has a tenth of `timeoutMs`, which is not taken from
   reading the result; what was not found by then shows its members.
-* *Types.* A value whose type is not the one its place declares (a member, an element, an entry, what the host says a method returns: an
-  interface, a base class, any value) shows `"$type"` before its members: the name a literal (§4.5) names it by there, the short one where
+* *Types.* A value whose type is not the one its place declares (a member, what the host says a method returns, an element or entry of the list or map
+  *it* declares: an interface, a base class, any value) shows `"$type"` before its members: the name a literal (§4.5) names it by there, the short one where
   it is unique among the subtypes of the place's type, else the full one; the full one where the place takes any value. Not the
   host's objects, types that are not public, resources, excluded types and those of the runtime's own libraries, which such a literal does not build.
 * *Size.* A result is bounded by its size, not by its shape: up to a budget (.NET `EngineDefaults.MaxFullResultBytes`, 16 384) lists
@@ -603,12 +603,12 @@ conformance form.
 * **References as text.** An object is shown as `Enemy#12(Goblin)` (its `$ref` and its name), `Enemy#12` or, as JSON,
   `{"$ref": "Enemy#12", "name": "Goblin"}`, and is taken in the same forms:
   * inside a value (§11 "Values") `Enemy#12(Goblin)` without quotes is `ref("Enemy#12")`. The id ends at whitespace, quotes, `( ) { } [ ] , ; |`; the name
-    ends at the parenthesis that closes the first one and is followed by `,` `}` `]` `)` or the end, or is a string. Writers show a
-    reference that this does not read (an id with spaces) as `ref("…")` and such a name as a string;
+    ends at the parenthesis that closes the first one and is followed by `,` `}` `]` `)` or the end, or is a string. Writers show such a
+    name as a string, and a reference that this does not read (an id with spaces) as its literal `{$ref:"…",name:…}`;
   * where an object with identity, or a type with a coercing adapter (a reference type of the host), is expected (§8), a text that is a `$ref`, with or without the name, is that
-    object, before any adapter reads the text. One that does not resolve is `coercion-failed`, never another reading of the text, when it has the name or some type of the
+    object, before any adapter reads the text. The whole text is the reference, else what is before the name in parentheses it ends with; unlike for `ref()`, nothing else is left out. One that does not resolve is `coercion-failed`, never another reading of the text, when it has the name or some type of the
     host's objects (or of the target) is called so; else it is a text as any other (`"Enemy#2"` may be a name);
-  * an object literal with a `$ref` of that form is that object for any target but a map, JSON, a struct and a type with a member `$ref`: it resolves or is
+  * an object literal with a `$ref` of that form is that object for any target but a map, JSON, a struct, a type or member that a converter reads (§13) and a type with a member `$ref`: it resolves or is
     `coercion-failed`. Its other keys are what the result showed beside: `name` alone only says which object it is, as in the text; else they are the object's members with their current
     values; one that says something else is `coercion-failed` (such a literal changes nothing; `set` does).
 * Object identity (for cycles, `distinct`, `==`) is reference identity in the owning runtime.

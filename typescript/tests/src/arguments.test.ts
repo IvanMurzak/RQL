@@ -159,6 +159,7 @@ test('references as they are shown', () => {
   const e = new RqlEngine({ types })
     .addSource('s', () => slot)
     .addSource('things', () => things)
+    .addAdapter({ target: Thing, isAlive: () => true })
     .addAdapter({
       target: ThingRef,
       coerce: (v) => (v instanceof Thing ? { ok: true, value: new ThingRef('thing ' + v.Id) } : typeof v === 'string' ? { ok: true, value: new ThingRef('path ' + v) } : undefined),
@@ -178,7 +179,10 @@ test('references as they are shown', () => {
   }
   assert.equal(set('T', '{$ref: "Thing#Assets/My Mats/Red (1).mat"}'), 'B');
   for (const form of ['"Thing#99"', '"Thing#99(A)"', '"Gone#1(A)"', '{$ref: "Gone#1"}']) assert.ok(set('R', form).includes('does not resolve'), form);
-  assert.equal(set('R', '"Enemy#2"'), 'path Enemy#2');
+  for (const name of ['Enemy#2', 'Enemy#2(a), b (c)', 'Slot#1', 'Wall #3']) assert.equal(set('R', JSON.stringify(name)), 'path ' + name);
+  for (const name of ['Thing#12 and more', 'Thing#12(1)/x', 'Thing#Assets/My Mats/Red']) assert.ok(set('R', JSON.stringify(name)).includes('does not resolve'), name);
+  assert.equal(set('T', '"Thing#12(a (b))"'), 'A');
+  assert.equal(set('T', '"Thing#Assets/My Mats/Red (1).mat(B)"'), 'B');
   assert.ok(set('T', '{$ref: "Thing#12", Name: "B"}').includes('changes nothing of it'));
   assert.equal(set('A', '{"$ref": "#/x"}'), 'object');
 });

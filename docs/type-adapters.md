@@ -41,7 +41,7 @@ sealed class RendererAdapter : RqlTypeAdapter<Renderer>
 |---|---|---|
 | Members | `ConfigureMembers(MemberTable)` / `Members(MemberTable<T>)`: `Add` (virtual member: getter, optional setter, `validate`, description), `AddWriteOnly` (setter only: set, never read, spec §3), `Wrap` (other accessors for an existing member, which keeps its rules: guards), `Hide`, `Only`, `IncludeFields`, `ReadOnly`, `Reference`, `ExplicitOnly`, `Describe` | Paths, `where`, `select`, `set`, `describe`, generic `recurse`, ref search |
 | Encode | `Encode(value, EncodeContext)` (context: `EncodeValue`, `Summary`, `Depth`) | Output cells |
-| Coerce | `TryCoerce(value, target, out result, out reason)` → `NotHandled` / `Ok` / `Failed` | `set` values, `call` arguments |
+| Coerce | `TryCoerce(value, target, out result, out reason)` → `NotHandled` / `Ok` / `Failed`; a text or literal that is a reference arrives as its object (spec §7 "References as text") | `set` values, `call` arguments |
 | Compare | `AreEqual(value, other)`, `Compare(value, other)` | `==`, `!=`, `<`…, `sort`, `in`, `contains` |
 | Methods | `MemberTable.AddMethod`, typed `Method` / `Function` (optional `validate` per call), `Expose(name)` for unannotated CLR methods, `HideMethods`, `ReadOnlyMethods` (they change nothing: read stages may follow the call, spec §8); `[RqlCallable]` methods take a companion `string Validate<Name>(same parameters)` | `call` stage (validators run for every target before the first call, dry runs too: `invalid-value`), `describe` |
 | Virtual maps | `MemberTable.AddMap` / typed `Map<TValue>(name, keys, get, set?, validate?)` | `M["k"]` reads, `set M["k"] = v` writes |

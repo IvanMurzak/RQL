@@ -1,4 +1,5 @@
 // Permissioned, all-or-nothing `set` / `call` (spec §8). Mirrors dotnet/Rql.Execution/Mutator.cs.
+#include <cstring>
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -683,8 +684,30 @@ bool adapter_null(Exec& x, const Value& null, const TypeDescriptor* target, Valu
     return false;
 }
 
-/// A reference (spec §7 "References as text"; an id may hold anything): its type, and whether it has the object's name as results show it.
-bool reference_text(const std::string& given, std::string& type, bool& named) {
+/// Where a name in parentheses ends: a quoted one, else at the one that closes the first and is followed by what may follow a value;
+/// npos: nowhere.
+size_t name_end(const std::string& text, size_t i) {
+    if (i < text.size() && text[i] == '"') {
+        for (++i; i < text.size() && text[i] != '"'; ++i)
+            if (text[i] == '\\') ++i;
+        return i + 1 < text.size() && text[i + 1] == ')' ? i + 2 : std::string::npos;
+    }
+    for (int depth = 0; i < text.size() && text[i] != '\n'; ++i) {
+        if (text[i] == '(') {
+            ++depth;
+        } else if (text[i] == ')' && depth > 0) {
+            --depth;
+        } else if (text[i] == ')') {
+            const size_t next = text.find_first_not_of(" \t\r\n", i + 1);
+            if (next == std::string::npos || std::strchr(",}])", text[next])) return i + 1;
+        }
+    }
+    return std::string::npos;
+}
+
+/// A reference (spec §7 "References as text"; an id may hold anything): its type, the forms it may be (the text itself and the one before
+/// the name in parentheses it ends with; nothing else is left out), and whether it has a name as results show it.
+bool reference_text(const std::string& given, std::string& type, std::vector<std::string>& forms, bool& named) {
     const size_t from = given.find_first_not_of(" \t\r\n"), to = given.find_last_not_of(" \t\r\n");
     if (from == std::string::npos) return false;
     const std::string text = given.substr(from, to - from + 1);
@@ -693,15 +716,29 @@ bool reference_text(const std::string& given, std::string& type, bool& named) {
     const size_t mark = text.find_first_of("#@");
     if (!letter(text[0]) || mark == std::string::npos || mark + 1 == text.size() || (text[mark] == '@' && !digit(text[mark + 1]))) return false;
     int depth = 0;
+    bool plain = true;
     for (size_t i = 0; i < mark; ++i) {
         if (text[i] == '<') ++depth;
-        else if (text[i] == '>') --depth;
+        else if (text[i] == '>') { if (--depth == 0 && i + 1 != mark) return false; }
         else if (depth == 0 && !letter(text[i]) && !digit(text[i]) && text[i] != '.' && static_cast<unsigned char>(text[i]) < 0x80) return false;
+        plain = plain && (letter(text[i]) || digit(text[i]) || text[i] == '.');
     }
     type = text.substr(0, mark);
+    forms = {text};
     size_t i = mark + 1;
-    while (i < text.size() && (text[mark] == '@' ? digit(text[i]) : static_cast<unsigned char>(text[i]) > ' ' && std::string("(){}[],;|\"'`").find(text[i]) == std::string::npos)) ++i;
-    named = i > mark + 1 && i < text.size() && text[i] == '(' && text.back() == ')';
+    while (i < text.size() && (text[mark] == '@' ? digit(text[i]) : static_cast<unsigned char>(text[i]) > ' ' && !std::strchr("(){}[],;|\"'`", text[i]))) ++i;
+    named = plain && i > mark + 1 && i < text.size() && text[i] == '(' && text.substr(mark, i - mark).find("\xE2\x80\xA6") == std::string::npos && name_end(text, i + 1) == text.size();
+    if (named) {
+        forms.push_back(text.substr(0, i));
+    } else if (text.back() == ')') {
+        size_t open = text.size();
+        for (depth = 0; open > 0;) {
+            --open;
+            if (text[open] == ')') ++depth;
+            else if (text[open] == '(' && --depth == 0) break;
+        }
+        if (text[open] == '(' && open > mark + 1 && static_cast<unsigned char>(text[open - 1]) > ' ') forms.push_back(text.substr(0, open));
+    }
     return true;
 }
 
@@ -710,11 +747,7 @@ bool reference_text(const std::string& given, std::string& type, bool& named) {
 bool referenced(Exec& x, const Value& v, const TypeDescriptor* target, Value& found, std::string& why) {
     found = Value::missing();
     const bool literal = v.is_map() && v.map().object_literal();
-    Value text = v;
-    if (literal ? v.map().find(Value::string("$ref"), text) != MapLookup::Found || !text.is_string() : !v.is_string()) return false;
-    std::string type;
-    bool named = false;
-    if (!reference_text(text.as_string(), type, named)) return false;
+    if (!literal && !v.is_string()) return false;
     const bool any = !target || (target->kind == TypeKind::Scalar && target->scalar == ScalarKind::Any);
     if (any) {
         if (!literal) return false;
@@ -723,8 +756,19 @@ bool referenced(Exec& x, const Value& v, const TypeDescriptor* target, Value& fo
         const TypeView view = x.view(target);
         if (literal ? view.find("$ref") != nullptr : !view.id() && !view.host_identity() && x.adapters_for(target, Capability::Coerce).empty()) return false;
     }
-    Value o = x.resolve_ref(text.as_string(), why);
-    if (o.is_missing()) return literal || named || x.knows_object_type(type);
+    Value text = v;
+    if (literal && (v.map().find(Value::string("$ref"), text) != MapLookup::Found || !text.is_string())) return false;
+    std::string type;
+    std::vector<std::string> forms;
+    bool named = false;
+    if (!reference_text(text.as_string(), type, forms, named)) return false;
+    Value o = Value::missing();
+    for (const std::string& form : forms) {
+        o = x.resolve_exact_ref(form, why);
+        if (!o.is_missing()) break;
+    }
+    if (o.is_missing())
+        return literal || named || x.any_object_type(type, [&](const TypeDescriptor& t) { return x.view(&t).host_identity() || (!any && t.derives_from(target)); });
     if (!any && !is_instance_of(o, target) && x.adapters_for(target, Capability::Coerce).empty()) {
         why = x.ref_of(o) + " is no " + target->name;
         return true;
