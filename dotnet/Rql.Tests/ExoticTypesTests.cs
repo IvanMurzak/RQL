@@ -116,7 +116,7 @@ namespace Rql.Tests
                 foreach (var (name, make, json) in Results)
                 {
                     var e = new RqlEngine(mode);
-                    Assert.Equal((name, $"{{\"V\":{json}}}"), (name, InTime(() => Json(e.Present(new Box { V = make() }, 5).Items![0]))));
+                    Assert.Equal((name, $"{{\"V\":{json}}}"), (name, InTime(() => Data(e.Present(new Box { V = make() }, 5).Items![0]))));
                     // As a query result, streamed, as a key, described and compared: no crash, whatever the answer.
                     e.AddSource("b", () => new Box { V = make() });
                     foreach (var query in new[] { "b | select V", "b | get V", "b | distinct V", "b | group-by V", "b | describe", "b | get V | describe", "b | where V == V", "b | sort V", "b | recurse", "b | select V.Count V[0] len(V)", "b | where V > 1" })
@@ -171,7 +171,7 @@ namespace Rql.Tests
                     var e = new RqlEngine(mode);
                     e.Mutations.Enabled = true;
                     string what = $"{TypeModel.FriendlyName(type)} {text}";
-                    var actual = InTime(() => e.TryEvaluateValue(text, type, out var v, out var error) ? Json(e.Present(new Box { V = v }, 5).Items![0]).Substring(5).TrimEnd('}') : "!" + error);
+                    var actual = InTime(() => e.TryEvaluateValue(text, type, out var v, out var error) ? Data(e.Present(new Box { V = v }, 5).Items![0]).Substring(5).TrimEnd('}') : "!" + error);
                     if (expected[0] == '!') Assert.True(actual.StartsWith(expected, StringComparison.Ordinal), what + " => " + actual);
                     else Assert.Equal((what, expected.TrimEnd('}')), (what, actual));
                     // The same through a member write: what was refused stays refused and changes nothing.

@@ -4,7 +4,7 @@ using System.Text;
 
 namespace Rql.Parsing
 {
-    public enum TokenKind { Ident, QuotedIdent, Meta, Number, String, Punct, End }
+    public enum TokenKind { Ident, QuotedIdent, Meta, Number, String, Punct, End, Reference }
 
     public readonly struct Token
     {
@@ -38,7 +38,10 @@ namespace Rql.Parsing
     {
         private static readonly string[] Puncts = { "==", "!=", "<=", ">=", "&&", "||", "|", ".", ",", "(", ")", "[", "]", "{", "}", ":", "=", "<", ">", "+", "-", "*", "/", "%", "!", "?" };
 
-        public static List<Token> Tokenize(string text)
+        public static List<Token> Tokenize(string text) => Tokenize(text, references: false);
+
+        /// <param name="references">Whether <c>Enemy#12(Goblin)</c> is a token (a value, spec §7 "References as text").</param>
+        public static List<Token> Tokenize(string text, bool references)
         {
             var tokens = new List<Token>();
             int i = 0;
@@ -51,7 +54,12 @@ namespace Rql.Parsing
                 if (i >= n) { tokens.Add(new Token(TokenKind.End, "", n, n, null, space)); return tokens; }
                 char c = text[i];
                 int start = i;
-                if (IsIdentStart(c))
+                if (references && ReferenceText.TryRead(text, i, out var reference, out int end, out _))
+                {
+                    tokens.Add(new Token(TokenKind.Reference, text.Substring(start, end - start), start, end, reference, space));
+                    i = end;
+                }
+                else if (IsIdentStart(c))
                 {
                     i = ReadIdent(text, i);
                     tokens.Add(new Token(TokenKind.Ident, text.Substring(start, i - start), start, i, null, space));
@@ -98,13 +106,13 @@ namespace Rql.Parsing
         private static RqlException Error(string message, int start, int end) =>
             new RqlException("syntax-error", message + " at " + start, new TextSpan(start, end));
 
-        private static bool IsDigit(char c) => c >= '0' && c <= '9';
+        internal static bool IsDigit(char c) => c >= '0' && c <= '9';
 
         public static bool IsIdentStart(char c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
         private static bool IsIdentPart(char c) => IsIdentStart(c) || (c >= '0' && c <= '9');
 
         /// <summary>ident_seg { "-" ident_seg } — hyphen only directly between segments, next char a letter/_.</summary>
-        private static int ReadIdent(string text, int i)
+        internal static int ReadIdent(string text, int i)
         {
             int n = text.Length;
             while (i < n && IsIdentPart(text[i])) i++;
@@ -144,7 +152,7 @@ namespace Rql.Parsing
             return i;
         }
 
-        private static int ReadString(string text, int i, out string value)
+        internal static int ReadString(string text, int i, out string value)
         {
             char quote = text[i];
             int start = i++;

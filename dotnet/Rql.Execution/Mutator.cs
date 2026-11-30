@@ -248,7 +248,7 @@ namespace Rql.Execution
                     }
                     if (!slot.Writable(_x))
                         throw new RqlException(slot.DenyCode, $"'{label}' on {itemRef} is not writable{slot.DenyReason}");
-                    if (!Coerce.TryTo(_x.Kernel, nv, slot.Type, out var coerced, out var why, _x.Types.Info(owner.GetType()).IsObject ? owner : null))
+                    if (!Coerce.TryToMember(_x.Kernel, nv, slot.Type, slot.Conversion, out var coerced, out var why, _x.Types.Info(owner.GetType()).IsObject ? owner : null))
                         throw new RqlException("coercion-failed", $"cannot assign {V.Describe(nv)} to '{label}' ({_x.Types.FriendlyNameOf(slot.Type)}): {why}");
                     if (slot.Validate(container, coerced) is string rejected)
                         throw new RqlException("invalid-value", $"invalid value {ValueText(nv)} for '{label}' on {itemRef}: {rejected}");
@@ -385,6 +385,8 @@ namespace Rql.Execution
             public virtual string? Validate(object container, object? value) => null;
             /// <summary><see cref="Get"/> with a destroyed object as it is stored.</summary>
             public virtual object? GetStored(object container) => Get(container);
+            /// <summary>The member's own converter, which reads what it wrote into a result.</summary>
+            public virtual JsonConversion? Conversion => null;
             public virtual string DenyCode => "readonly-member";
             public virtual string DenyReason => "";
         }
@@ -395,6 +397,7 @@ namespace Rql.Execution
             public MemberSlot(Type declaring, MemberAccessor m) { _declaring = declaring; M = m; }
             public MemberAccessor M { get; }
             public override Type Type => M.Type;
+            public override JsonConversion? Conversion => M.Conversion;
             public override object? Get(object container) => M.Getter(container);
             public override object? GetStored(object container) => (M.Stored ?? M.Getter)(container);
             public override bool CanRead => M.CanRead;
@@ -996,6 +999,133 @@ namespace Rql.Execution
             return hash;
         }
 
+        private static Subtypes SubtypesOf(Type target)
+        {
+            int loaded = LoadedAssemblies();
+            if (!SubtypeIndex.TryGetValue(target, out var subtypes) || subtypes.Assemblies != loaded)
+                SubtypeIndex.Set(target, subtypes = new Subtypes(loaded, target, BuildSubtypeIndex(target)));
+            return subtypes;
+        }
+
+        // ------------------------------------------------------------ "$type" of shown values (spec §6 "Results", §8)
+
+        /// <summary>
+        /// The <c>"$type"</c> that a literal for a place declared as <paramref name="declared"/> names <paramref name="type"/> by; null: such a
+        /// place takes no literal of it (a type of the runtime's own libraries, of the host's objects, not public).
+        /// </summary>
+        internal static string? NameIn(RqlKernel kernel, Type type, Type declared)
+        {
+            if (!Nameable(kernel, type) || !declared.IsAssignableFrom(type)) return null;
+            var model = kernel.Types;
+            if (declared == typeof(object)) return type.IsGenericType ? null : type.FullName;
+            if (type.IsConstructedGenericType) return model.FriendlyNameOf(type);
+            var name = TypeModel.ShortName(type);
+            return SubtypesOf(declared).Named(name).Count(t => !model.IsExcludedType(t)) == 1 ? name : type.FullName;
+        }
+
+        private static bool Nameable(RqlKernel kernel, Type type) => type.IsVisible && !type.IsAbstract && !type.ContainsGenericParameters
+            && !RuntimeLibrary(type) && !kernel.Types.IsExcludedType(type) && kernel.KindOf(type) != LiteralKind.Engine;
+
+        // Types of these are no data of a game or a tool, and some do things when their members are assigned.
+        private static bool RuntimeLibrary(Type type)
+        {
+            if (type.Assembly == typeof(object).Assembly) return true;
+            var name = type.Assembly.GetName().Name ?? "";
+            return name == "System" || name == "mscorlib" || name == "netstandard" || name.StartsWith("System.", StringComparison.Ordinal) || name.StartsWith("Microsoft.", StringComparison.Ordinal);
+        }
+
+        /// <summary>The type an object literal for a place of any type names, by its full name; null: it is a map.</summary>
+        private static Type? NamedType(RqlKernel kernel, ObjectValue literal)
+        {
+            if (!literal.TryGetValue("$type", out var given) || !(given is string name) || name.Length == 0) return null;
+            Type? found = null;
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                Type? t;
+                try { t = assembly.GetType(name, throwOnError: false); }
+                catch (Exception ex) when (!(ex is OutOfMemoryException)) { continue; } // no name of a type
+                if (t == null || !Nameable(kernel, t)) continue;
+                if (found != null) return null;
+                found = t;
+            }
+            return found != null && kernel.Types.Info(found) is { } info && (info.IsObject || info.IsStruct) ? found : null;
+        }
+
+        // ------------------------------------------------------------ references (spec §7 "References as text")
+
+        /// <summary>
+        /// An object by what results show of it: its <c>$ref</c> as text, with its name or not, or a literal with that <c>$ref</c>. True: the value
+        /// is now that object; false: it is another value; null: it is a reference that names no object of use (<paramref name="why"/>).
+        /// </summary>
+        private static bool? Referenced(RqlKernel kernel, object v, Type target, out object found, out string why)
+        {
+            why = "";
+            found = v;
+            if (!(Exec.Running is Exec x) || !ReferenceEquals(x.Types, kernel.Types)) return false;
+            var literal = v as ObjectValue;
+            if (literal == null && !(v is string { Length: > 2 } typed && typed.IndexOfAny(RefMarks) > 0)) return false;
+            object? given = v;
+            if (literal != null && !literal.TryGetValue("$ref", out given)) return false;
+            var info = kernel.Types.Info(target);
+            bool any = target == typeof(object);
+            if (any ? literal == null : !info.IsObject || info.IsReflection || info.IsContent || (info.ReadConversion != null && info.CoerceAdapters.Length == 0)) return false;
+            if (literal != null ? info.FindKey("$ref") != null : !(info.HasHostIdentity || info.IdMember != null || info.CoerceAdapters.Length > 0)) return false;
+            if (given is string text)
+            {
+                if (!Parsing.ReferenceText.TryParse(text, out var reference, out bool named)) return false;
+                if (x.Engine.ResolveRef(reference, out var error, x) is object resolved) found = resolved;
+                else
+                {
+                    // "Enemy#2" may be a name as well, where no type is named so.
+                    if (literal == null && !named && !KnownType(kernel, reference.Substring(0, reference.IndexOfAny(RefMarks)), target)) return false;
+                    why = error ?? $"reference '{reference}' does not resolve to a live object";
+                    return null;
+                }
+            }
+            // As results write it without quotes, {$ref:Enemy#12}.
+            else if (literal != null && given != null && kernel.Types.Info(given.GetType()).IsObject) found = given;
+            else return false;
+            if (!any && !target.IsInstanceOfType(found) && info.CoerceAdapters.Length == 0)
+            {
+                why = $"{x.Engine.RefOf(found)} is no {info.ShortName}";
+                return null;
+            }
+            if (literal != null && Contradicts(kernel, x, literal, found) is string other)
+            {
+                why = other;
+                return null;
+            }
+            return true;
+        }
+
+        // The other keys beside a "$ref" are what the result showed of the object: one that says something else is no reference to it.
+        private static string? Contradicts(RqlKernel kernel, Exec x, ObjectValue literal, object found)
+        {
+            var info = x.Types.Info(found.GetType());
+            foreach (var kv in literal)
+            {
+                if (kv.Key == "$ref" || kv.Key == "$type") continue;
+                if (Referenced(kernel, kv.Value ?? "", typeof(object), out var part, out var why) == null) return $"'{kv.Key}': {why}";
+                if (kv.Value == null) part = null!;
+                var m = info.FindKey(kv.Key) ?? (kv.Key == "name" ? info.DisplayMember : null);
+                if (m == null || !m.CanRead) return $"no member '{kv.Key}' on {info.ShortName} (a literal with $ref is that object)";
+                object? now;
+                try { now = m.Getter(found); }
+                catch (Exception ex) when (V.Host(ex)) { return $"{kv.Key} of {x.Engine.RefOf(found)} cannot be read: {ex.Message}"; }
+                if (!new Encoder(x, RqlEngine.MaxPresentLevels).Shows(m, now, part))
+                    return $"{kv.Key} of {x.Engine.RefOf(found)} is another value now: a literal with $ref is that object and changes nothing of it (leave the key out; set changes it)";
+            }
+            return null;
+        }
+
+        // A type the host's objects, or those of the target, may have.
+        private static bool KnownType(RqlKernel kernel, string name, Type target)
+        {
+            bool Has(Type t) => !t.ContainsGenericParameters && SubtypesOf(t) is var known
+                && (known.Named(name).Length > 0 || (kernel.Types.TypeDisplayName != null && known.All.Any(s => kernel.Types.NameOf(s) == name)));
+            return kernel.Types.Adapters.Any(a => (a.Caps & AdapterCaps.Identity) != 0 && a.Target != typeof(object) && Has(a.Target)) || Has(target);
+        }
+
         private static bool TryInstantiate(Type t, out object instance, out string why)
         {
             why = "";
@@ -1093,9 +1223,7 @@ namespace Rql.Execution
             else if (typeName != null || literal.ContainsKey("$type"))
             {
                 if (!(typeName is string tn)) { why = "\"$type\" must be a type name string"; return false; }
-                int loaded = LoadedAssemblies();
-                if (!SubtypeIndex.TryGetValue(target, out var subtypes) || subtypes.Assemblies != loaded)
-                    SubtypeIndex.Set(target, subtypes = new Subtypes(loaded, target, BuildSubtypeIndex(target)));
+                var subtypes = SubtypesOf(target);
                 var found = subtypes.Named(tn).Where(t => !model.IsExcludedType(t)).ToArray();
                 if (found.Length == 0) found = subtypes.Constructed(model, tn).Where(t => !model.IsExcludedType(t)).ToArray();
                 // The host's display name of a type (spec §13) names it too.
@@ -1424,6 +1552,16 @@ namespace Rql.Execution
             Convert(kernel, v, target, probe: false, outer, out result, out why, out _);
 
         /// <summary>
+        /// As <see cref="TryTo"/> for a member with its own converter (null: none): what the converter reads, as results show the member, else
+        /// what its type takes, as queries show it.
+        /// </summary>
+        internal static bool TryToMember(RqlKernel kernel, object? v, Type target, JsonConversion? conversion, out object? result, out string why, object? outer)
+        {
+            if (conversion == null) return TryTo(kernel, v, target, out result, out why, outer);
+            return Convert(kernel, v, target, probe: false, outer, out result, out why, out _, conversion) || TryTo(kernel, v, target, out result, out _, outer);
+        }
+
+        /// <summary>
         /// Whether <paramref name="v"/> converts to <paramref name="target"/>, checked without side effects (overload resolution,
         /// spec §8): nothing is constructed, assigned or validated (member validators need the instance); adapters and the
         /// host's text coercion answer as usual. On failure <paramref name="depth"/> is how deep inside the value it failed
@@ -1663,6 +1801,18 @@ namespace Rql.Execution
                 return false;
             }
             if (under != null) target = under;
+            switch (Referenced(kernel, v, target, out var referenced, out var unresolved))
+            {
+                case null:
+                    why = unresolved;
+                    return false;
+                case true:
+                    v = referenced;
+                    conversion = null;
+                    break;
+            }
+            if (target == typeof(object) && conversion == null && v is ObjectValue anything && NamedType(kernel, anything) is Type named)
+                return TryConstruct(kernel, anything, named, probe, outer, out result, out why, out depth);
             // A literal for a member with its own converter is its JSON form, also where it happens to be of the member's type.
             if ((conversion == null || !IsLiteral(v)) && (target == typeof(object) || target.IsInstanceOfType(v))) { result = v; return true; }
 

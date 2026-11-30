@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Rql.Parsing;
 
 namespace Rql.Execution
 {
@@ -151,8 +152,6 @@ namespace Rql.Execution
         /// <summary>One value as compact text: strings raw (quoted only when ambiguous), objects "Type#id(Name)".</summary>
         public static string Cell(JsonNode? n) => Cell(n, nested: false);
 
-        // Inside {…} / […] a string is also quoted when it holds a separator or a space, so the value reads back unambiguously
-        // ({description:"List tools, filter by name"} rather than {description:List tools, filter by name}).
         // Agent-facing text, not HTML: '+', '<', '&' and non-ASCII stay as they are inside quotes.
         /// <summary>
         /// A JSON string literal that escapes only what JSON requires (<c>"</c>, <c>\</c>, control characters) and keeps every
@@ -179,7 +178,36 @@ namespace Rql.Execution
             return sb.Append('"').ToString();
         }
 
-        private static readonly char[] NestedSeparators = { ',', ':', '{', '}', '[', ']', '"', ' ', '\t' };
+        private static bool NeedsQuotes(string s) => s.Length == 0 || s.IndexOfAny(RowBreakers) >= 0 || s == "null" || s.Trim() != s;
+
+        private static readonly char[] RowBreakers = { '|', '\n', '\r' };
+
+        /// <summary>
+        /// A text inside a value (spec §6 "Agent text"): without quotes exactly when that reads back as the text. Markers of what was left
+        /// out ("…", "…+3") are no text: what is written for one is refused as a value.
+        /// </summary>
+        public static string NestedText(string s) => NestedText(s, Quote);
+
+        /// <summary>As <see cref="NestedText(string)"/> with the host's own escaping in <paramref name="quote"/>.</summary>
+        public static string NestedText(string s, Func<string, string> quote)
+        {
+            int cut = MarkerAt(s);
+            if (cut == 0) return s;
+            if (cut > 0) return (Bare(s.Substring(0, cut)) ? s.Substring(0, cut) : quote(s.Substring(0, cut))) + s.Substring(cut);
+            return Bare(s) ? s : quote(s);
+        }
+
+        private static bool Bare(string s) => RqlParser.IsWord(s) && !LooksNumeric(s);
+
+        // Where a text ends in "…+N" or is "…"; -1: it does not.
+        private static int MarkerAt(string s)
+        {
+            if (s == "…") return 0;
+            int i = s.Length;
+            while (i > 0 && s[i - 1] >= '0' && s[i - 1] <= '9') i--;
+            if (i == s.Length && i > 0 && s[i - 1] == '?') i--;
+            return i < s.Length && i >= 2 && s[i - 1] == '+' && s[i - 2] == '…' ? i - 2 : -1;
+        }
 
         private static string Cell(JsonNode? n, bool nested)
         {
@@ -187,20 +215,19 @@ namespace Rql.Execution
             {
                 case null: return "null";
                 case JsonValue v:
-                    if (v.TryGetValue<string>(out var s))
-                        return s.Length == 0 || s.IndexOfAny(new[] { '|', '\n', '\r' }) >= 0 || s == "null" || s.Trim() != s
-                               || (nested && (s.IndexOfAny(NestedSeparators) >= 0 || s == "true" || s == "false" || LooksNumeric(s)))
-                            ? Quote(s) : s;
+                    if (v.TryGetValue<string>(out var s)) return nested ? NestedText(s) : NeedsQuotes(s) ? Quote(s) : s;
                     var json = v.ToJsonString();
                     return json.Length > 0 && (json[0] == '-' || char.IsDigit(json[0])) && json.IndexOfAny(FractionMarks) >= 0 ? Shortest(json) : json;
                 // A summary; an object shown with its members has its $ref among them (spec §6 "Results").
-                case JsonObject o when o.Count <= 2 && o["$ref"] is JsonValue rv && rv.TryGetValue<string>(out var r)
+                case JsonObject o when o.Count <= 2 && o["$ref"] is JsonValue rv && rv.TryGetValue<string>(out var r) && r.IndexOfAny(ReferenceMarks) > 0
                                        && (o.Count == 1 || o.ContainsKey("name")):
-                    return o.TryGetPropertyValue("name", out var name) && name is JsonValue nv && nv.TryGetValue<string>(out var ns) ? r + "(" + ns + ")" : r;
+                    return o.TryGetPropertyValue("name", out var name) && name is JsonValue nv && nv.TryGetValue<string>(out var ns)
+                        ? nested ? ReferenceText.Show(r, ns, Quote) : r + "(" + ns + ")"
+                        : nested ? ReferenceText.Show(r, null, Quote) : r;
                 case JsonObject o when o.Count == 1 && o["$error"] is JsonValue ev && ev.TryGetValue<string>(out var code):
                     return "error(" + code + ")";
                 case JsonObject o:
-                    return "{" + string.Join(",", o.Select(kv => Key(kv.Key) + ":" + Cell(kv.Value, nested: true))) + "}";
+                    return "{" + string.Join(",", o.Select(Member)) + "}";
                 case JsonArray a:
                     return "[" + string.Join(",", a.Select(x => Cell(x, nested: true))) + "]";
                 default:
@@ -208,12 +235,20 @@ namespace Rql.Execution
             }
         }
 
+        private static readonly char[] ReferenceMarks = { '#', '@' };
+
+        private static string Member(KeyValuePair<string, JsonNode?> kv)
+        {
+            var text = kv.Value is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+            return Key(kv.Key) + ":" + (text != null && kv.Key == "$ref" && ReferenceText.TryParse(text, out var reference, out _) && reference == text ? text
+                : text != null && kv.Key == "…" && text.StartsWith("+", StringComparison.Ordinal) ? text // how many are left out
+                : Cell(kv.Value, nested: true));
+        }
+
         // Keys that are not plain identifiers ("tool-12", "a b", "1x") are quoted so the object reads back unambiguously.
         private static string Key(string key)
         {
-            bool plain = key.Length > 0 && (char.IsLetter(key[0]) || key[0] == '_' || key[0] == '$');
-            for (int i = 1; plain && i < key.Length; i++) plain = char.IsLetterOrDigit(key[i]) || key[i] == '_' || key[i] == '$';
-            return plain ? key : Quote(key);
+            return key.IndexOf('-') < 0 && RqlParser.IsName(key) ? key : Quote(key);
         }
 
         private static bool LooksNumeric(string s) =>

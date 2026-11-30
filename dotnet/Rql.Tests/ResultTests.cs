@@ -32,7 +32,7 @@ namespace Rql.Tests
             return e;
         }
 
-        private static string Text(RqlEngine e, object? v) => "[" + string.Join(",", InTime(() => e.Present(v)).Items!.Select(Json)) + "]";
+        private static string Text(RqlEngine e, object? v) => "[" + string.Join(",", InTime(() => e.Present(v)).Items!.Select(Data)) + "]";
 
         private static Item Sword(int id = 7) => new Item { Id = id, Name = "Sword", Price = 5 };
 
@@ -127,7 +127,7 @@ namespace Rql.Tests
             const string filler = "0123456789";
             object Big(object v) => new object[] { new Holder { V = v }, new Holder { V = v }, string.Concat(Enumerable.Repeat(filler, 2000)) };
             var twenty = string.Join(",", hundred.Take(20));
-            string Cut(object v) { var items = InTime(() => Engine().Present(Big(v))).Items!; Assert.Equal((3, Json(items[0])), (items.Count, Json(items[1]))); return Json(items[0]); }
+            string Cut(object v) { var items = InTime(() => Engine().Present(Big(v))).Items!; Assert.Equal((3, Data(items[0])), (items.Count, Data(items[1]))); return Data(items[0]); }
             Assert.Equal($"{{\"V\":[{twenty},\"…+80\"]}}", Cut(hundred));
             Assert.Equal($"{{\"V\":[{twenty},\"…+80\"]}}", Cut(hundred.Where(_ => true)));
             Assert.Equal("{\"V\":{" + string.Join(",", hundred.Take(20).Select(i => $"\"k{i}\":{i}")) + ",\"…\":\"+80\"}}", Cut(hundred.ToDictionary(i => "k" + i)));
@@ -186,10 +186,10 @@ namespace Rql.Tests
             {
                 e.Defaults.TimeoutMs = 1000;
                 var watch = System.Diagnostics.Stopwatch.StartNew();
-                var shown = Json(e.Present(new Holder { V = Sword(), }).Items![0]);
+                var shown = Data(e.Present(new Holder { V = Sword(), }).Items![0]);
                 Assert.Equal($"{{\"V\":{SwordText}}}", shown);
                 Assert.Equal(300, e.Present(Enumerable.Range(0, 300).Select(i => new Item { Id = i })).Items!.Count);
-                Assert.EndsWith("99]}", Json(e.Present(new { A = Sword(), B = Enumerable.Range(0, 100).Where(_ => true) }).Items![0]));
+                Assert.EndsWith("99]}", Data(e.Present(new { A = Sword(), B = Enumerable.Range(0, 100).Where(_ => true) }).Items![0]));
                 Assert.True(watch.ElapsedMilliseconds < 3000, watch.ElapsedMilliseconds.ToString());
             }
             Assert.InRange(asked, 3, 100);

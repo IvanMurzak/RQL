@@ -25,10 +25,10 @@ namespace Rql
         private readonly List<Token> _tokens;
         private int _pos;
 
-        private RqlParser(string text)
+        private RqlParser(string text, bool value = false)
         {
             _text = text;
-            _tokens = Lexer.Tokenize(text);
+            _tokens = Lexer.Tokenize(text, references: value);
         }
 
         /// <summary>Parses or throws <see cref="RqlException"/> (code syntax-error / invalid-plan).</summary>
@@ -85,17 +85,28 @@ namespace Rql
 
         /// <summary>
         /// Parses one expression with nothing after it, e.g. a value literal <c>{name: "Lamp", position: [1, 2, 3]}</c>
-        /// (hosts that accept RQL literals outside a query, such as tool arguments). Throws <see cref="RqlException"/>.
+        /// (hosts that accept RQL literals outside a query, such as tool arguments). A reference may be written as results show it,
+        /// <c>Enemy#12(Goblin)</c> (spec §7 "References as text"). Throws <see cref="RqlException"/>.
         /// </summary>
         public static Expr ParseValue(string text)
         {
             if (text == null) throw new ArgumentNullException(nameof(text));
-            var p = new RqlParser(text);
+            var p = new RqlParser(text, value: true);
             if (p.Peek().Kind == TokenKind.End) throw p.Error("empty value", p.Peek());
             var e = p.ParseExpr();
             if (p.Peek().Kind != TokenKind.End) throw p.Error($"unexpected {p.Peek().Describe()} after the value", p.Peek());
             return e;
         }
+
+        /// <summary>Whether a text is a name, or a <c>$name</c>.</summary>
+        public static bool IsName(string text)
+        {
+            int start = text.Length > 1 && text[0] == '$' ? 1 : 0;
+            return text.Length > start && Lexer.IsIdentStart(text[start]) && Lexer.ReadIdent(text, start) == text.Length;
+        }
+
+        /// <summary>Whether a text written without quotes inside a value reads back as that text: a name that is no keyword, or a <c>$name</c>.</summary>
+        public static bool IsWord(string text) => text == "$" || (IsName(text) && !Reserved.Contains(text));
 
         public static bool TryParse(string text, out QueryPlan? plan, out Diagnostic? error)
         {
@@ -721,6 +732,9 @@ namespace Rql
                 case TokenKind.String:
                     Next();
                     return At(new LitExpr((string)t.Value!), start, t.End);
+                case TokenKind.Reference:
+                    Next();
+                    return At(new CallExpr("ref", new[] { (Expr)At(new LitExpr((string)t.Value!), start, t.End) }), start, t.End);
                 case TokenKind.Meta:
                     Next();
                     return At(new PathExpr(t.Text.Length == 0 ? Array.Empty<Segment>() : new[] { Segment.Meta(t.Text) }), start, t.End);

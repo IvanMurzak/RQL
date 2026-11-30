@@ -702,11 +702,11 @@ namespace Rql.Execution
         }
 
         /// <summary>
-        /// Reflection's own objects (types, methods, assemblies): shown as text and never walked, since through them everything
-        /// loaded is reachable (spec §6). Their members can still be named.
+        /// Reflection's own objects (types, methods, assemblies) and delegates: shown as text and never walked, since through them everything
+        /// loaded, or all that a handler's owner holds, is reachable (spec §6). Their members can still be named.
         /// </summary>
         private static bool IsReflectionType(Type t) =>
-            typeof(MemberInfo).IsAssignableFrom(t) || typeof(Assembly).IsAssignableFrom(t) || typeof(Module).IsAssignableFrom(t) || typeof(ParameterInfo).IsAssignableFrom(t);
+            typeof(MemberInfo).IsAssignableFrom(t) || typeof(Assembly).IsAssignableFrom(t) || typeof(Module).IsAssignableFrom(t) || typeof(ParameterInfo).IsAssignableFrom(t) || typeof(Delegate).IsAssignableFrom(t);
 
         public static bool IsScalarType(Type t)
         {

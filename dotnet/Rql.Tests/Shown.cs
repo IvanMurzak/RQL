@@ -27,6 +27,9 @@ namespace Rql.Tests
 
         public static string Json(JsonNode? n) => n == null ? "null" : n.ToJsonString(Raw);
 
+        /// <summary>As <see cref="Json"/> without the "$type" of values in places of another type (TypeOfValuesTests).</summary>
+        public static string Data(JsonNode? n) => System.Text.RegularExpressions.Regex.Replace(Json(n), @"""\$type"":""[^""]*"",?", "");
+
         public static T InTime<T>(Func<T> f)
         {
             var t = Task.Run(f);

@@ -845,6 +845,11 @@ namespace Rql.Execution
                 if (b is string bs && TryParseEnum(model, ea.GetType(), bs, out var ev)) return va.CompareTo(Convert.ToDouble(ev, CultureInfo.InvariantCulture));
                 return JsonCompare(model, kernel, a, b);
             }
+            if (b is Enum right)
+            {
+                if (a is string name && TryParseEnum(model, right.GetType(), name, out var left)) return Compare(model, kernel, left, right);
+                return JsonCompare(model, kernel, a, b);
+            }
             if (V.IsString(a) && V.IsString(b)) return Math.Sign(string.CompareOrdinal(V.AsString(a), V.AsString(b)));
             if (Content.IsJsonValue(a) || Content.IsJsonValue(b)) return JsonCompare(model, kernel, a, b);
             // A text scalar with the value a text stands for.

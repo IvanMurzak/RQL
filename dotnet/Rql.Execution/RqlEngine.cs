@@ -740,7 +740,13 @@ namespace Rql.Execution
         /// A sequence that is endless or too long to count within the default budgets is shown in part, without a <see cref="QueryResult.Total"/>.
         /// </summary>
         /// <param name="expand">0: the value as a query shows it (objects with an identity or a name are references).</param>
-        public QueryResult Present(object? value, int expand = MaxPresentLevels)
+        public QueryResult Present(object? value, int expand = MaxPresentLevels) => Present(value, null, expand);
+
+        /// <summary>
+        /// As <see cref="Present(object, int)"/> for a value of a place declared as <paramref name="declared"/>, such as what a method returns: a
+        /// value of another type shows its <c>"$type"</c> where that is data (spec §6 "Results"), as every member, element and entry does.
+        /// </summary>
+        public QueryResult Present(object? value, Type? declared, int expand = MaxPresentLevels)
         {
             var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(new LitExpr(null), Array.Empty<Stage>()));
             using var running = x.Run();
@@ -755,7 +761,7 @@ namespace Rql.Execution
             }
             if (value == null || info!.Kind == TypeKind.Scalar || info.Kind == TypeKind.Enum)
                 return enc.Scalar(value);
-            var r = info.Kind == TypeKind.List ? enc.Sequence(value) : enc.Items(new List<object?> { value });
+            var r = info.Kind == TypeKind.List ? enc.Sequence(value) : enc.Items(new List<object?> { value }, declared);
             r.CellErrors.AddRange(x.CellErrors);
             return r;
         }

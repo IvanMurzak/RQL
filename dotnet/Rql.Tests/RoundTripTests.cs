@@ -25,6 +25,12 @@ namespace Rql.Tests
         public struct Cell { public int X { get; set; } public long Y { get; set; } }
         public readonly record struct Pair(float A, char B);
         public struct Mixed { public Cell At; public Sides Sides { get; init; } public string? Text; public int[]? Numbers { get; set; } }
+        public interface IAnimal { int Age { get; set; } }
+        public abstract class Animal : IAnimal { public int Age { get; set; } }
+        public class Dog : Animal { public string? Bark { get; set; } }
+        public class Cat : IAnimal { public int Age { get; set; } public Guid Chip { get; set; } }
+        public class Zoo { public IAnimal? First { get; set; } public List<Animal?>? Dogs { get; set; } public Dictionary<string, IAnimal?>? ByName { get; set; } public object? Any { get; set; } public object?[]? All { get; set; } public Item? Base { get; set; } }
+        public class Better : Item { public int Extra { get; set; } }
         public class Named { [RqlId] public Guid Key { get; set; } public (int, string?) Both; public BigInteger Big { get; set; } }
         [System.Runtime.CompilerServices.InlineArray(3)] public struct Three { private short _first; }
 
@@ -39,7 +45,7 @@ namespace Rql.Tests
             {
                 typeof(bool), typeof(byte), typeof(sbyte), typeof(short), typeof(ushort), typeof(int), typeof(uint), typeof(long), typeof(ulong), typeof(float), typeof(double), typeof(decimal), typeof(Half), typeof(Int128), typeof(UInt128), typeof(BigInteger),
                 typeof(char), typeof(string), typeof(DateTime), typeof(DateTimeOffset), typeof(TimeSpan), typeof(DateOnly), typeof(TimeOnly), typeof(Guid), typeof(Uri), typeof(Version), typeof(Sides), typeof(Tone),
-                typeof(Vector3), typeof(Cell), typeof(Pair), typeof(Mixed), typeof(Item), typeof(Rec), typeof(Named), typeof(Three),
+                typeof(Vector3), typeof(Cell), typeof(Pair), typeof(Mixed), typeof(Item), typeof(Rec), typeof(Named), typeof(Three), typeof(Zoo),
             };
 
             private static readonly Type[] KeyTypes =
@@ -106,6 +112,16 @@ namespace Rql.Tests
                 if (t == typeof(Mixed)) return new Mixed { At = (Cell)Value(typeof(Cell))!, Sides = (Sides)_r.Next(8), Text = Text(), Numbers = (int[]?)Value(typeof(int[]), 1) };
                 if (t == typeof(Rec)) return new Rec(_r.Next(), _r.Next(3) == 0 ? null : Text(), (Cell)Value(typeof(Cell))!) { At = (DateTimeOffset?)Value(typeof(DateTimeOffset?)) };
                 if (t == typeof(Named)) return new Named { Key = (Guid)Value(typeof(Guid))!, Both = (_r.Next(), Text()), Big = (BigInteger)Value(typeof(BigInteger))! };
+                if (t == typeof(IAnimal)) return _r.Next(2) == 0 ? Value(typeof(Dog)) : Value(typeof(Cat));
+                if (t == typeof(Animal) || t == typeof(Dog)) return new Dog { Age = _r.Next(99), Bark = Text() };
+                if (t == typeof(Cat)) return new Cat { Age = _r.Next(99), Chip = (Guid)Value(typeof(Guid))! };
+                if (t == typeof(object)) return _r.Next(5) switch { 0 => Value(typeof(Dog)), 1 => Value(typeof(Cell)), 2 => Text(), 3 => _r.Next(2) == 0, _ => null };
+                if (t == typeof(Zoo))
+                    return new Zoo
+                    {
+                        First = (IAnimal?)Value(typeof(IAnimal), 1), Dogs = (List<Animal?>?)Value(typeof(List<Animal>), 1), ByName = (Dictionary<string, IAnimal?>?)Value(typeof(Dictionary<string, IAnimal>), 1), Any = Value(typeof(object), 1),
+                        All = (object?[]?)Value(typeof(object[]), 1), Base = _r.Next(2) == 0 ? null : new Better { Id = _r.Next(), Name = Text(), Extra = 3 },
+                    };
                 if (t == typeof(Item))
                     return new Item
                     {
@@ -193,7 +209,8 @@ namespace Rql.Tests
         }
 
         /// <summary>
-        /// The refusals of what is shown, all of them clear: an empty key (§4.5 "Object literals"). Not generated: cyclic graphs, the
+        /// The refusals of what is shown, all of them clear: an empty key (§4.5 "Object literals"); in the agent text also a text that is
+        /// exactly a marker ("…"), which says that something was left out. Not generated: cyclic graphs, the
         /// host's live objects (their $ref is taken by ref()), numbers beyond a double's range ("NaN", "Infinity"), delegates.
         /// </summary>
         private static bool Known(string error) => error.StartsWith("object keys must not be empty", StringComparison.Ordinal);
@@ -216,12 +233,15 @@ namespace Rql.Tests
                 string? why = null;
                 if (!e.TryEvaluateValue(text, type, out var again, out var error)) why = Known(error!) ? null : "refused: " + System.Text.RegularExpressions.Regex.Replace(error!, @"'[^']*'|\d+", "#");
                 else if (!Same(value, again)) why = "another value";
-                // The agent text leaves quotes out (§6): it may be refused, never be another value.
+                // The agent text of a value with parts is that value too; one of a scalar is its bare text, which a host gives as it is.
                 var cell = AgentFormat.Cell(shown);
-                if (why == null && !(value is string or char) && e.TryEvaluateValue(cell, type, out again, out error) && !Same(value, again))
-                    (why, text) = ("another value as agent text", cell);
+                if (why == null && shown is JsonObject or JsonArray)
+                {
+                    bool taken = e.TryEvaluateValue(cell, type, out again, out error);
+                    if (taken ? !Same(value, again) : !Known(error!) && !error!.StartsWith("unexpected character '…'", StringComparison.Ordinal)) (why, text) = (taken ? "another value as agent text" : "refused as agent text", cell);
+                }
                 if (why == null) continue;
-                failures[why] = (failures.TryGetValue(why, out var f) ? f.count + 1 : 1, f.example ?? $"seed {seed}: {TypeModel.FriendlyName(type)}: {text} ({error})");
+                failures[why] = (failures.TryGetValue(why, out var f) ? f.count + 1 : 1, f.example ?? $"seed {seed}: {TypeModel.FriendlyName(type)}: {error}: {text}");
             }
             Assert.True(failures.Count == 0, string.Join("\n", failures.OrderByDescending(f => f.Value.count).Select(f => $"{f.Value.count}× {f.Key}: {f.Value.example}")));
         }
