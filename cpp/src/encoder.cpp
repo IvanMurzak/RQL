@@ -52,6 +52,13 @@ Json Encoder::inline_object(const Value& obj, int depth) {
         } catch (const std::exception& ex) {
             mv = Value::error("getter-threw", ex.what());
         }
+        // As everywhere, the adapters of the value's type come first.
+        if (mv.is_list() || mv.is_map() || mv.is_object()) {
+            if (auto adapted = adapted_json(mv, depth + 1)) {
+                o.set(m.name, std::move(*adapted));
+                continue;
+            }
+        }
         if (mv.is_list() || mv.is_map()) {
             std::string size = "?";
             try {
@@ -92,17 +99,24 @@ bool Encoder::enter(const void* collection) {
 // Values one item or cell may write out: nested lists of fresh lists multiply per level (the byte budget only drops whole items).
 constexpr int kMaxEncodedValues = 100000;
 
+std::optional<Json> Encoder::adapted_json(const Value& v, int depth) {
+    if (!x_.has_capability(Capability::Encode) || x_.is_dead(v)) return std::nullopt;
+    const auto& encoders = x_.adapters_for(v, Capability::Encode);
+    if (encoders.empty()) return std::nullopt;
+    EncodeContext ctx(*this, depth);
+    return first_answer(encoders, [&](const TypeAdapter& a) { return a.encode(v, ctx); });
+}
+
+Json Encoder::encode_nested(const Value& v, int depth) {
+    if (depth > static_cast<int>(kMaxEncodeNesting) || ++values_ > kMaxEncodedValues) return Json(kEllipsis);
+    return encode(v, depth);
+}
+
 Json Encoder::encode(const Value& v, int depth) {
     if (depth == 0) values_ = 0;
     if (x_.is_dead(v)) return Json();  // destroyed objects encode as null (spec §13 liveness)
     // Adapter encoding first (spec §13): the first adapter that encodes wins.
-    if (x_.has_capability(Capability::Encode)) {
-        const auto& encoders = x_.adapters_for(v, Capability::Encode);
-        if (!encoders.empty()) {
-            EncodeContext ctx(*this, depth);
-            if (auto j = first_answer(encoders, [&](const TypeAdapter& a) { return a.encode(v, ctx); })) return std::move(*j);
-        }
-    }
+    if (auto adapted = adapted_json(v, depth)) return std::move(*adapted);
     if ((v.is_list() || v.is_map() || v.is_struct() || v.is_object()) && ++values_ > kMaxEncodedValues) return Json(kEllipsis);
     switch (v.kind()) {
         case Value::Kind::Missing:

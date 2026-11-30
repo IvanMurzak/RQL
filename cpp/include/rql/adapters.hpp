@@ -291,6 +291,9 @@ private:
     /// self → adapter-target pointer conversion (identity when no upcast is needed).
     std::function<void*(void*)> upcaster() const;
     MemberDescriptor& member(const std::string& name);
+    /// The member to configure; null: another adapter removed it, so nothing is left to configure.
+    MemberDescriptor* configurable(const std::string& name);
+    std::vector<std::string> removed_;
     /// Keep (keep = true) or drop (keep = false) exactly the named members.
     MemberTable& retain(const std::vector<std::string>& names, bool keep);
 };

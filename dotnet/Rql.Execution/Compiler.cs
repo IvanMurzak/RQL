@@ -732,6 +732,10 @@ namespace Rql.Execution
 
         [ThreadStatic] private static int _structDepth;
 
+        private const int MaxListsCompared = 100_000;
+
+        [ThreadStatic] private static int _listsCompared;
+
         /// <summary>
         /// Lists compare by value (spec §4.1): the same length and pairwise equal elements; false as soon as a pair differs,
         /// unknown when no pair differs but one is unknown.
@@ -741,6 +745,12 @@ namespace Rql.Execution
             if (ReferenceEquals(a, b)) return true;
             if (depth >= MaxCompareDepth) return null; // a list nested this deep (or containing itself) is not compared
             bool unknown = false;
+            // A query has its time; a host's own comparison has this many lists (new wrappers on every read double per level).
+            if (Exec.Running == null)
+            {
+                if (depth == 0) _listsCompared = 0;
+                if (++_listsCompared > MaxListsCompared) return null;
+            }
             foreach (var (ea, eb, pair) in V.Zip(a, b))
             {
                 if (!pair) return false; // of different length

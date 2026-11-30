@@ -500,17 +500,13 @@ bool has_factory(Exec& x, const TypeDescriptor* type) {
 /// The value a factory builds for a literal of `type` (host first, then adapters); nullopt: none answered.
 std::optional<Value> create_for_literal(Exec& x, const TypeDescriptor* type, const Value& outer) {
     // A null / missing answer defers to the next factory, like no answer.
-    auto answered = [](std::optional<Value>& m) {
-        if (m && (m->is_null() || m->is_missing())) m.reset();
-        return m.has_value();
-    };
-    std::optional<Value> made;
+    const auto answered = [](const std::optional<Value>& m) { return m && !m->is_null() && !m->is_missing(); };
     if (const auto& host = x.engine.mutations().create_for_literal) {
-        made = host(*type, outer);
+        auto made = host(*type, outer);
         if (answered(made)) return made;
     }
     for (const TypeAdapter* ad : x.adapters_for(type, Capability::Factory)) {
-        made = ad->create_for_literal(*type, outer);
+        auto made = ad->create_for_literal(*type, outer);
         if (answered(made)) return made;
     }
     return std::nullopt;
@@ -670,6 +666,17 @@ bool enum_value_ok(Exec& x, const TypeDescriptor& type, int64_t v) {
     return false;
 }
 
+/// A type of its adapter may have a null; one that is not asked for null, or fails at it, has none.
+bool adapter_null(Exec& x, const Value& null, const TypeDescriptor* target, Value& made) {
+    for (const TypeAdapter* ad : x.adapters_for(target, Capability::Coerce)) {
+        std::string reason;
+        AdapterOutcome outcome = AdapterOutcome::Failed;
+        if (capture_failure([&] { outcome = ad->coerce(null, *target, made, reason); })) return false;
+        if (outcome != AdapterOutcome::NotHandled) return outcome == AdapterOutcome::Ok && !made.is_null() && is_instance_of(made, target);
+    }
+    return false;
+}
+
 std::optional<Value> coerce_impl(Exec& x, const Value& v, const TypeDescriptor* target, bool nullable, std::string& why, bool probe, int& depth,
                                  const Value& outer) {
     depth = 0;
@@ -679,6 +686,8 @@ std::optional<Value> coerce_impl(Exec& x, const Value& v, const TypeDescriptor* 
     }
     if (v.is_null()) {
         if (nullable || !target || (target->kind == TypeKind::Scalar && target->scalar == ScalarKind::Any)) return Value::null();
+        Value adapted;
+        if (adapter_null(x, v, target, adapted)) return adapted;
         why = "null is not allowed for " + target->friendly_name();
         return std::nullopt;
     }

@@ -1164,6 +1164,9 @@ namespace Rql.Execution
             [typeof(string)] = "string", [typeof(char)] = "char", [typeof(object)] = "object",
         };
 
+        /// <summary>The type a C# keyword names; null: none.</summary>
+        internal static Type? AliasOf(string name) => Aliases.FirstOrDefault(a => a.Value == name).Key;
+
         /// <summary>C#-like readable type name: List&lt;Component&gt;, int?, Vector3.</summary>
         public static string FriendlyName(Type t) => Friendly(t, n => n.Name);
 

@@ -420,6 +420,8 @@ class Encoder {
 public:
     explicit Encoder(Exec& x) : x_(x) {}
     Json encode(const Value& v, int depth = 0);
+    /// What an adapter asks for: it may write out a collection itself, whose elements may be new wrappers of it on every read.
+    Json encode_nested(const Value& v, int depth);
     Json summary(const Value& obj);
     /// `receipt`: a set / call receipt (spec §8): when the byte budget shortens it, the hint says that every change was made
     /// (or, on a dry run, checked) instead of suggesting paging, which would repeat the mutation.
@@ -431,6 +433,8 @@ public:
 private:
     Exec& x_;
     Json inline_object(const Value& obj, int depth);
+    /// What the type's adapters show; empty: they all defer.
+    std::optional<Json> adapted_json(const Value& v, int depth);
     /// The lists and maps being encoded: one nested in itself, or nested deeper than 32 levels, encodes as "…"
     /// instead of recursing forever (spec §6).
     std::vector<const void*> open_;

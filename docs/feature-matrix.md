@@ -41,6 +41,8 @@ by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++]
 | JSON values and converters' objects compare by what they show (§4.1, ADR-0018) | ✅ | n/a | n/a |
 | Size of a value (§6, ADR-0019): items, cells, scalars | ✅ `EngineDefaults.MaxValueBytes`, presented items too | ✅ `maxValueBytes` | ✅ `max_value_bytes` |
 | Wrapped members (§13, ADR-0019) | ✅ `MemberTable.Wrap` | ✅ `wrap` | ✅ `wrap` (its callbacks get the own accessor) |
+| Collectible contexts unload (ADR-0020); constructed generic types in `"$type"` (§4.5) | ✅ | n/a | n/a |
+| Adapters show members of inline objects, may have a null for their struct, a removed member is configured (§6, §8, §13) | ✅ | ✅ | ✅ |
 | Base-library getters with effects and reflection objects explicit-only (§3, §6) | ✅ | n/a | n/a (no reflection) |
 | `MutationRecord.Owners` (enclosing-object chain for host undo) | ✅ | — pending | — pending |
 | Copy-on-read write-back through objects inside the copy | ✅ | — pending | — pending |

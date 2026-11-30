@@ -3289,6 +3289,58 @@ void wrap_tests() {
     check(r.ok && r.value.dump().size() <= 5000 && r.diagnostics.size() == 1, "size: the host's limit");
 }
 
+struct HostPath {
+    std::string Text = "/root";
+};
+struct HostVariant {
+    std::string Text;
+};
+struct HostScript {
+    HostPath Path;
+    HostPath* Ptr = nullptr;
+    HostVariant One;
+    int Speed = 4;
+};
+
+void host_tests() {
+    rql::TypeRegistry reg;
+    reg.object<HostPath>("HostPath").member("Text", &HostPath::Text);
+    reg.structure<HostVariant>("HostVariant").member("Text", &HostVariant::Text);
+    reg.object<HostScript>("HostScript").member("Ptr", &HostScript::Ptr).member("One", &HostScript::One).member("Speed", &HostScript::Speed);
+    HostScript script;
+    script.Ptr = &script.Path;
+    rql::Engine e(reg);
+    e.add_object_source("s", &script);
+    e.mutations().enabled = true;
+    rql::TypeRegistry* rp = &reg;
+    rql::TypeAdapter path;
+    path.target = reg.descriptor<HostPath>();
+    path.encode = [rp](const rql::Value& v, const rql::EncodeContext&) -> std::optional<Json> { return Json(rql::value_as<HostPath>(*rp, v)->Text); };
+    e.add_adapter(std::move(path));
+    rql::TypeAdapter variant;
+    variant.target = reg.descriptor<HostVariant>();
+    variant.coerce = [rp](const rql::Value& v, const rql::TypeDescriptor&, rql::Value& out, std::string&) {
+        if (!v.is_null()) return rql::AdapterOutcome::NotHandled;
+        HostVariant nil{"nil"};
+        out = rql::Traits<HostVariant>::get(*rp, nil);
+        return rql::AdapterOutcome::Ok;
+    };
+    e.add_adapter(std::move(variant));
+    rql::TypeAdapter hides;
+    hides.target = reg.descriptor<HostScript>();
+    hides.configure_members = [](rql::MemberTable& t) { t.hide({"Speed"}); };
+    e.add_adapter(std::move(hides));
+    rql::TypeAdapter again;
+    again.target = reg.descriptor<HostScript>();
+    again.configure_members = [](rql::MemberTable& t) { t.hide({"Speed"}).read_only({"Speed"}).explicit_only({"Speed"}).reference({"Speed"}); };
+    e.add_adapter(std::move(again));
+    auto r = arun(e, R"J({"rql":"0.1","source":{"path":["s"]},"stages":[]})J");
+    check(r.ok && (*r.items)[0].find("Ptr") && (*r.items)[0].find("Ptr")->is_string() && (*r.items)[0].find("Ptr")->as_string() == "/root" && !(*r.items)[0].find("Speed"),
+          "host: adapters show members of objects, a removed member is configured: " + (r.ok ? (*r.items)[0].dump() : r.diagnostics[0].message));
+    r = arun(e, R"J({"rql":"0.1","source":{"path":["s"]},"stages":[{"op":"set","assign":[{"target":{"path":["One"]},"value":{"lit":null}}]}]})J", true);
+    check(r.ok && script.One.Text == "nil", "host: an adapter may take null for its struct: " + (r.ok ? script.One.Text : r.diagnostics[0].message));
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) repo_root = argv[1];
     try {
@@ -3312,6 +3364,7 @@ int main(int argc, char** argv) {
         write_only_tests();
         argument_tests();
         wrap_tests();
+        host_tests();
     } catch (const std::exception& ex) {
         std::cout << "FATAL " << ex.what() << "\n";
         return 2;

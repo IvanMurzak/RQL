@@ -961,10 +961,14 @@ namespace Rql.Execution
         private sealed class Subtypes
         {
             private readonly Dictionary<string, TypeRef[]> _byName;
-            public Subtypes(int assemblies, Dictionary<string, TypeRef[]> byName) { Assemblies = assemblies; _byName = byName; }
+            private readonly Type _target;
+            public Subtypes(int assemblies, Type target, Dictionary<string, TypeRef[]> byName) { Assemblies = assemblies; _target = target; _byName = byName; }
             /// <summary>The assemblies that were loaded.</summary>
             public int Assemblies { get; }
             public Type[] Named(string name) => _byName.TryGetValue(name, out var hits) ? Live(hits).ToArray() : Array.Empty<Type>();
+            /// <summary>A constructed generic type by its C#-like name, "Pair&lt;int, Vector3&gt;".</summary>
+            public Type[] Constructed(TypeModel model, string name) => name.IndexOf('<') > 0 ? TypeNames.Find(model, name).Where(Concrete).ToArray() : Array.Empty<Type>();
+            private bool Concrete(Type t) => !t.IsAbstract && !t.IsInterface && !t.ContainsGenericParameters && _target.IsAssignableFrom(t);
             public IEnumerable<Type> All => _byName.Values.SelectMany(Live).Distinct();
             private static IEnumerable<Type> Live(TypeRef[] types) => types.Select(t => t.Type).Where(t => t != null)!;
         }
@@ -1076,8 +1080,9 @@ namespace Rql.Execution
                 if (!(typeName is string tn)) { why = "\"$type\" must be a type name string"; return false; }
                 int loaded = LoadedAssemblies();
                 if (!SubtypeIndex.TryGetValue(target, out var subtypes) || subtypes.Assemblies != loaded)
-                    SubtypeIndex.Set(target, subtypes = new Subtypes(loaded, BuildSubtypeIndex(target)));
+                    SubtypeIndex.Set(target, subtypes = new Subtypes(loaded, target, BuildSubtypeIndex(target)));
                 var found = subtypes.Named(tn).Where(t => !model.IsExcludedType(t)).ToArray();
+                if (found.Length == 0) found = subtypes.Constructed(model, tn).Where(t => !model.IsExcludedType(t)).ToArray();
                 // The host's display name of a type (spec §13) names it too.
                 if (found.Length == 0 && model.TypeDisplayName != null)
                     found = subtypes.All.Where(t => !model.IsExcludedType(t) && model.NameOf(t) == tn).ToArray();
@@ -1591,6 +1596,31 @@ namespace Rql.Execution
 
         private static bool IsLiteral(object? v) => v is string || v is bool || v is double || v is ObjectValue || v is List<object?> || ((v is long || v is ulong) && V.Exact(v) != null);
 
+        /// <summary>The first answer of the target type's adapters.</summary>
+        private static AdapterOutcome ByAdapters(RqlKernel kernel, object? v, Type target, bool probe, object? outer, out object? result, out string why)
+        {
+            why = "";
+            foreach (var ad in kernel.Types.Info(target).CoerceAdapters)
+            {
+                // An adapter that asks the kernel for its own target type (to reuse the default behaviour) is skipped.
+                if (!RqlKernel.Enter(ad, target, RqlKernel.OpCoerce)) continue;
+                AdapterOutcome outcome;
+                string? reason;
+                var (ambient, ambientProbe) = (RqlKernel.AmbientOuter, RqlKernel.AmbientProbe);
+                // The adapter's nested kernel coercions build for the same owner, and inside a probe they only check (spec §8).
+                (RqlKernel.AmbientOuter, RqlKernel.AmbientProbe) = (outer, probe);
+                try { outcome = ad.TryCoerce(v, target, kernel, out result, out reason); }
+                finally { RqlKernel.Exit(); (RqlKernel.AmbientOuter, RqlKernel.AmbientProbe) = (ambient, ambientProbe); }
+                if (outcome == AdapterOutcome.NotHandled) continue;
+                if (outcome == AdapterOutcome.Failed) why = reason ?? "rejected by " + ad.Name;
+                else if (result != null && !target.IsInstanceOfType(result))
+                    throw new InvalidOperationException($"adapter {ad.Name} coerced to {result.GetType().Name}, not {target.Name}");
+                return outcome;
+            }
+            result = null;
+            return AdapterOutcome.NotHandled;
+        }
+
         /// <param name="conversion">The converter of the member the value is for; null: that of the target type, if any.</param>
         private static bool Convert(RqlKernel kernel, object? v, Type target, bool probe, object? outer, out object? result, out string why, out int depth, JsonConversion? conversion = null)
         {
@@ -1609,6 +1639,11 @@ namespace Rql.Execution
                 conversion ??= model.Info(target).ReadConversion;
                 if (conversion != null && !target.IsEnum) return ReadJson(kernel, conversion, null, target, probe, out result, out why);
                 why = "null is not allowed for " + TypeModel.FriendlyName(target);
+                // A type of its adapter may have a null (an engine's variant); one that is not asked for null, or fails at it, has none.
+                if ((model.Caps & AdapterCaps.Coerce) == 0 || model.Info(target).CoerceAdapters.Length == 0 || !kernel.Allows(RqlKernel.Tier.All)) return false;
+                try { if (ByAdapters(kernel, null, target, probe, outer, out result, out _) == AdapterOutcome.Ok && result != null) return true; }
+                catch (Exception ex) when (V.Host(ex)) { }
+                result = null;
                 return false;
             }
             if (under != null) target = under;
@@ -1616,32 +1651,13 @@ namespace Rql.Execution
             if ((conversion == null || !IsLiteral(v)) && (target == typeof(object) || target.IsInstanceOfType(v))) { result = v; return true; }
 
             if ((model.Caps & AdapterCaps.Coerce) != 0)
-            {
-                foreach (var ad in model.Info(target).CoerceAdapters)
+                switch (ByAdapters(kernel, v, target, probe, outer, out result, out var reason))
                 {
-                    // An adapter that asks the kernel for its own target type (to reuse the default behaviour) is skipped.
-                    if (!RqlKernel.Enter(ad, target, RqlKernel.OpCoerce)) continue;
-                    AdapterOutcome outcome;
-                    object? adapted;
-                    string? reason;
-                    var (ambient, ambientProbe) = (RqlKernel.AmbientOuter, RqlKernel.AmbientProbe);
-                    // The adapter's nested kernel coercions build for the same owner, and inside a probe they only check (spec §8).
-                    (RqlKernel.AmbientOuter, RqlKernel.AmbientProbe) = (outer, probe);
-                    try { outcome = ad.TryCoerce(v, target, kernel, out adapted, out reason); }
-                    finally { RqlKernel.Exit(); (RqlKernel.AmbientOuter, RqlKernel.AmbientProbe) = (ambient, ambientProbe); }
-                    switch (outcome)
-                    {
-                        case AdapterOutcome.Ok:
-                            if (adapted != null && !target.IsInstanceOfType(adapted))
-                                throw new InvalidOperationException($"adapter {ad.Name} coerced to {adapted.GetType().Name}, not {target.Name}");
-                            result = adapted;
-                            return true;
-                        case AdapterOutcome.Failed:
-                            why = reason ?? "rejected by " + ad.Name;
-                            return false;
-                    }
+                    case AdapterOutcome.Ok: return true;
+                    case AdapterOutcome.Failed:
+                        why = reason;
+                        return false;
                 }
-            }
 
             // The host's text form for struct / object types no adapter handled (spec §8).
             if (kernel.TextCoercion != null && V.IsString(v) && target != typeof(string) && !target.IsEnum && !target.IsPrimitive

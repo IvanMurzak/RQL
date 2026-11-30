@@ -202,6 +202,19 @@ export class Encoder {
     return rest ?? (failed !== undefined ? '?' : '0');
   }
 
+  /** What the type's adapters show; undefined: they all defer. */
+  private adapted(v: object, info: TypeInfo, depth: number): JsonValue | undefined {
+    const adapters = info.adapterSet.encode;
+    if (adapters.length === 0) return undefined;
+    const ctx: EncodeContext = {
+      depth,
+      // An adapter may write out a collection itself, whose elements may be new wrappers of it on every read.
+      encodeValue: (o) => (depth >= MAX_COMPARE_DEPTH || ++this.values > MAX_VALUES ? '…' : this.encode(o, depth + 1)),
+      summary: (o) => this.summary(o, this.x.types.infoOf(o)),
+    };
+    return firstAnswer(adapters, (a) => a.encode!(v, ctx));
+  }
+
   encode(v: unknown, depth = 0): JsonValue {
     if (depth === 0) {
       this.x.beginOutput();
@@ -210,16 +223,8 @@ export class Encoder {
     if (v === null || v === undefined || v === MISSING || v === UNKNOWN) return null;
     if (this.x.dead(v)) return null; // final guard: destroyed objects encode as null (spec §13)
     if (typeof v === 'object' && this.x.types.hasCapability('encode')) {
-      const adapters = this.x.types.infoOf(v).adapterSet.encode;
-      if (adapters.length > 0) {
-        const ctx: EncodeContext = {
-          depth,
-          encodeValue: (o) => this.encode(o, depth + 1),
-          summary: (o) => this.summary(o, this.x.types.infoOf(o)),
-        };
-        const n = firstAnswer(adapters, (a) => a.encode!(v, ctx));
-        if (n !== undefined) return n;
-      }
+      const n = this.adapted(v, this.x.types.infoOf(v), depth);
+      if (n !== undefined) return n;
     }
     switch (typeof v) {
       case 'boolean':
@@ -306,6 +311,14 @@ export class Encoder {
       const mv = read(m, o);
       if (typeof mv === 'object' && mv !== null && !(mv instanceof ErrorValue)) {
         const mi = this.x.types.infoOf(mv);
+        // As everywhere, the adapters of the value's type come first.
+        if ((mi.isList || mi.isMap || mi.isObject) && this.x.types.hasCapability('encode') && mi.adapterSet.encode.length > 0) {
+          const adapted = this.adapted(mv, mi, depth + 1);
+          if (adapted !== undefined) {
+            put(obj, m.name, adapted);
+            continue;
+          }
+        }
         if (mi.isList || mi.isMap) {
           const tn = m.type !== 'any' ? friendlyName(m.type, this.x.types) : mi.shortName;
           put(obj, m.name, `${tn}[${this.sizeText(mv, mi)}]`);

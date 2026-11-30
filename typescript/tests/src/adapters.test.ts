@@ -336,3 +336,46 @@ test('a value has a size: what is left out is counted and reported (spec §6)', 
   e.defaults.maxValueBytes = 5000;
   assert.ok(utf8(e.execute('d | max Text').value) <= 5000);
 });
+
+test('adapters: members of objects, a null of their own, removed members, wrappers on every read', () => {
+  class Path {
+    Text = '/root';
+    Value = 1;
+  }
+  class Variant {
+    text = '';
+  }
+  class Script {
+    Path = new Path();
+    One = new Variant();
+    Many: Variant[] = [];
+    Speed = 4;
+  }
+  class Wrapper {
+    *[Symbol.iterator](): Generator<Wrapper> {
+      yield new Wrapper();
+      yield new Wrapper();
+    }
+  }
+  const types = new TypeModel()
+    .register(Path, { members: [{ name: 'Text', type: t.string }, { name: 'Value', type: t.int }] })
+    .register(Variant, { kind: 'struct', members: [{ name: 'text', type: t.string }] })
+    .register(Script, { members: [{ name: 'Path', type: t.of(Path) }, { name: 'One', type: t.of(Variant) }, { name: 'Many', type: t.list(t.of(Variant)) }, { name: 'Speed', type: t.int }] });
+  const script = new Script();
+  const e = new RqlEngine({ types })
+    .addSource('s', () => script)
+    .addSource('w', () => ({ a: new Wrapper() }))
+    .addAdapter({ target: Path, encode: (p) => p.Text })
+    .addAdapter({ target: Wrapper, encode: (w, ctx) => [...w].map((x) => ctx.encodeValue(x)) })
+    .addAdapter({ target: Variant, coerce: (v) => ({ ok: true, value: Object.assign(new Variant(), { text: v === null ? 'nil' : String(v) }) }) })
+    .addAdapter({ target: Script, priority: -1, members: (m) => m.hide('Speed') })
+    .addAdapter({ target: Script, members: (m) => m.hide('Speed').readOnly('Speed').explicitOnly('Speed') });
+  e.mutations.enabled = true;
+  assert.equal((e.execute('s | select $').rows![0]![0] as { Path: unknown }).Path, '/root');
+  const r = e.execute('s | set One = null, Many = [null, 5]', undefined, { allowMutation: true, dryRun: false });
+  assert.equal(r.ok, true, r.diagnostics[0]?.message);
+  assert.deepEqual([script.One.text, script.Many.map((v) => v.text)], ['nil', ['nil', '5']]);
+  const w = e.execute('w | select a');
+  assert.ok(w.ok, w.diagnostics[0]?.message);
+  assert.equal(e.execute('s | select Speed').diagnostics[0]?.code, 'unknown-member');
+});

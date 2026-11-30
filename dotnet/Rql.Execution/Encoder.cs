@@ -48,7 +48,8 @@ namespace Rql.Execution
             _forKeys = forKeys;
             _expand = expand;
             _full = expand > 0;
-            _encode = Encode;
+            // An adapter may write out a collection itself, whose elements may be new wrappers of it on every read: no identity ends that.
+            _encode = (v, depth) => depth > Compiler.MaxCompareDepth || Spent() ? Cut() : Encode(v, depth);
             _summary = o => Summary(o, _x.Types.Info(o.GetType()));
         }
 
@@ -579,6 +580,12 @@ namespace Rql.Execution
                 if (mv != null && !(mv is string) && !(mv is RqlError) && !(mv is Missing) && m.Conversion == null
                     && _x.Types.Info(mv.GetType()) is var mi && mi.WriteConversion == null && (!mi.IsContent || mi.IsList || mi.IsMap))
                 {
+                    // As everywhere, the adapters of the value's type come first.
+                    if ((_x.Types.Caps & AdapterCaps.Encode) != 0 && (mi.IsList || mi.IsMap || mi.IsObject) && Adapted(mv, mi, depth + 1) is JsonNode adapted)
+                    {
+                        obj[m.Name] = Charged(adapted);
+                        continue;
+                    }
                     if ((mi.IsList || mi.IsMap) && depth < Levels)
                     {
                         var part = Encode(mv, depth + 1);

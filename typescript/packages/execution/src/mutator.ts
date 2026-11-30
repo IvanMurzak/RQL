@@ -1159,6 +1159,19 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
   if (v === null || v === undefined) {
     const reference = typeof t === 'object' && !(t instanceof EnumType) && (t.kind === 'list' || t.kind === 'map' || (t.kind === 'class' && model.infoForCtor(t.ctor)?.kind !== 'struct'));
     if (isNullable(target) || reference) return { ok: true, value: null };
+    // A type of its adapter may have a null; one that is not asked for null, or fails at it, has none.
+    if (typeof t === 'object' && !(t instanceof EnumType) && t.kind === 'class' && model.hasCapability('coerce')) {
+      try {
+        for (const ad of model.adapterSetFor(t.ctor).coerce) {
+          const r = ad.coerce!(null, t.ctor);
+          if (r === undefined) continue;
+          if (r.ok && r.value !== null && r.value !== undefined && isInstance(model, r.value, t.ctor, model.infoForCtor(t.ctor))) return { ok: true, value: r.value };
+          break;
+        }
+      } catch (e) {
+        if (e instanceof RqlError) throw e;
+      }
+    }
     return { ok: false, why: 'null is not allowed for ' + friendlyName(target, model) };
   }
   if (t === 'any') return { ok: true, value: v };

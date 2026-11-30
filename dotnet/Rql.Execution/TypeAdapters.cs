@@ -384,11 +384,16 @@ namespace Rql.Execution
         /// <summary>Names (any case) of the members removed so far; null: none.</summary>
         internal HashSet<string>? Removed { get; private set; }
 
+        private bool IsRemoved(string name) => _removed.Contains(name);
+
+        private readonly HashSet<string> _removed = new HashSet<string>(StringComparer.Ordinal);
+
         // A misspelt name would silently leave a member exposed (e.g. Hide("Pasword")): configuring is all-or-error.
-        private void RequireAll(string[] names)
+        // What another adapter removed is configured already: nothing is left of it to expose.
+        private void RequireAll(string[] names, bool present = false)
         {
             foreach (var n in names)
-                if (!_members.Any(m => m.Name == n)) throw new ArgumentException($"type {_type.Name} has no member '{n}' to configure");
+                if (!_members.Any(m => m.Name == n) && (present || !IsRemoved(n))) throw new ArgumentException($"type {_type.Name} has no member '{n}' to configure");
         }
 
         public MemberTable ReadOnly(params string[] names) => Change(names, m => m.With(canWrite: false, writeDenied: true));
@@ -399,6 +404,7 @@ namespace Rql.Execution
             foreach (var m in _members.Where(hide).ToList())
             {
                 _members.Remove(m);
+                _removed.Add(m.Name);
                 (Removed ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(m.Name);
             }
             return this;
@@ -427,10 +433,10 @@ namespace Rql.Execution
         internal string? DisplayName { get; private set; }
 
         /// <summary>The member used for stable refs <c>Type#id</c> (default: [RqlId], then <c>Id</c>).</summary>
-        public MemberTable Identity(string name) { RequireAll(new[] { name }); IdentityName = name; return this; }
+        public MemberTable Identity(string name) { RequireAll(new[] { name }, present: true); IdentityName = name; return this; }
 
         /// <summary>The member shown as <c>name</c> in summaries (default: [RqlDisplay], then a string <c>Name</c>; e.g. Unity's lowercase <c>name</c>).</summary>
-        public MemberTable Display(string name) { RequireAll(new[] { name }); DisplayName = name; return this; }
+        public MemberTable Display(string name) { RequireAll(new[] { name }, present: true); DisplayName = name; return this; }
 
         /// <summary>Mark non-owning references (generic recurse and snapshots do not follow them).</summary>
         public MemberTable Reference(params string[] names) => Change(names, m => m.With(owning: false));
@@ -458,6 +464,7 @@ namespace Rql.Execution
             foreach (var n in names)
             {
                 int i = _members.FindIndex(m => m.Name == n);
+                if (i < 0 && IsRemoved(n)) continue;
                 if (i < 0) throw new ArgumentException($"type {_type.Name} has no member '{n}' to configure");
                 _members[i] = change(_members[i]);
             }

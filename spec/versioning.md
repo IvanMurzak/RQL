@@ -194,3 +194,7 @@
   `maxValueBytes` (32 768, a host setting) is shortened with markers and an `output-truncated` warning (§6 "Size of a value") —
   **behaviour change**: such values were returned whole. Display numbers are exact (§6) — **behaviour change**: text showed 15 digits.
   Exact numbers compare with every digit of a literal however it is written (§12) and objects in map keys are references (§8; .NET). Adapters may wrap members (§13).
+* For engine bindings (protocol stays `0.1`; no new error code, no plan change): adapters show the members of inline objects (§6; only their
+  values elsewhere) — **behaviour change**: such members showed their own members; an adapter may make a struct of null (§8); configuring a member that another
+  adapter removed changes nothing (§13; it was `internal-error`); `"$type"` names constructed generic types (§4.5; .NET); RQL keeps no
+  collectible assembly context alive (ADR-0020; .NET).

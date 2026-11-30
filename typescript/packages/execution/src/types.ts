@@ -1478,13 +1478,13 @@ class MemberTableImpl implements MemberTable<object> {
   }
 
   identity(name: string): this {
-    this.requireAll([name]);
+    this.requireAll([name], true);
     this.identityName = name;
     return this;
   }
 
   display(name: string): this {
-    this.requireAll([name]);
+    this.requireAll([name], true);
     this.displayName = name;
     return this;
   }
@@ -1589,8 +1589,8 @@ class MemberTableImpl implements MemberTable<object> {
   }
 
   /** A typo in hide("Pasword") must not leave Password exposed: unknown names are a host bug. */
-  private requireAll(names: readonly string[]): void {
-    for (const n of names) if (!this.has(n)) throw new Error(`type ${this.typeName} has no member '${n}' to configure`);
+  private requireAll(names: readonly string[], present = false): void {
+    for (const n of names) if (!this.has(n) && (present || !this.removed.has(n))) throw new Error(`type ${this.typeName} has no member '${n}' to configure`);
   }
 
   readOnly(...names: string[]): this {
@@ -1609,13 +1609,18 @@ class MemberTableImpl implements MemberTable<object> {
     return this.change([name], (m) => m.with({ description }));
   }
 
+  /** What another adapter removed is configured already. */
+  private readonly removed = new Set<string>();
+
   private retain(keep: (m: MemberAccessor) => boolean): void {
+    for (const m of this.list) if (!keep(m)) this.removed.add(m.name);
     retainInPlace(this.list, keep);
   }
 
   private change(names: readonly string[], f: (m: MemberAccessor) => MemberAccessor): this {
     for (const n of names) {
       const i = this.list.findIndex((m) => m.name === n);
+      if (i < 0 && this.removed.has(n)) continue;
       // A host bug: the query fails with internal-error.
       if (i < 0) throw new Error(`type ${this.typeName} has no member '${n}' to configure`);
       this.list[i] = f(this.list[i]!);
