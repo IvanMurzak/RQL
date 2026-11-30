@@ -48,6 +48,7 @@ namespace Rql.Execution
 
         public static object Make(Type t) => Activator.CreateInstance(t)!;
 
+#if NET8_0_OR_GREATER
         public static object?[] Read(object value) => (object?[])Call(nameof(ReadElements), value.GetType(), value, null)!;
 
         /// <summary>Puts the elements, as many as it has, into a boxed value.</summary>
@@ -63,7 +64,6 @@ namespace Rql.Execution
             catch (TargetInvocationException ex) when (ex.InnerException != null) { throw ex.InnerException; }
         }
 
-#if NET8_0_OR_GREATER
         private static object?[] ReadElements<TArray, T>(object value, object?[] into) where TArray : struct
         {
             ref T first = ref Unsafe.As<TArray, T>(ref Unsafe.Unbox<TArray>(value));
@@ -76,6 +76,11 @@ namespace Rql.Execution
             ref T first = ref Unsafe.As<TArray, T>(ref Unsafe.Unbox<TArray>(value));
             for (int i = 0; i < from.Length; i++) Unsafe.Add(ref first, i) = (T)from[i]!;
         }
+#else
+        // Never a list there (IsReadable).
+        public static object?[] Read(object value) => throw new NotSupportedException();
+
+        public static void Write(object value, object?[] elements) => throw new NotSupportedException();
 #endif
     }
 }

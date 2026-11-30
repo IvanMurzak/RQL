@@ -20,9 +20,9 @@ namespace Rql.Execution
 
     public sealed class MemberAccessor
     {
-        internal MemberAccessor(MemberInfo member, Type type, Func<object, object?> getter, bool canWrite, bool owning, int order)
+        internal MemberAccessor(MemberInfo member, Type type, LazyGetter getter, bool canWrite, bool owning, int order)
         {
-            Member = member; Name = member.Name; Type = type; Getter = getter; CanWrite = canWrite; Owning = owning; Order = order;
+            Member = member; Name = member.Name; Type = type; _getter = getter; CanWrite = canWrite; Owning = owning; Order = order;
             DeclaringType = member.DeclaringType!;
             Description = member.GetCustomAttribute<RqlDescriptionAttribute>()?.Text;
             WriteDenied = member.IsDefined(typeof(RqlReadOnlyAttribute));
@@ -30,7 +30,7 @@ namespace Rql.Execution
 
         private MemberAccessor(MemberAccessor m, Func<object, object?>? getter = null)
         {
-            Member = m.Member; Name = m.Name; Type = m.Type; Getter = getter ?? m.Getter; CanWrite = m.CanWrite; Owning = m.Owning; Order = m.Order;
+            Member = m.Member; Name = m.Name; Type = m.Type; _getter = getter != null ? new LazyGetter(getter) : m._getter; CanWrite = m.CanWrite; Owning = m.Owning; Order = m.Order;
             DeclaringType = m.DeclaringType; Description = m.Description; ExplicitOnly = m.ExplicitOnly; Setter = m.Setter; Validate = m.Validate;
             CopyOnRead = m.CopyOnRead; WriteDenied = m.WriteDenied; CanRead = m.CanRead;
             Stored = m.Stored; InitOnly = m.InitOnly; IsIdentity = m.IsIdentity;
@@ -50,7 +50,7 @@ namespace Rql.Execution
 
         private MemberAccessor(string name, Type type, Type declaring, Func<object, object?> get, int order)
         {
-            Name = name; Type = type; DeclaringType = declaring; Getter = get; Order = order;
+            Name = name; Type = type; DeclaringType = declaring; _getter = new LazyGetter(get); Order = order;
         }
 
         /// <summary>The getter of a write-only member (a set-only property): reading one is always a caller's mistake.</summary>
@@ -78,7 +78,9 @@ namespace Rql.Execution
         public Type DeclaringType { get; }
         public Type Type { get; }
         /// <summary>Reads the member; throws <see cref="InvalidOperationException"/> when <see cref="CanRead"/> is false.</summary>
-        public Func<object, object?> Getter { get; }
+        public Func<object, object?> Getter => _getter.Read;
+        private readonly LazyGetter _getter;
+        internal bool IsCompiled => !_getter.IsPending;
         /// <summary>Reads what is stored, destroyed objects included, so a failed change can put it back; null: the same as <see cref="Getter"/>.</summary>
         internal Func<object, object?>? Stored { get; private set; }
         /// <summary>
@@ -160,6 +162,29 @@ namespace Rql.Execution
         }
 
         private bool CanWriteReflected => Member is FieldInfo f ? !f.IsInitOnly && !f.IsLiteral : ((PropertyInfo)Member!).SetMethod != null;
+    }
+
+    /// <summary>A getter that may be compiled when a value is first read; from then on it is called directly.</summary>
+    internal sealed class LazyGetter
+    {
+        public LazyGetter(Func<object, object?> read) { Read = read; }
+
+        /// <param name="make">Makes the getter; called once, by the first read (or by two that race).</param>
+        public LazyGetter(Func<Func<object, object?>> make)
+        {
+            IsPending = true;
+            Read = o =>
+            {
+                Read = make();
+                IsPending = false;
+                return Read(o);
+            };
+        }
+
+        public Func<object, object?> Read { get; private set; }
+
+        /// <summary>Nothing was read yet.</summary>
+        public bool IsPending { get; private set; }
     }
 
     public sealed class TypeInfo
@@ -342,6 +367,12 @@ namespace Rql.Execution
             }
         }
 
+        private void Forget()
+        {
+            _cache.Clear();
+            _enumTexts.Clear();
+        }
+
         private Func<Type, bool>? _excluded;
 
         /// <summary>
@@ -353,7 +384,7 @@ namespace Rql.Execution
             if (ReferenceEquals(this, Shared)) throw new InvalidOperationException("the shared type model cannot be configured");
             var prev = _excluded;
             _excluded = prev == null ? excluded : t => prev(t) || excluded(t);
-            _cache.Clear();
+            Forget();
         }
 
         /// <summary>Whether <paramref name="t"/> is an excluded type (spec §13 exclusion); such types are never constructed either.</summary>
@@ -382,7 +413,7 @@ namespace Rql.Execution
         internal Func<Type, IReadOnlyDictionary<string, string>?>? EnumAliases
         {
             get => _enumAliases;
-            set { _enumAliases = value; _aliasCache.Clear(); }
+            set { _enumAliases = value; _aliasCache.Clear(); _enumTexts.Clear(); }
         }
 
         /// <summary>The host's alias names of <paramref name="enumType"/>'s entries (cached), or null.</summary>
@@ -392,13 +423,24 @@ namespace Rql.Execution
             return hook == null ? null : _aliasCache.GetOrAdd(enumType, t => hook(t));
         }
 
+        // What texts mean for an enum, null: nothing; bounded.
+        private readonly ConcurrentDictionary<(Type, string), object?> _enumTexts = new ConcurrentDictionary<(Type, string), object?>();
+
+        internal bool TryEnumText(Type type, string text, out object? value) => _enumTexts.TryGetValue((type, text), out value);
+
+        internal void NoteEnumText(Type type, string text, object? value)
+        {
+            if (_enumTexts.Count >= 4096) _enumTexts.Clear();
+            _enumTexts[(type, text)] = value;
+        }
+
         private Func<Type, string?>? _displayName;
 
         /// <summary>The engine's TypeDisplayName hook (spec §13 type display names): the host's name of a type, or null.</summary>
         internal Func<Type, string?>? TypeDisplayName
         {
             get => _displayName;
-            set { _displayName = value; _cache.Clear(); }
+            set { _displayName = value; Forget(); }
         }
 
         /// <summary>The name a type is shown by: the host's display name (a hook that throws or answers empty counts as none), else its short name.</summary>
@@ -426,7 +468,7 @@ namespace Rql.Execution
         internal bool SerializerAttributes
         {
             get => _serializerAttributes;
-            set { _serializerAttributes = value; _cache.Clear(); }
+            set { _serializerAttributes = value; Forget(); }
         }
 
         private Action<Type, string>? _typeWarning;
@@ -461,24 +503,21 @@ namespace Rql.Execution
         internal Func<object, bool>? HostAlive
         {
             get => _hostAlive;
-            set { _hostAlive = value; _cache.Clear(); }
+            set { _hostAlive = value; Forget(); }
         }
 
         /// <summary>Any liveness source configured: the adapter-free, hook-free path is this one check.</summary>
         internal bool LivenessOn => (Caps & AdapterCaps.Liveness) != 0 || _hostAlive != null;
 
         /// <summary>The one liveness verdict: first adapter that answers, then the host hook, else alive.</summary>
-        internal bool IsAlive(object o) => AdapterVerdict(o) ?? (o is ValueType || _hostAlive == null || _hostAlive(o));
+        internal bool IsAlive(object o) => ((Caps & AdapterCaps.Liveness) == 0 ? null : AdapterVerdict(Info(o.GetType()), o)) ?? (_hostAlive == null || _hostAlive(o));
 
-        private bool? AdapterVerdict(object o)
+        private static bool? AdapterVerdict(TypeInfo info, object o)
         {
-            if ((Caps & AdapterCaps.Liveness) != 0)
+            foreach (var a in info.LivenessAdapters)
             {
-                foreach (var a in Info(o.GetType()).LivenessAdapters)
-                {
-                    var alive = a.IsAlive(o);
-                    if (alive.HasValue) return alive;
-                }
+                var alive = a.IsAlive(o);
+                if (alive.HasValue) return alive;
             }
             return null;
         }
@@ -490,7 +529,8 @@ namespace Rql.Execution
         {
             if (!LivenessOn || o is string || o.GetType().IsPrimitive) return false;
             var info = Info(o.GetType());
-            return info.IsObject ? !IsAlive(o) : info.IsStruct && info.LivenessAdapters.Length > 0 && AdapterVerdict(o) == false;
+            if (info.LivenessAdapters.Length > 0 && (info.IsObject || info.IsStruct) && AdapterVerdict(info, o) is bool alive) return !alive;
+            return info.IsObject && _hostAlive != null && !_hostAlive(o);
         }
 
         /// <summary>Whether a value of a member's type may be dead: an object, or a struct that a liveness adapter covers.</summary>
@@ -511,7 +551,7 @@ namespace Rql.Execution
         {
             if (ReferenceEquals(this, Shared)) throw new InvalidOperationException("the shared type model has no adapters");
             _adapters.Add(adapter);
-            _cache.Clear();
+            Forget();
         }
 
         /// <summary>The ordered adapters applying to a type, most specific first, with their rank (diagnostics for hosts).</summary>
@@ -541,7 +581,7 @@ namespace Rql.Execution
             DeclaredKinds[type] = asObject;
             lock (Models)
                 foreach (var w in Models)
-                    if (w.TryGetTarget(out var model)) model._cache.Clear();
+                    if (w.TryGetTarget(out var model)) model.Forget();
         }
 
         /// <summary>
@@ -689,7 +729,7 @@ namespace Rql.Execution
                 if (countProp != null && countProp.PropertyType == typeof(int) && countProp.GetIndexParameters().Length == 0)
                 {
                     var g = MakeGetter(countProp);
-                    info.CountGetter = o => (int)g(o)!;
+                    info.CountGetter = o => (int)g.Read(o)!;
                 }
                 info.IsStored = t.IsSZArray || (t.IsGenericType && t.GetGenericTypeDefinition() is Type def && (def == typeof(List<>) || def == typeof(HashSet<>) || def == typeof(Dictionary<,>)));
                 // Collections expose no members: .Count/.Length are handled by the evaluator (spec §3).
@@ -746,7 +786,7 @@ namespace Rql.Execution
             var setter = m is PropertyInfo q && !HasPublicSetter(q) && overridden != null && HasPublicSetter(overridden) ? overridden : null;
             bool writable = Writable(m) || (setter != null && !m.IsDefined(typeof(RqlReadOnlyAttribute)));
             bool initOnly = writable && (setter ?? m) is PropertyInfo { SetMethod: { } set } && IsInit(set);
-            var accessor = new MemberAccessor(m, TypeOf(m), getter != null ? MakeGetter(getter) : MemberAccessor.Unreadable(m.Name), writable && !initOnly, owning, order)
+            var accessor = new MemberAccessor(m, TypeOf(m), getter != null ? MakeGetter(getter) : new LazyGetter(MemberAccessor.Unreadable(m.Name)), writable && !initOnly, owning, order)
             {
                 CanRead = getter != null,
                 InitOnly = initOnly,
@@ -911,8 +951,7 @@ namespace Rql.Execution
                     var m = members[i];
                     if (!m.CanRead) continue;
                     if (!MayDie(m.Type)) continue;
-                    var get = m.Getter;
-                    members[i] = m.With(getter: o => Live(get(o)));
+                    members[i] = m.With(getter: o => Live(m.Getter(o)));
                 }
             }
 
@@ -999,14 +1038,11 @@ namespace Rql.Execution
         private static bool IsDelegate(Type t) => typeof(Delegate).IsAssignableFrom(t);
 
         // Compiled getters depend only on the member, so every model (one per engine with adapters) shares them.
-        private static readonly ConcurrentDictionary<MemberInfo, Func<object, object?>> CompiledGetters =
-            new ConcurrentDictionary<MemberInfo, Func<object, object?>>();
+        private static readonly ConcurrentDictionary<MemberInfo, LazyGetter> CompiledGetters = new ConcurrentDictionary<MemberInfo, LazyGetter>();
 
-        private Func<object, object?> MakeGetter(MemberInfo m)
-        {
-            if (Mode == AccessorMode.Compiled && IsCompilable(m)) return CompiledGetters.GetOrAdd(m, CompileOnFirstRead);
-            return ReflectionGetter(m);
-        }
+        private LazyGetter MakeGetter(MemberInfo m) =>
+            // Compiled only when a value is read: describing or enumerating types never runs the expression compiler.
+            Mode == AccessorMode.Compiled && IsCompilable(m) ? CompiledGetters.GetOrAdd(m, x => new LazyGetter(() => Compile(x))) : new LazyGetter(ReflectionGetter(m));
 
         /// <summary>
         /// Whether a getter may be an expression-tree delegate: the member, its declaring type and its type are visible and the
@@ -1015,13 +1051,6 @@ namespace Rql.Execution
         /// </summary>
         internal static bool IsCompilable(MemberInfo m) =>
             m.DeclaringType is Type d && d.IsVisible && TypeOf(m).IsVisible && !d.ContainsGenericParameters && !Construction.IsByRefLike(d);
-
-        /// <summary>Compiles only when a value is read: describing or enumerating types never runs the expression compiler.</summary>
-        private static Func<object, object?> CompileOnFirstRead(MemberInfo m)
-        {
-            Func<object, object?>? compiled = null;
-            return o => (compiled ??= Compile(m))(o);
-        }
 
         private static Func<object, object?> Compile(MemberInfo m)
         {

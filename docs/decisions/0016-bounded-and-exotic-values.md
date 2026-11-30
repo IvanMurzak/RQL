@@ -89,4 +89,4 @@ handed to the expression compiler, and what happens to them now:
   through the same runtime call as `DefaultValue`, the constant's metadata is not reachable from managed code there, and an
   attribute (`[DefaultValue]`) would have to be added by every author and survive stripping. No workaround could be proven
   without that runtime, so the parameter stays null, as before.
-* Decimals beyond 15 digits and integers in arithmetic stay doubles (§12).
+* Integers and decimals in arithmetic stay doubles (§12; literals: ADR-0018).

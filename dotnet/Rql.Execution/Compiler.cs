@@ -831,9 +831,18 @@ namespace Rql.Execution
             return null;
         }
 
-        private static bool TryParseEnum(TypeModel? model, Type t, string s, out object? value) =>
-            (model?.Info(t).EntriesByText is { } entries && entries.TryGetValue(s, out value)) // the text it is shown as
-            || EnumNames.Resolve(t, s, model?.AliasesOf(t), out value, out _) == EnumNames.Outcome.Found;
+        private static bool TryParseEnum(TypeModel? model, Type t, string s, out object? value)
+        {
+            if (model == null) return EnumNames.Resolve(t, s, null, out value, out _) == EnumNames.Outcome.Found;
+            // Compared once per item: resolved once per text (the engine's aliases and converters belong to the model).
+            if (!model.TryEnumText(t, s, out value))
+            {
+                if (!(model.Info(t).EntriesByText is { } entries && entries.TryGetValue(s, out value)) // the text it is shown as
+                    && EnumNames.Resolve(t, s, model.AliasesOf(t), out value, out _) != EnumNames.Outcome.Found) value = null;
+                model.NoteEnumText(t, s, value);
+            }
+            return value != null;
+        }
 
         private static object Ord(TypeModel model, object? a, object? b, Func<int, bool> test)
         {

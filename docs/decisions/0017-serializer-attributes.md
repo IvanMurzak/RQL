@@ -44,5 +44,5 @@ A type with `[JsonConverter]` was built and shown member by member: a `Money` it
 * A presented value's declared type (`[JsonPolymorphic]` discriminators in results).
 * `where Price == "5 USD"` for a converter's class or struct: unknown, as for any struct against a literal.
 * `starts-with` on dates.
-* Digits beyond 64-bit integers and doubles in literals nested in other values (§12); `RqlEngine.TryConvertValue` keeps those of a whole JSON value.
+* Fractions of more than 28 digits in literals nested in other values (§12, ADR-0018); `RqlEngine.TryConvertValue` keeps those of a whole JSON value.
 * `Memory<T>` under NativeAOT: an error that says so (its members are found by reflection).

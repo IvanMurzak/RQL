@@ -249,11 +249,7 @@ namespace Rql.Tests
 
         public class Uncompiled { public int A => 1; }
 
-        private static bool Compiled(MemberAccessor m)
-        {
-            var closure = m.Getter.Target!;
-            return closure.GetType().GetFields(BindingFlags.Public | BindingFlags.Instance).Single(f => f.FieldType == typeof(Func<object, object?>)).GetValue(closure) != null;
-        }
+        private static bool Compiled(MemberAccessor m) => m.IsCompiled;
 
         [Theory]
         [InlineData(typeof(Derived), "V", true)]

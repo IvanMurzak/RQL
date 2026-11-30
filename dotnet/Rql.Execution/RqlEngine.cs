@@ -1075,6 +1075,7 @@ namespace Rql.Execution
             MaxDepth = budgets.MaxDepth ?? d.MaxDepth;
             TimeoutMs = Math.Min(budgets.TimeoutMs ?? d.TimeoutMs, d.HardTimeoutMs);
             MaxOutputBytes = budgets.MaxOutputBytes ?? d.MaxOutputBytes;
+            _readDeadline = Deadline();
             // Requests may change the per-request limit, but never beyond the host's hard ceiling (an out-of-range request is
             // refused by the pipeline before anything runs, spec §8).
             RequestedMaxTargets = budgets.MaxMutationTargets;
@@ -1102,16 +1103,22 @@ namespace Rql.Execution
             public void Dispose() => Running = _outer;
         }
 
-        private double _readDeadlineMs = double.NaN;
+        private bool _outputBegan;
+        private long _readDeadline;
 
         /// <summary>Output is not evaluation: what is read for it gets a time allowance of its own, once.</summary>
         public void BeginOutput()
         {
-            if (double.IsNaN(_readDeadlineMs)) _readDeadlineMs = _sw.Elapsed.TotalMilliseconds + TimeoutMs;
+            if (_outputBegan) return;
+            _outputBegan = true;
+            _readDeadline = Deadline();
         }
 
+        // In the clock's own ticks: it is read every few elements.
+        private long Deadline() => Stopwatch.GetTimestamp() + (long)(TimeoutMs * (Stopwatch.Frequency / 1000.0));
+
         /// <summary>Whether the time for reading collections is up (the query's, or the output's once it began).</summary>
-        public bool ReadTimeUp => _sw.Elapsed.TotalMilliseconds > (double.IsNaN(_readDeadlineMs) ? TimeoutMs : _readDeadlineMs);
+        public bool ReadTimeUp => Stopwatch.GetTimestamp() > _readDeadline;
 
         private long _reads;
 
@@ -1121,7 +1128,12 @@ namespace Rql.Execution
         /// </summary>
         public void ReadTick()
         {
-            if ((++_reads & 15) == 0 && ReadTimeUp) throw TimedOut();
+            if ((++_reads & 15) == 0) CheckReadTime();
+        }
+
+        private void CheckReadTime()
+        {
+            if (ReadTimeUp) throw TimedOut();
         }
 
         /// <summary>The request's own target limit, when it set one.</summary>

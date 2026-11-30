@@ -351,12 +351,14 @@ namespace Rql.Execution
         /// Elements of a list value. One-dimensional arrays, <c>List&lt;T&gt;</c> and <c>HashSet&lt;T&gt;</c> are read directly (lists index-based: no
         /// boxed enumerator, no LINQ); anything else may be endless or throw, so it is read through <see cref="Guard"/> (spec §10 "Reading collections").
         /// </summary>
-        public static IEnumerable<object?> Iterate(object list) =>
-            list is Array a && !IsPlain(a) ? Rows(a)
-            : !(list is IEnumerable) ? InlineArrays.Read(list)
-            : !TypeModel.Get(list.GetType()).IsStored ? Guard(list, ((IEnumerable)list).GetEnumerator)
+        public static IEnumerable<object?> Iterate(object list)
+        {
+            if (list is Array a && !IsPlain(a)) return Rows(a);
+            var info = TypeModel.Get(list.GetType());
             // Reference-type lists are covariantly IEnumerable<object>: no wrapper allocation at all.
-            : list as IEnumerable<object?> ?? IterateStored(list);
+            if (info.IsStored) return list as IEnumerable<object?> ?? IterateStored(list);
+            return info.InlineLength > 0 ? InlineArrays.Read(list) : Guard(list, ((IEnumerable)list).GetEnumerator);
+        }
 
         /// <summary>A one-dimensional zero-based array, the usual one.</summary>
         public static bool IsPlain(Array a) => a.Rank == 1 && a.GetLowerBound(0) == 0;
@@ -441,32 +443,67 @@ namespace Rql.Execution
         /// Reads a collection of the host's within the limits of the running query: the elements of one collection and the time
         /// are bounded (<c>budget-exceeded</c>, <c>timeout</c>), and an enumerator that throws is <c>getter-threw</c>.
         /// </summary>
-        public static IEnumerable<object?> Guard(object source, Func<IEnumerator> open)
+        public static IEnumerable<object?> Guard(object source, Func<IEnumerator> open) => new Guarded(source, open);
+
+        // A class of its own instead of an iterator: one call per element, which every query over a lazy sequence pays for.
+        private sealed class Guarded : IEnumerable<object?>, IEnumerator<object?>
         {
-            var limit = new ReadLimit(source);
-            IEnumerator e;
-            try { e = open(); }
-            catch (Exception ex) when (Host(ex)) { throw ReadFailed(source, ex); }
-            try
+            /// <summary>Outside a query (a host's own kernel call) the default of maxVisited applies.</summary>
+            private const long DefaultMax = 1_000_000;
+
+            private readonly object _source;
+            private readonly Func<IEnumerator> _open;
+            private Exec? _x;
+            private IEnumerator? _e;
+            private long _max, _read;
+            private bool _started;
+
+            public Guarded(object source, Func<IEnumerator> open) { _source = source; _open = open; }
+
+            public IEnumerator<object?> GetEnumerator()
             {
-                while (true)
-                {
-                    object? current;
-                    try
-                    {
-                        if (!e.MoveNext()) yield break;
-                        current = e.Current;
-                    }
-                    catch (Exception ex) when (Host(ex)) { throw ReadFailed(source, ex); }
-                    limit.Tick();
-                    yield return current;
-                }
+                var fresh = _started ? new Guarded(_source, _open) : this;
+                fresh._started = true;
+                return fresh;
             }
-            finally
+
+            IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+            public object? Current { get; private set; }
+
+            public bool MoveNext()
             {
-                try { (e as IDisposable)?.Dispose(); }
+                try
+                {
+                    _e ??= Open();
+                    if (!_e.MoveNext()) return false;
+                    Current = _e.Current;
+                }
+                catch (Exception ex) when (Host(ex)) { throw ReadFailed(_source, ex); }
+                // One more than maxVisited: a stream, which counts its items too, reports that budget itself.
+                if (++_read > _max) TooMany();
+                _x?.ReadTick();
+                return true;
+            }
+
+            private IEnumerator Open()
+            {
+                _x = Exec.Running;
+                _max = (_x?.MaxVisited ?? DefaultMax) + 1;
+                return _open();
+            }
+
+            private void TooMany() =>
+                throw new RqlException("budget-exceeded", $"read more than {_max - 1} elements of one {TypeModel.FriendlyName(_source.GetType())}; it may be endless", null,
+                    "read a bounded part of it: stream it (… | get <path> | first 10) or index it ([0])" + (_x?.BudgetsAdjustable == false ? "" : ", or raise budgets.maxVisited"));
+
+            public void Dispose()
+            {
+                try { (_e as IDisposable)?.Dispose(); }
                 catch (Exception ex) when (Host(ex)) { } // what was read stands; an error on the way out must not hide the reason
             }
+
+            public void Reset() => throw new NotSupportedException();
         }
 
         /// <summary>Two lists element by element, read only as far as needed; a last pair that is none marks different lengths.</summary>
@@ -495,33 +532,6 @@ namespace Rql.Execution
 
         public static RqlException ReadFailed(object source, Exception ex) =>
             new RqlException("getter-threw", $"reading the elements of {TypeModel.FriendlyName(source.GetType())} failed: {ex.GetType().Name}: {ex.Message}");
-
-        /// <summary>The bound of one collection being read: <c>maxVisited</c> elements and the query's time (spec §10).</summary>
-        private sealed class ReadLimit
-        {
-            private readonly object _source;
-            private readonly Exec? _x = Exec.Running;
-            private readonly long _max;
-            private long _read;
-
-            public ReadLimit(object source)
-            {
-                _source = source;
-                _max = _x?.MaxVisited ?? DefaultMax;
-            }
-
-            /// <summary>Outside a query (a host's own kernel call) the default of maxVisited applies.</summary>
-            private const long DefaultMax = 1_000_000;
-
-            public void Tick()
-            {
-                // One more than maxVisited: a stream, which counts its items too, reports that budget itself.
-                if (++_read > _max + 1)
-                    throw new RqlException("budget-exceeded", $"read more than {_max} elements of one {TypeModel.FriendlyName(_source.GetType())}; it may be endless", null,
-                        "read a bounded part of it: stream it (… | get <path> | first 10) or index it ([0])" + (_x?.BudgetsAdjustable == false ? "" : ", or raise budgets.maxVisited"));
-                _x?.ReadTick();
-            }
-        }
 
         public static IEnumerable<object?> EnumerateMap(object v, TypeInfo info)
         {

@@ -983,16 +983,22 @@ namespace Rql.Execution
             if (info.IsList)
             {
                 int i = 0;
-                foreach (var raw in V.Iterate(value))
-                {
-                    _x.Visit();
-                    int idx = i++;
-                    var el = _x.Types.Live(raw);
-                    if (el == null || (objectsOnly && !_x.Types.Info(el.GetType()).IsObject)) continue;
-                    into.Add((el, _x.TrackPaths ? path?.At(idx) : null));
-                }
+                // Stored lists by index: no enumerator per list.
+                if (info.IsStored && value is IList list)
+                    for (; i < list.Count; i++) Append(list[i], i);
+                else
+                    foreach (var raw in V.Iterate(value)) Append(raw, i++);
                 return;
             }
+
+            void Append(object? raw, int idx)
+            {
+                _x.Visit();
+                var el = _x.Types.Live(raw);
+                if (el == null || (objectsOnly && !_x.Types.Info(el.GetType()).IsObject)) return;
+                into.Add((el, _x.TrackPaths ? path?.At(idx) : null));
+            }
+
             foreach (var c in Expand(value, path, true))
             {
                 var cv = objectsOnly && c.Value is MapEntry me ? me.Value : c.Value;

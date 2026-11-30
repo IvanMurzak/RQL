@@ -182,3 +182,11 @@
   JSON values, `StringBuilder` and memory encode as their content (§6; they showed their members) and are written from
   literals (§8). Text scalars compare with their text (§4.1; also TypeScript dates) — **behaviour change**: that was unknown,
   so `!=` and `not` kept no item. `RqlEngine.SerializerAttributes = false` restores the attribute part.
+* Results show data and what they show is taken, ADR-0018 (protocol stays `0.1`; no new error code, no plan change): a presented result
+  is bounded by its size (§6 "Results"; .NET `Present`) — **behaviour change**: results up to `MaxFullResultBytes` show every element and
+  level, and plain objects with an identity member show their members (they were references). A map's key has one text (§8 "Map
+  keys") — **behaviour change**: keys of structs and of objects showed their `ToString`. Numbers without an entry are values of an enum
+  (§8) — **behaviour change**: they were `coercion-failed` (flags: numbers, not text). Literals keep every digit (§12; .NET).
+  Structs may have liveness (§13), destroyed values convert as null (§8) — **behaviour change**: they were passed on. `init` members are
+  read-only to `set` (§8; .NET) — **behaviour change** — and the identity member may be set by a literal (§7) — **behaviour change**: it was
+  `coercion-failed`. Inline arrays are lists (§1.1; .NET). A fraction is no key of an integer (§8) — **behaviour change**: it was rounded.

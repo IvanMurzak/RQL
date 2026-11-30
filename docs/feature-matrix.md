@@ -31,6 +31,12 @@ by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++]
 | Text scalars compare with their text (§4.1, ADR-0017) | ✅ | ✅ dates (text without an offset is UTC, as a `Date` is shown) | n/a (no such types) |
 | Serializer attributes (§13, ADR-0017): `[JsonConverter]` on types and members, `[JsonIgnore]`, `[NonSerialized]`, JSON names, `[JsonInclude]`, `[JsonDerivedType]` | ✅ `RqlEngine.JsonOptions`, `SerializerAttributes`, `TypeWarning` | n/a | n/a |
 | JSON values, text buffers and memory by their content (§6, §8, ADR-0017) | ✅ | n/a | n/a |
+| Results bounded by size, data instead of references (§6 "Results", ADR-0018) | ✅ `Present`, `EngineDefaults.MaxFullResultBytes` | n/a (no results) | n/a |
+| Map keys have one text (§8, ADR-0018) | ✅ | scalars and enums | scalars and enums |
+| Numbers of enums without an entry (§8, ADR-0018) | ✅ in the range of the underlying type | ✅ numeric enums, safe integers | ✅ scoped enums, in the range of the underlying type; an unscoped enum and a runtime-built descriptor take their entries only (`TypeDescriptor::enum_min` / `enum_max`) |
+| Liveness of structs by adapters, destroyed values convert as null (§8, §13, ADR-0018) | ✅ | ✅ | ✅ |
+| A literal sets the identity of a new object (§7, ADR-0018) | ✅ | ✅ | ✅ |
+| `init` members read-only to `set`, inline arrays, digits beyond a double (§1.1, §8, §12, ADR-0018) | ✅ | n/a (numbers are doubles) | n/a (numbers are doubles) |
 | Base-library getters with effects and reflection objects explicit-only (§3, §6) | ✅ | n/a | n/a (no reflection) |
 | `MutationRecord.Owners` (enclosing-object chain for host undo) | ✅ | — pending | — pending |
 | Copy-on-read write-back through objects inside the copy | ✅ | — pending | — pending |
