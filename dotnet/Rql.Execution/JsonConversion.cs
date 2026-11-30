@@ -304,7 +304,7 @@ namespace Rql.Execution
             if (PlanCodec.DigitsOf(v) is string digits) return JsonNode.Parse(digits);
             if (V.TryNumber(v, out var d)) return Encoder.Number(d);
             if (V.ScalarText(v) is string text) return JsonValue.Create(text);
-            if (Content.TextOf(v, int.MaxValue) is string buffer) return JsonValue.Create(buffer);
+            if (Content.TextOf(v, int.MaxValue, out _) is string buffer) return JsonValue.Create(buffer);
             if (info.IsMap)
             {
                 var obj = new JsonObject();

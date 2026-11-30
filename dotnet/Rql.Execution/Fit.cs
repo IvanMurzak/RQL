@@ -8,8 +8,9 @@ namespace Rql.Execution
 {
     /// <summary>
     /// Shortens an encoded value to a size (spec §6 "Size of a value"). Lists keep their first elements, objects and maps share the
-    /// room among their members so a large one hides no other, text keeps its beginning; what is left out is counted. TypeScript
-    /// (<c>fit.ts</c>) and C++ (<c>encoder.cpp</c>) do the same: the fit-* cases of fixtures/execution.
+    /// room among their members so a large one hides no other, text keeps its beginning; what is left out is counted. The value itself
+    /// is not changed (an adapter may keep it). TypeScript (<c>fit.ts</c>) and C++ (<c>encoder.cpp</c>) do the same: the fit-* cases of
+    /// fixtures/execution.
     /// </summary>
     internal sealed class Fit
     {
@@ -25,11 +26,16 @@ namespace Rql.Execution
         /// <summary>The places shortened, in order, each once.</summary>
         public List<string> Places { get; } = new List<string>();
 
-        private readonly HashSet<string> _seen = new HashSet<string>(StringComparer.Ordinal);
+        private HashSet<string>? _seen;
+
+        private Dictionary<JsonNode, int>? _unread;
+
+        /// <summary>A text of which only the beginning was read: as many units of it are missing already.</summary>
+        public void Unread(JsonNode text, int units) => (_unread ??= new Dictionary<JsonNode, int>())[text] = units;
 
         private void Note(string place)
         {
-            if (_seen.Add(place)) Places.Add(place);
+            if ((_seen ??= new HashSet<string>(StringComparer.Ordinal)).Add(place)) Places.Add(place);
         }
 
         /// <summary>The places shortened so far beyond the first <paramref name="count"/> are not part of the result.</summary>
@@ -37,7 +43,7 @@ namespace Rql.Execution
         {
             for (int i = Places.Count - 1; i >= count; i--)
             {
-                _seen.Remove(Places[i]);
+                _seen!.Remove(Places[i]);
                 Places.RemoveAt(i);
             }
         }
@@ -47,22 +53,41 @@ namespace Rql.Execution
         /// <summary>UTF-8 bytes of the compact JSON (spec §12), escapes only where JSON requires them.</summary>
         public static long Size(JsonNode? n)
         {
+            try { return Measure(n); }
+            catch (ArgumentException) { return TextLength(n!); } // an adapter's JSON that repeats a key
+        }
+
+        private static long TextLength(JsonNode n)
+        {
+            var json = n.ToJsonString();
+            return System.Text.Encoding.UTF8.GetByteCount(json);
+        }
+
+        private static long Measure(JsonNode? n)
+        {
             switch (n)
             {
                 case null: return 4;
                 case JsonArray a:
                 {
                     long size = 2 + Math.Max(0, a.Count - 1);
-                    foreach (var e in a) size += Size(e);
+                    foreach (var e in a) size += Measure(e);
                     return size;
                 }
                 case JsonObject o:
                 {
                     long size = 2 + Math.Max(0, o.Count - 1);
-                    foreach (var kv in o) size += TextSize(kv.Key) + 1 + Size(kv.Value);
+                    foreach (var kv in o) size += TextSize(kv.Key) + 1 + Measure(kv.Value);
                     return size;
                 }
                 case JsonValue v when v.TryGetValue<string>(out var s): return TextSize(s);
+                case JsonValue v when v.TryGetValue<bool>(out var b): return b ? 4 : 5;
+                case JsonValue v when v.TryGetValue<long>(out var i):
+                {
+                    long size = i < 0 ? 2 : 1;
+                    while ((i /= 10) != 0) size++;
+                    return size;
+                }
                 default: return n.ToJsonString().Length;
             }
         }
@@ -87,35 +112,27 @@ namespace Rql.Execution
 
         // ------------------------------------------------------------ shortening
 
-        /// <summary>The node, shortened when it is longer than <paramref name="room"/>; it may be changed.</summary>
-        public JsonNode? To(JsonNode? n, long room, string place)
+        /// <summary>What is left of a node that is longer than <paramref name="room"/>.</summary>
+        public JsonNode Shorten(JsonNode n, long room, string place)
         {
-            if (Size(n) <= room) return n;
-            switch (n)
+            try
             {
-                case JsonArray a: return List(a, room, place);
-                case JsonObject o: return Members(o, room, place);
-                case JsonValue v when v.TryGetValue<string>(out var s):
-                    Note(place);
-                    return JsonValue.Create(Text(s, room));
-                default: // a part of a number is another number
-                    Note(place);
-                    return JsonValue.Create("…");
+                switch (n)
+                {
+                    case JsonArray a: return List(a, room, place);
+                    case JsonObject o: return Members(o, room, place);
+                    case JsonValue v when v.TryGetValue<string>(out var s):
+                        Note(place);
+                        return JsonValue.Create(Text(s, room, _unread != null && _unread.TryGetValue(n, out int unread) ? unread : 0))!;
+                }
             }
-        }
-
-        /// <summary>The cells of a row, which share its room.</summary>
-        public void Row(JsonNode?[] cells, long room, IReadOnlyList<string> columns)
-        {
-            var sizes = cells.Select(Size).ToArray();
-            if (sizes.Sum() <= room) return;
-            long level = Level(sizes, room);
-            for (int i = 0; i < cells.Length; i++)
-                if (sizes[i] > level) cells[i] = To(cells[i], level, columns[i]);
+            catch (ArgumentException) { } // an adapter's JSON that repeats a key
+            Note(place);
+            return JsonValue.Create("…")!; // a part of a number is another number
         }
 
         /// <summary>What each of several parts may be long: the small ones are whole, the others share what remains.</summary>
-        private static long Level(IEnumerable<long> sizes, long room)
+        public static long Level(IEnumerable<long> sizes, long room)
         {
             var sorted = sizes.OrderBy(s => s).ToList();
             for (int i = 0; i < sorted.Count; i++)
@@ -127,7 +144,7 @@ namespace Rql.Execution
             return long.MaxValue;
         }
 
-        private static string Text(string s, long room)
+        private static string Text(string s, long room, int unread)
         {
             long used = 2 + Marker;
             int end = 0;
@@ -137,82 +154,119 @@ namespace Rql.Execution
                 if (used > room) break;
                 end = i + 1;
             }
-            return end == 0 ? "…" : s.Substring(0, end) + "…+" + (s.Length - end).ToString(CultureInfo.InvariantCulture);
+            return end == 0 ? "…" : s.Substring(0, end) + "…+" + (s.Length - end + (long)unread).ToString(CultureInfo.InvariantCulture);
         }
+
+        // What a marker of earlier limits counts ("…+5": 5, "…+?": -1); null: the node is none.
+        private static long? Marked(JsonNode? n, string prefix)
+        {
+            if (!(n is JsonValue v) || !v.TryGetValue<string>(out var s) || !s.StartsWith(prefix, StringComparison.Ordinal)) return null;
+            return s == prefix + "?" ? -1 : long.TryParse(s.Substring(prefix.Length), NumberStyles.None, CultureInfo.InvariantCulture, out var more) ? more : (long?)null;
+        }
+
+        private static JsonNode Mark(string prefix, long marked, long leftOut) =>
+            JsonValue.Create(prefix + (marked < 0 ? "?" : (marked + leftOut).ToString(CultureInfo.InvariantCulture)))!;
+
+        // What ends a collection whose enumeration failed (§6).
+        private static bool IsError(JsonNode? n) => n is JsonObject { Count: 1 } o && o.ContainsKey("$error");
 
         private JsonNode List(JsonArray a, long room, string place)
         {
-            var items = a.ToList();
-            a.Clear();
-            // A list the limits had shortened says so in its last element.
-            long more = 0;
-            bool unknown = false;
-            if (items[items.Count - 1] is JsonValue last && last.TryGetValue<string>(out var mark) && mark.StartsWith("…+", StringComparison.Ordinal))
+            int count = a.Count;
+            long left = room - 2 - Marker, marked = 0;
+            // A list the limits had shortened says so in its last element; one that failed ends with its error and has no known length.
+            var error = count > 0 && IsError(a[count - 1]) ? a[count - 1] : null;
+            if (error != null)
             {
-                unknown = !long.TryParse(mark.Substring(2), NumberStyles.None, CultureInfo.InvariantCulture, out more);
-                items.RemoveAt(items.Count - 1);
+                left -= Size(error) + 1;
+                marked = -1;
+                count--;
+            }
+            else if (count > 0 && Marked(a[count - 1], "…+") is long more)
+            {
+                marked = more;
+                count--;
             }
             var kept = new JsonArray();
-            long left = room - 2 - Marker;
-            foreach (var item in items)
+            for (int i = 0; i < count; i++)
             {
+                var item = a[i];
                 long size = Size(item) + 1;
                 if (size > left)
                 {
                     // The first that does not fit has what is left, where that says something.
-                    if (left >= 8 * Floor) kept.Add(To(item, left - 1, place + "[" + kept.Count.ToString(CultureInfo.InvariantCulture) + "]"));
+                    if (left >= 8 * Floor) kept.Add(Shorten(item!, left - 1, place + "[" + i.ToString(CultureInfo.InvariantCulture) + "]"));
                     break;
                 }
-                kept.Add(item);
+                kept.Add(item?.DeepClone());
                 left -= size;
             }
-            more += items.Count - kept.Count;
-            if (more > 0 || unknown)
-            {
-                if (kept.Count < items.Count) Note(place);
-                kept.Add(JsonValue.Create("…+" + (unknown ? "?" : more.ToString(CultureInfo.InvariantCulture))));
-            }
+            int leftOut = count - kept.Count;
+            if (leftOut > 0) Note(place);
+            if (leftOut > 0 || (marked != 0 && error == null)) kept.Add(Mark("…+", marked, leftOut));
+            if (error != null) kept.Add(error.DeepClone());
             return kept;
-        }
-
-        // A path that reads the member.
-        private static string Member(string place, string key)
-        {
-            bool plain = key.Length > 0 && (char.IsLetter(key[0]) || key[0] == '_' || key[0] == '$') && key.All(c => char.IsLetterOrDigit(c) || c == '_' || c == '$');
-            return plain ? (place.Length == 0 ? key : place + "." + key) : (place.Length == 0 ? "$" : place) + "[" + AgentFormat.Quote(key) + "]";
         }
 
         private JsonNode Members(JsonObject o, long room, string place)
         {
-            var all = o.ToList();
-            o.Clear();
-            long more = 0;
-            bool unknown = false;
-            int last = all.Count - 1;
-            if (all[last].Key == "…" && all[last].Value is JsonValue m && m.TryGetValue<string>(out var mark) && mark.StartsWith("+", StringComparison.Ordinal))
+            int count = o.Count;
+            long left = room - 2 - Marker, marked = 0;
+            var entries = o.ToList();
+            var last = entries[count - 1];
+            var error = last.Key == "…" && IsError(last.Value) ? last.Value : null;
+            if (error != null)
             {
-                unknown = !long.TryParse(mark.Substring(1), NumberStyles.None, CultureInfo.InvariantCulture, out more);
-                all.RemoveAt(last);
+                left -= Size(error) + 6;
+                count--;
             }
-            long left = room - 2 - Marker;
+            else if (last.Key == "…" && Marked(last.Value, "+") is long more)
+            {
+                marked = more;
+                count--;
+            }
             var kept = new List<(string key, JsonNode? node, long size, bool whole)>();
-            foreach (var kv in all)
+            long given = 0;
+            for (int i = 0; i < count; i++)
             {
-                long size = Size(kv.Value), name = TextSize(kv.Key) + 2;
-                bool whole = kv.Key == "$ref"; // a part of a reference is none
+                var (key, node) = (entries[i].Key, entries[i].Value);
+                long size = Size(node), name = TextSize(key) + 2;
+                bool whole = key == "$ref"; // a part of a reference is none
                 long least = whole ? size : Math.Min(size, Floor);
-                if (name + least > left) continue;
+                if (name + least > left || key == "…") continue; // the marker's own key
                 left -= name + least;
-                kept.Add((kv.Key, kv.Value, size, whole));
+                if (!whole) given += least;
+                kept.Add((key, node, size, whole));
             }
-            left += kept.Where(k => !k.whole).Sum(k => Math.Min(k.size, Floor));
-            long level = Level(kept.Where(k => !k.whole).Select(k => k.size), left);
+            long level = Level(kept.Where(k => !k.whole).Select(k => k.size), left + given);
             var result = new JsonObject();
-            foreach (var k in kept) result[k.key] = k.whole || k.size <= level ? k.node : To(k.node, level, Member(place, k.key));
-            if (kept.Count < all.Count) Note(place);
-            more += all.Count - kept.Count;
-            if (more > 0 || unknown) result["…"] = JsonValue.Create("+" + (unknown ? "?" : more.ToString(CultureInfo.InvariantCulture)));
+            foreach (var k in kept) result[k.key] = k.whole || k.size <= level ? k.node?.DeepClone() : Shorten(k.node!, level, Path(place, k.key));
+            int leftOut = count - kept.Count;
+            if (leftOut > 0) Note(place);
+            if (error != null) result["…"] = error.DeepClone();
+            else if (leftOut > 0 || marked != 0) result["…"] = Mark("+", marked, leftOut);
             return result;
         }
+
+        /// <summary>A path that reads the member, also one named like a keyword.</summary>
+        private static string Path(string place, string key)
+        {
+            var name = IsPlain(key) ? key : key.Length > 0 && key.IndexOfAny(NoBackticks) < 0 ? "`" + key + "`" : null;
+            return name == null ? (place.Length == 0 ? "$" : place) + "[" + AgentFormat.Quote(key) + "]" : place.Length == 0 ? name : place + "." + name;
+        }
+
+        private static readonly char[] NoBackticks = { '`', '\n', '\r' };
+
+        private static bool IsPlain(string key)
+        {
+            for (int i = 0; i < key.Length; i++)
+            {
+                char c = key[i];
+                if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i > 0 && c >= '0' && c <= '9'))) return false;
+            }
+            return key.Length > 0 && Array.IndexOf(Keywords, key.ToLowerInvariant()) < 0;
+        }
+
+        private static readonly string[] Keywords = { "and", "or", "not", "in", "is", "null", "true", "false" };
     }
 }

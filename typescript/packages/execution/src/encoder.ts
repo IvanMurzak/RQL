@@ -4,7 +4,7 @@ import { elements, knownSize, mapEntries, type MapLike } from './collections.js'
 import { MAX_COMPARE_DEPTH, toText } from './compiler.js';
 import { firstAnswer, type EncodeContext } from './adapters.js';
 import type { Exec } from './exec.js';
-import { Fit, jsonLength, LEAST_VALUE_BYTES, put } from './fit.js';
+import { Fit, jsonLength, LEAST_VALUE_BYTES, levelOf, put } from './fit.js';
 import { EnumValue, friendlyName, StringMap, type MemberAccessor, type TypeInfo } from './types.js';
 import { ErrorValue, MISSING, MapEntry, RowValue, UNKNOWN } from './values.js';
 
@@ -39,17 +39,26 @@ export class Encoder {
     const out = r.rows!;
     let bytes = 0;
     for (const row of rows) {
-      const places = this.fit.places.length;
-      const enc: JsonValue[] = [];
-      let size = columns.length;
-      row.forEach((v, i) => {
-        const [n, length] = this.bounded(this.encode(v), columns[i]!);
-        enc.push(n);
-        size += length;
+      const places = this.fit.count;
+      const enc = row.map((v) => this.encode(v));
+      const sizes = enc.map(jsonLength);
+      let limit = this.x.maxValueBytes;
+      const size = sizes.reduce((s, n) => s + Math.min(n, limit), columns.length);
+      if (size > this.x.maxOutputBytes && out.length === 0 && enc.length > 1) {
+        // The first row, which is always shown: its cells share the output.
+        const level = levelOf(
+          sizes.map((s) => Math.min(s, limit)),
+          Math.max(LEAST_VALUE_BYTES, this.x.maxOutputBytes),
+        );
+        limit = Math.min(limit, level);
+        this.shared = true;
+      }
+      enc.forEach((n, i) => {
+        const [cell, length] = this.bounded(n, sizes[i]!, limit, columns[i]!);
+        enc[i] = cell;
+        bytes += length;
       });
-      // The first row, which is always shown.
-      if (size > this.x.maxOutputBytes && out.length === 0 && enc.length > 1) this.fit.row(enc, Math.max(LEAST_VALUE_BYTES, this.x.maxOutputBytes), columns);
-      bytes += size;
+      bytes += columns.length;
       if (bytes > this.x.maxOutputBytes && out.length > 0) {
         this.fit.forget(places);
         r.truncated = true;
@@ -74,11 +83,13 @@ export class Encoder {
   /** What shortened the result's values. */
   private readonly fit = new Fit();
 
+  /** The cells of the first row had less than a value may have. */
+  private shared = false;
+
   /** The value within its size (spec §6 "Size of a value"), and its size. */
-  private bounded(n: JsonValue, place: string): [JsonValue, number] {
-    const size = jsonLength(n);
-    if (size <= this.x.maxValueBytes) return [n, size];
-    const short = this.fit.to(n, this.x.maxValueBytes, place);
+  private bounded(n: JsonValue, size: number, limit: number, place: string): [JsonValue, number] {
+    if (size <= limit) return [n, size];
+    const short = this.fit.shorten(n, limit, place);
     return [short, jsonLength(short)];
   }
 
@@ -86,22 +97,26 @@ export class Encoder {
   private shortened(r: QueryResult, receipt?: string): QueryResult {
     const all = this.fit.places;
     if (all.length === 0) return r;
-    const at = all.slice(0, 3).map((p) => (p === '' ? 'the value itself' : p.length > 80 ? p.slice(0, 80) + '…' : p));
+    const longest = 80; // of a place: names may be long
+    const cut = (p: string): string => p.slice(0, longest - (p.charCodeAt(longest - 1) >= 0xd800 && p.charCodeAt(longest - 1) <= 0xdbff ? 1 : 0)) + '…';
+    const at = all.slice(0, 3).map((p) => (p === '' ? 'the value itself' : p.length > longest ? cut(p) : p));
+    const first = all[0]!.length > longest ? '' : all[0]!;
     r.diagnostics.push(
       diagnostic(
         'warning',
         'output-truncated',
-        `a value is limited to ${this.x.maxValueBytes} bytes; what is left out is counted (…+N) at ${at.join(', ')}${all.length > 3 ? ` and ${all.length - 3} more` : ''}`,
+        `a value is limited to ${this.x.maxValueBytes} bytes${this.shared ? ` and the cells of a row to ${this.x.maxOutputBytes} together` : ''}; what is left out is counted (…+N) at ${at.join(', ')}${all.length > 3 ? ` and ${all.length - 3} more` : ''}`,
         receipt !== undefined
           ? 'the receipt is shortened, not the change: do not repeat it; query the value to read it whole'
-          : `read the rest in parts: …${all[0] === '' ? '' : ` | get ${all[0]}`} | skip N | first M, a text by substring(text, start, length)${this.x.engine.defaults.budgetsAdjustable ? '; or raise budgets.maxOutputBytes' : ''}`,
+          : `read the rest in parts: …${first === '' ? '' : ` | get ${first}`} | skip N | first M, a text by substring(text, start, length)${this.x.engine.defaults.budgetsAdjustable ? '; or raise budgets.maxOutputBytes' : ''}`,
       ),
     );
     return r;
   }
 
   scalar(v: unknown): QueryResult {
-    const [value] = this.bounded(this.encode(v), '');
+    const n = this.encode(v);
+    const [value] = this.bounded(n, jsonLength(n), this.x.maxValueBytes, '');
     return this.shortened({ ok: true, kind: 'scalar', value, diagnostics: [], stats: emptyStats() });
   }
 
@@ -110,8 +125,9 @@ export class Encoder {
     const out = r.items!;
     let bytes = 0;
     for (const it of items) {
-      const places = this.fit.places.length;
-      const [n, size] = this.bounded(this.encode(it), '');
+      const places = this.fit.count;
+      const encoded = this.encode(it);
+      const [n, size] = this.bounded(encoded, jsonLength(encoded), this.x.maxValueBytes, '');
       bytes += size;
       if (bytes > this.x.maxOutputBytes && out.length > 0) {
         this.fit.forget(places);

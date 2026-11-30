@@ -56,10 +56,10 @@ namespace Rql.Execution
             catch (Exception ex) when (V.Host(ex)) { return null; }
         }
 
-        /// <summary>At most <paramref name="max"/> characters of a text buffer, "…" marking the rest; null for every other value.</summary>
-        public static string? TextOf(object v, int max)
+        /// <summary>At most <paramref name="max"/> characters of a text buffer, which has <paramref name="length"/>; null for every other value.</summary>
+        public static string? TextOf(object v, int max, out int length)
         {
-            int length;
+            length = 0;
             string text;
             switch (v)
             {
@@ -68,7 +68,7 @@ namespace Rql.Execution
                 case ReadOnlyMemory<char> r: length = r.Length; text = r.Slice(0, Cut(length, max)).ToString(); break;
                 default: return null;
             }
-            return text.Length == length ? text : text + "…";
+            return text;
         }
 
         private static int Cut(int length, int max) => Math.Min(length, Math.Max(0, max));

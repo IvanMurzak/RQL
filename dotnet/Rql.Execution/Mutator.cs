@@ -253,6 +253,9 @@ namespace Rql.Execution
                     if (slot.Validate(container, coerced) is string rejected)
                         throw new RqlException("invalid-value", $"invalid value {ValueText(nv)} for '{label}' on {itemRef}: {rejected}");
                     var stored = slot.CanRead ? SafeGet(slot, container, label, stored: true) : null;
+                    // A wrapper reads null where there is no value (spec §13 "Members"): putting null back would write a zero.
+                    if (stored == null && slot is MemberSlot { M: { IsNeverNull: true } })
+                        throw new RqlException("invalid-value", $"invalid value {ValueText(nv)} for '{label}' on {itemRef}: the member has no value now, which a failed change could not restore");
                     writes.Add(new PlannedWrite
                     {
                         Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = bound, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced,
@@ -1322,11 +1325,17 @@ namespace Rql.Execution
                 return false;
             }
             // A wrapped member's validation holds for what a constructor takes for it too, once there is an object to ask about.
-            for (int i = 0; i < ps.Length; i++)
+            foreach (int i in slots)
             {
-                if (!(ps[i].Member is { Validate: { } validate } m) || Array.IndexOf(slots, i) < 0) continue;
+                if (i < 0 || !(ps[i].Member is { Validate: { } validate } m)) continue;
+                // What the constructor made of a value of another type is asked of the object.
                 var v = args[i];
-                if (ps[i].Type != m.Type && !Convert(kernel, v, m.Type, probe: false, null, out v, out var w, out _)) { why = $"'{ps[i].Label}': {w}"; return false; }
+                if (ps[i].Type != m.Type)
+                {
+                    try { v = m.CanRead ? m.Getter(instance) : null; }
+                    catch (Exception ex) when (!(ex is OutOfMemoryException)) { v = null; }
+                    if (v == null && m.IsNeverNull) { why = $"'{ps[i].Label}': its value cannot be read, so it cannot be checked"; return false; }
+                }
                 if (validate(instance, v) is string rejected) { why = $"'{ps[i].Label}': {rejected}"; return false; }
             }
             depth = 0;

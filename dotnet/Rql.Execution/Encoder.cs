@@ -61,16 +61,26 @@ namespace Rql.Execution
             long bytes = 0;
             foreach (var row in rows)
             {
-                int places = Places;
+                int places = _fit.Places.Count;
                 var enc = new JsonNode?[row.Length];
-                long size = columns.Length;
-                for (int i = 0; i < row.Length; i++) size += Bounded(Encode(row[i]), columns[i], out enc[i]);
-                // Its first row, which is always shown.
-                if (size > _x.MaxOutputBytes && r.Rows.Count == 0 && enc.Length > 1) (_fit ??= new Fit()).Row(enc, Math.Max(Fit.Least, _x.MaxOutputBytes), columns);
-                bytes += size;
+                var sizes = new long[row.Length];
+                long size = columns.Length, limit = ValueBytes;
+                for (int i = 0; i < row.Length; i++)
+                {
+                    sizes[i] = Fit.Size(enc[i] = Encode(row[i]));
+                    size += Math.Min(sizes[i], limit);
+                }
+                if (size > _x.MaxOutputBytes && r.Rows.Count == 0 && row.Length > 1)
+                {
+                    // The first row, which is always shown: its cells share the output.
+                    limit = Math.Min(limit, Fit.Level(sizes.Select(s => Math.Min(s, ValueBytes)), Math.Max(Fit.Least, _x.MaxOutputBytes)));
+                    _shared = true;
+                }
+                for (int i = 0; i < row.Length; i++) bytes += Bounded(enc[i], sizes[i], limit, columns[i], out enc[i]);
+                bytes += columns.Length;
                 if (bytes > _x.MaxOutputBytes && r.Rows.Count > 0)
                 {
-                    _fit?.Forget(places);
+                    _fit.Forget(places);
                     r.Truncated = true;
                     r.Diagnostics.Add(Diagnostic.Warning("output-truncated", $"output limited to {_x.MaxOutputBytes} bytes; {r.Rows.Count} of {rows.Count} rows returned",
                         receipt != null
@@ -97,40 +107,33 @@ namespace Rql.Execution
             return Shortened(r);
         }
 
-        /// <summary>What shortened the result's values; null: nothing did.</summary>
-        private Fit? _fit;
+        /// <summary>What shortened the result's values.</summary>
+        private readonly Fit _fit = new Fit();
 
-        private int Places => _fit?.Places.Count ?? 0;
+        /// <summary>The cells of the first row had less than a value may have.</summary>
+        private bool _shared;
 
         private long ValueBytes => IsResult ? Math.Max(_x.MaxValueBytes, _x.Engine.Defaults.MaxFullResultBytes) : _x.MaxValueBytes;
 
         /// <summary>The value within its size (spec §6 "Size of a value"), which is returned.</summary>
-        private long Bounded(JsonNode? n, string place, out JsonNode? bounded)
+        private long Bounded(JsonNode? n, string place, out JsonNode? bounded) => Bounded(n, Fit.Size(n), ValueBytes, place, out bounded);
+
+        private long Bounded(JsonNode? n, long size, long limit, string place, out JsonNode? bounded)
         {
             bounded = n;
-            long size;
-            try
-            {
-                size = Fit.Size(n);
-                if (size <= ValueBytes) return size;
-                bounded = (_fit ??= new Fit()).To(n!.DeepClone(), ValueBytes, place); // an adapter may keep what it returned
-            }
-            catch (ArgumentException) // an adapter's JSON that repeats a key
-            {
-                size = n!.ToJsonString().Length;
-                if (size <= ValueBytes) return size;
-                bounded = JsonValue.Create("…");
-            }
+            if (size <= limit) return size;
+            bounded = _fit.Shorten(n!, limit, place);
             return Fit.Size(bounded);
         }
 
         /// <summary>Says where values of the result were shortened.</summary>
         private QueryResult Shortened(QueryResult r, string? receipt = null)
         {
-            if (_fit == null || _fit.Places.Count == 0) return r;
-            var places = _fit.Places.Select(p => p.Length == 0 ? "the value itself" : p.Length > 80 ? p.Substring(0, 80) + "…" : p).ToList();
-            var at = string.Join(", ", places.Take(3)) + (places.Count > 3 ? $" and {places.Count - 3} more" : "");
-            var first = _fit.Places[0];
+            if (_fit.Places.Count == 0) return r;
+            const int longest = 80; // of a place: names may be long
+            var at = string.Join(", ", _fit.Places.Take(3).Select(p => p.Length == 0 ? "the value itself" : p.Length > longest ? p.Substring(0, longest - (char.IsHighSurrogate(p[longest - 1]) ? 1 : 0)) + "…" : p))
+                     + (_fit.Places.Count > 3 ? $" and {_fit.Places.Count - 3} more" : "");
+            var first = _fit.Places[0].Length > longest ? "" : _fit.Places[0];
             string hint;
             if (receipt != null) hint = "the receipt is shortened, not the change: do not repeat it; query the value to read it whole";
             else
@@ -141,7 +144,7 @@ namespace Rql.Execution
                     + ", a text by substring(text, start, length)"
                     + (!IsResult && _x.Engine.Defaults.BudgetsAdjustable ? "; or raise budgets.maxOutputBytes" : "");
             }
-            r.Diagnostics.Add(Diagnostic.Warning("output-truncated", $"a value is limited to {ValueBytes} bytes; what is left out is counted (…+N) at {at}", hint));
+            r.Diagnostics.Add(Diagnostic.Warning("output-truncated", $"a value is limited to {ValueBytes} bytes{(_shared ? $" and the cells of a row to {_x.MaxOutputBytes} together" : "")}; what is left out is counted (…+N) at {at}", hint));
             return r;
         }
 
@@ -151,7 +154,7 @@ namespace Rql.Execution
         /// <summary>Encodes an item into the result unless it passes the byte budget (the first one always fits).</summary>
         private bool Fits(QueryResult r, object? item, ref long bytes)
         {
-            int places = Places;
+            int places = _fit.Places.Count;
             var n = Encode(item);
             if (!_full && _cuts.Count > 0)
             {
@@ -164,7 +167,7 @@ namespace Rql.Execution
             bytes += Bounded(n, "", out n);
             if (bytes > _x.MaxOutputBytes && r.Items!.Count > 0)
             {
-                _fit?.Forget(places);
+                _fit.Forget(places);
                 return false;
             }
             r.Items!.Add(n);
@@ -276,9 +279,6 @@ namespace Rql.Execution
         /// budget only drops whole items), so past this the rest of the item is "…".
         /// </summary>
         private const int MaxValues = 100_000;
-
-        /// <summary>Characters read of a text buffer; what is shown of them is the value's size (<see cref="Fit"/>), as for any text.</summary>
-        private const int MaxText = 16_777_216;
 
         private int _values;
 
@@ -633,9 +633,14 @@ namespace Rql.Execution
             content = null;
             try
             {
-                if (Content.TextOf(v, MaxText) is string text) content = Charged(JsonValue.Create(text));
+                if (Content.TextOf(v, (int)Math.Min(int.MaxValue, ValueBytes), out int length) is string text)
+                {
+                    content = Charged(JsonValue.Create(text));
+                    // As many characters are longer than a value may be, so what is shown of them counts the others.
+                    if (text.Length < length) _fit.Unread(content!, length - text.Length);
+                }
                 else if (Content.TryJson(v, out var json)) content = Json(json, depth, cutMaps: true);
-                else if (Content.Elements(v, _full ? Math.Max(_x.MaxListItems, _x.Engine.Defaults.MaxFullResultBytes) : _x.MaxListItems, out int length) is Array part)
+                else if (Content.Elements(v, _full ? Math.Max(_x.MaxListItems, _x.Engine.Defaults.MaxFullResultBytes) : _x.MaxListItems, out length) is Array part)
                 {
                     Charge(2);
                     var list = new JsonArray();
@@ -764,7 +769,7 @@ namespace Rql.Execution
             var shown = Adapted(key, info, 1);
             if (shown is JsonValue v) return v.TryGetValue<string>(out var s) ? s : v.ToJsonString();
             if (shown != null) return (shown as JsonObject)?["$ref"] is JsonValue r ? r.ToString() : shown.ToJsonString(KeyJson);
-            if (info.IsContent && Content.TextOf(key, _x.MaxOutputBytes) is string text) return text;
+            if (info.IsContent && Content.TextOf(key, _x.MaxOutputBytes, out int length) is string text) return text.Length < length ? text + "…" : text;
             if (info.IsObject && !info.IsReflection)
                 return info.HasHostIdentity || info.IdMember != null || key.GetType().GetMethod("ToString", Type.EmptyTypes)?.DeclaringType == typeof(object) ? _x.Engine.RefOf(key) : Compiler.ToText(key);
             if (info.IsStruct && info.ImplicitMembers.Count > 0) return _x.Keys.WholeKey(key);
@@ -796,11 +801,7 @@ namespace Rql.Execution
                 var json = Encode(key, 1);
                 return (_full ? json : Tighten(json))!.ToJsonString(KeyJson);
             }
-            finally
-            {
-                _inKey = false;
-                _open.Clear();
-            }
+            finally { _inKey = false; }
         }
 
         // Keys are read, not embedded in HTML.

@@ -345,7 +345,8 @@ namespace Rql.Execution
         /// constructors. For guards around members that are not safe to touch in every state:
         /// <code>members.Wrap(m.Name, get: o => Dead(o) ? null : m.Getter(o), validate: (o, v) => Dead(o) ? "no native object" : null);</code>
         /// <paramref name="get"/> and <paramref name="set"/> usually call the member's own <see cref="MemberAccessor.Getter"/> and
-        /// <see cref="MemberAccessor.SetValue"/>, taken before; null keeps them. A getter may return null whatever the type.
+        /// <see cref="MemberAccessor.SetValue"/>, taken before; null keeps them. A getter may return null whatever the type: where a value type has none, the member cannot be set either
+        /// (a failed change could not restore it).
         /// <paramref name="validate"/> runs while a mutation is planned, before the member's own validation, which still runs when it
         /// accepts. A setter of a plain struct gets the boxed copy that is written back afterwards (and may write to it). What a
         /// member does not have is not added: a getter for a write-only member, a setter or validation for a read-only one, never run.

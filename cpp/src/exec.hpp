@@ -403,15 +403,14 @@ public:
     /// The places shortened, in order, each once.
     std::vector<std::string> places;
     /// The places shortened so far beyond the first `count` are not part of the result.
-    void forget(size_t count) {
-        if (places.size() > count) places.resize(count);
-    }
-    /// The value, shortened when it is longer than `room`.
-    Json to(Json v, int64_t room, const std::string& place);
-    /// The cells of a row, which share its room.
-    void row(std::vector<Json>& cells, int64_t room, const std::vector<std::string>& columns);
+    void forget(size_t count);
+    /// What is left of a value that is longer than `room`.
+    Json shorten(const Json& v, int64_t room, const std::string& place);
+    /// What each of several parts may be long: the small ones are whole, the others share what remains.
+    static int64_t level_of(std::vector<int64_t> sizes, int64_t room);
 
 private:
+    std::unordered_set<std::string> seen_;
     void note(const std::string& place);
     Json list(const Json& a, int64_t room, const std::string& place);
     Json members(const Json& o, int64_t room, const std::string& place);
@@ -439,7 +438,9 @@ private:
     bool enter(const void* collection);
     Fit fit_;
     /// The value within its size (spec §6 "Size of a value"), which is added to `bytes`.
-    Json bounded(Json v, const std::string& place, int64_t& bytes);
+    Json bounded(Json v, int64_t size, int64_t limit, const std::string& place, int64_t& bytes);
+    /// The cells of the first row had less than a value may have.
+    bool shared_ = false;
     /// Says where values of the result were shortened.
     void shortened(QueryResult& r, bool receipt);
 };

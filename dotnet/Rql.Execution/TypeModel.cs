@@ -151,6 +151,9 @@ namespace Rql.Execution
         /// <summary>Adapter validation of a coerced value before any write; returns a rejection reason or null.</summary>
         internal Func<object, object?, string?>? Validate { get; private set; }
 
+        /// <summary>A field or property of a value type that has no null: one read as null has no value to restore.</summary>
+        internal bool IsNeverNull => Member != null && CanRead && Type.IsValueType && Nullable.GetUnderlyingType(Type) == null;
+
         internal bool IsDefined(Type attribute) => Member != null && Member.IsDefined(attribute);
 
         public void SetValue(object target, object? value)

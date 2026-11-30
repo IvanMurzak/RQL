@@ -148,5 +148,72 @@ namespace Rql.Tests
             var keys = Json(Engine().Present(new Dictionary<string, int> { ["a"] = 1, [new string('k', 40_000)] = 2, ["b"] = 3 }).Items![0]);
             Assert.Equal("{\"a\":1,\"b\":3,\"…\":\"+1\"}", keys);
         }
+
+        // The cells of a first row are shortened once, from what they are; an adapter's JSON in several of them stays whole.
+        [Fact]
+        public void ARowIsShortenedOnce()
+        {
+            var e = Engine(new Long());
+            var r = e.Execute("v | select a b c=a");
+            foreach (var cell in r.Rows![0])
+            {
+                var text = cell!.GetValue<string>();
+                int kept = text.IndexOf('…');
+                Assert.Equal("…+" + (100_000 - kept), text.Substring(kept));
+            }
+            Assert.Contains("cells of a row to 65536 together", Assert.Single(r.Diagnostics).Message);
+            var adapter = new Kept { Other = new JsonArray(Enumerable.Range(0, 5000).Select(i => (JsonNode?)JsonValue.Create(i)).ToArray()) };
+            e = Engine(new Doc());
+            e.AddAdapter(adapter);
+            r = e.Execute("v | select a=$ b=$ c=$ d=$");
+            Assert.Equal(Enumerable.Repeat(Json(r.Rows![0][0]), 4), r.Rows[0].Select(Json));
+            Assert.Equal(5000, adapter.Other.AsArray().Count);
+            adapter.Other = JsonNode.Parse("{\"a\":1,\"a\":\"" + new string('x', 30_000) + "\"}");
+            r = e.Execute("v | select a=$ b=$ c=$");
+            Assert.Equal((true, "\"…\"", "output-truncated"), (r.Ok, Json(r.Rows![0][0]), Assert.Single(r.Diagnostics).Code));
+        }
+
+        private sealed class Breaks : IEnumerable<string>
+        {
+            private readonly int _after;
+            public Breaks(int after) { _after = after; }
+            public IEnumerator<string> GetEnumerator() { for (int i = 0; i < _after; i++) yield return new string('x', 100); throw new InvalidOperationException("broken"); }
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+
+        public class Holder { public object? V { get; set; } }
+
+        // What earlier limits or failures left out stays said; texts read in part count all of it.
+        [Fact]
+        public void WhatIsMissingIsCounted()
+        {
+            var e = Engine(new Holder { V = new Breaks(50) });
+            var list = e.Execute("v | select V", new Budgets { MaxListItems = 1000, MaxOutputBytes = 2000 }).Rows![0][0]!.AsArray();
+            Assert.Equal(("\"…+?\"", "{\"$error\":\"getter-threw\"}"), (Json(list[list.Count - 2]), Json(list[list.Count - 1])));
+            e = Engine(new Holder { V = new Dictionary<string, object> { ["…"] = "user", ["a"] = new string('x', 2000), [new string('k', 1500)] = "z" } });
+            Assert.EndsWith(",\"…\":\"+2\"}", Json(e.Execute("v | select V", new Budgets { MaxOutputBytes = 1024 }).Rows![0][0]));
+            e = Engine(new Holder { V = new List<string> { new string('x', 2000), "…+many", "…+5x" } });
+            Assert.EndsWith(",\"…+2\"]", Json(e.Execute("v | select V", new Budgets { MaxOutputBytes = 1024 }).Rows![0][0]));
+            e = Engine(new Holder { V = new StringBuilder(new string('x', 20_000_000)) });
+            var text = e.Execute("v | select V").Rows![0][0]!.GetValue<string>();
+            Assert.Equal("…+" + (20_000_000 - text.IndexOf('…')), text.Substring(text.IndexOf('…')));
+        }
+
+        // The place in the hint is a path, whatever the member is called, and never long.
+        [Theory, InlineData("in"), InlineData("True"), InlineData("été"), InlineData("a b"), InlineData("$path"), InlineData("a`b"), InlineData("plain"), InlineData("1x")]
+        public void TheHintsPathIsRead(string key)
+        {
+            var e = Engine(new Dictionary<string, string> { [key] = new string('x', 40_000) });
+            var hint = Assert.Single(e.Execute("v").Diagnostics).Hint!;
+            var get = hint.Substring(hint.IndexOf("get ", StringComparison.Ordinal), hint.IndexOf(" | skip", StringComparison.Ordinal) - hint.IndexOf("get ", StringComparison.Ordinal));
+            Assert.Equal("40000", Json(e.Execute($"v | {get.Replace("get ", "select n=(len(")}))").Rows![0][0]));
+        }
+
+        [Fact]
+        public void LongNamesStayOutOfTheHint()
+        {
+            var r = Engine(new Dictionary<string, string> { [new string('k', 20_000)] = new string('x', 40_000) }).Execute("v");
+            Assert.True(r.Diagnostics[0].Message.Length + r.Diagnostics[0].Hint!.Length < 500);
+        }
     }
 }

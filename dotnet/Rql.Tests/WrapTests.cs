@@ -163,5 +163,45 @@ namespace Rql.Tests
             Assert.Equal((3, 2), (((Body)made!).Speed, ((Body)made).Mass));
             Assert.Throws<ArgumentException>(() => new RqlEngine().AddAdapter(new Misspelt()).Types.Info(typeof(Handle)));
         }
+
+        private sealed class NullGuard : RqlTypeAdapter<Body> { protected override void Members(MemberTable<Body> m) { var own = m.Untyped.Members.Single(x => x.Name == "Mass"); m.Untyped.Wrap("Mass", o => ((Body)o).Gone ? null : own.Getter(o)); } }
+
+        // A value that reads as null could not be put back.
+        [Fact]
+        public void AMemberWithoutAValueIsNotSet()
+        {
+            var root = new Root { Body = { Gone = true, Mass = 5 } };
+            var e = new RqlEngine();
+            e.AddAdapter(new NullGuard());
+            e.Mutations.Enabled = true;
+            e.AddSource("root", () => root);
+            Assert.StartsWith("invalid-value", Error(e, "root | set Body.Mass = 7, Fails = 1"));
+            Assert.Equal(5, root.Body.Mass);
+            root.Body.Gone = false;
+            Assert.Equal("", Error(e, "root | set Body.Mass = 7"));
+        }
+
+        public class Timer { public Timer(string seconds) { Seconds = int.TryParse(seconds, out var n) ? n : -1; } public int Seconds { get; } }
+        public class Sized { public Sized(int? size) { Size = size ?? 3; } public int Size { get; } }
+        private sealed class Checked : RqlTypeAdapter
+        {
+            private readonly string _name;
+            public List<object?> Seen { get; } = new List<object?>();
+            public Checked(Type t, string name) : base(t) { _name = name; }
+            public override void ConfigureMembers(MemberTable m) => m.Wrap(_name, validate: (o, v) => { Seen.Add(v); return Equals(v, 13) ? "unlucky" : null; });
+        }
+
+        // A constructor may make the member's value of another type: what it made is checked.
+        [Theory]
+        [InlineData(typeof(Timer), "Seconds", "{Seconds: \"abc\"}", -1, null), InlineData(typeof(Sized), "Size", "{Size: null}", 3, null), InlineData(typeof(Sized), "Size", "{Size: 13}", 13, "unlucky"), InlineData(typeof(Timer), "Seconds", "{Seconds: \"13\"}", 13, "unlucky")]
+        public void ConstructedValuesAreCheckedAsTheyAre(Type type, string member, string literal, int seen, string? refused)
+        {
+            var adapter = new Checked(type, member);
+            var e = new RqlEngine();
+            e.AddAdapter(adapter);
+            Assert.Equal(refused == null, e.TryEvaluateValue(literal, type, out _, out var error));
+            Assert.Contains(refused ?? "", error ?? "");
+            Assert.Equal(new object?[] { seen }, adapter.Seen);
+        }
     }
 }

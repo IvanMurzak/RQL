@@ -354,7 +354,7 @@ namespace Rql.Execution
             if (double.TryParse(json, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
             {
                 var text = d.ToString("G15", CultureInfo.InvariantCulture);
-                if (Digits(text) == Digits(json)) return text;
+                if (text == json || Digits(text) == Digits(json)) return text;
             }
             return json.IndexOfAny(ExponentMarks) >= 0 ? json : json.TrimEnd('0').TrimEnd('.');
         }
