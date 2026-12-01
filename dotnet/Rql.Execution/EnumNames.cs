@@ -92,10 +92,11 @@ namespace Rql.Execution
 
         private static string Text(Entries entries, Enum value)
         {
-            int i = Array.IndexOf(entries.Values, value);
+            // Of several names of a value the first, in a flags enum the last.
+            ulong rest = ToBits(value);
+            int i = entries.Flags && rest != 0 ? Array.LastIndexOf(entries.Values, value) : Array.IndexOf(entries.Values, value);
             if (i >= 0) return entries.Names[i];
             var names = new List<string>();
-            ulong rest = ToBits(value);
             for (i = entries.Names.Length - 1; entries.Flags && i >= 0; i--)
             {
                 ulong bits = ToBits(entries.Values[i]);

@@ -268,6 +268,9 @@ namespace Rql.Execution
         internal Discriminators? Discriminators { get; set; }
         /// <summary>Shown as the content it holds (<see cref="Content"/>), not by its members.</summary>
         internal bool IsContent { get; set; }
+        /// <summary><see cref="TypeModel.IsExcludedType"/>, the host asked once.</summary>
+        internal bool IsExcluded => (_excluded != 0 ? _excluded : _excluded = _model.IsExcludedType(Type) ? 1 : 2) == 1;
+        private int _excluded;
         /// <summary>The form of a text scalar (a date, an id, a URI …), e.g. <c>2026-01-31T12:30:00Z</c>; null for other types.</summary>
         public string? TextExample => V.TextExample(Type);
         /// <summary>The value is a text, taken as it is: a buffer of characters (StringBuilder).</summary>

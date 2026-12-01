@@ -87,14 +87,54 @@ namespace Rql.Tests
             Assert.False(e.TryEvaluateValue("[1]", typeof(IList<int>), out _, out error));
             Assert.Equal("List<int> is excluded by the host", error);
             Assert.False(e.TryEvaluateValue("{On: 1}", typeof(ModeMap), out _, out error));
-            Assert.Equal("invalid key 'On' for ModeMap", error);
+            Assert.Equal("Mode is excluded by the host", error);
             int reads = Reads;
             Assert.False(e.TryEvaluateValue("{x: 1}", typeof(KeyMap), out _, out error));
-            Assert.Equal("invalid key 'x' for KeyMap", error);
+            Assert.Equal("Key is excluded by the host", error);
             // Reading by a key finds the one that is shown so and makes none.
             e.AddSource("m", () => new[] { new KeyMap { [new Key { Text = "x" }] = 7 } });
             Assert.Equal("7", e.Execute("m | select $[\"x\"] as v").Rows![0][0]!.ToJsonString());
+            // Nor does a path write a new one.
+            var modes = new ModeMap { [Mode.Off] = 1 };
+            e.Mutations.Enabled = true;
+            e.AddSource("h", () => new MapHolder { Modes = modes });
+            Assert.True(e.Mutate("h | set Modes[\"Off\"] = 2").Ok);
+            Assert.Equal("coercion-failed", e.Mutate("h | set Modes[\"On\"] = 2").Diagnostics[0].Code);
+            Assert.Equal(2, Assert.Single(modes).Value);
+            // An adapter makes one, though the type has a converter.
+            e.AddAdapter(new KeyAdapter());
+            Assert.True(e.TryEvaluateValue("{x: 1}", typeof(KeyMap), out var made, out _));
+            Assert.Equal("adapter x", Assert.Single((KeyMap)made!).Key.Text);
             Assert.Equal(reads, Reads);
+        }
+
+        public class MapHolder { public ModeMap Modes { get; set; } = new ModeMap(); }
+
+        private sealed class KeyAdapter : RqlTypeAdapter<Key>
+        {
+            public override AdapterOutcome TryCoerce(object? value, Type target, RqlKernel kernel, out object? result, out string? reason)
+            {
+                (result, reason) = (new Key { Text = "adapter " + value }, null);
+                return AdapterOutcome.Ok;
+            }
+        }
+
+        [JsonConverter(typeof(BaseConverter))] public class Base { }
+        public class Derived : Base { }
+        public sealed class BaseConverter : JsonConverter<Base>
+        {
+            public override Base Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options) => reader.GetInt32() == 1 ? new Derived() : new Base();
+            public override void Write(Utf8JsonWriter writer, Base value, JsonSerializerOptions options) => writer.WriteNumberValue(0);
+        }
+
+        [Fact]
+        public void AConverterGivesNoneOfADerivedType()
+        {
+            var e = Engine(typeof(Derived));
+            Assert.True(e.TryEvaluateValue("0", typeof(Base), out _, out _));
+            Assert.False(e.TryEvaluateValue("1", typeof(Base), out var v, out var error));
+            Assert.Null(v);
+            Assert.Equal("Derived is excluded by the host", error);
         }
 
         private sealed class ParsedAdapter : RqlTypeAdapter<Parsed>

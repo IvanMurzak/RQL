@@ -975,7 +975,9 @@ std::optional<Value> coerce_impl(Exec& x, const Value& v, const TypeDescriptor* 
     }
     const bool literal = v.is_map() && v.map().object_literal();
     // Only the host's own code above makes a value of an excluded type (spec §4.5); the "$type" of a literal may name another one.
-    if (!(literal && (target->kind == TypeKind::Object || target->kind == TypeKind::Struct)) && excluded(x, target, why)) return std::nullopt;
+    // A list or a map of the host has no type of its own: what has to be converted in it is refused.
+    if ((target->kind == TypeKind::Scalar || target->kind == TypeKind::Enum || (literal && target->kind == TypeKind::Map)) && excluded(x, target, why))
+        return std::nullopt;
     if (literal) {
         // Object literals (spec §4.5): maps are built entry by entry below; objects / structs are constructed.
         if (target->kind == TypeKind::Object || target->kind == TypeKind::Struct) return construct(x, v, target, why, probe, depth, outer);

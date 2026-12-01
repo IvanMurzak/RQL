@@ -431,7 +431,7 @@ namespace Rql.Execution
                     try { result = V.IsHalf(keyType) ? V.ToHalf(dv) : Convert.ChangeType(dv, keyType, CultureInfo.InvariantCulture); return true; } catch { return false; }
                 }
                 // The text a converter writes the key as.
-                if (convert && model.Info(keyType).ReadConversion is JsonConversion c && !model.IsExcludedType(keyType)) return c.TryRead(model, s, keyType, nullable: false, out result, out _) && result != null;
+                if (convert && model.Info(keyType).ReadConversion is JsonConversion c && !model.Info(keyType).IsExcluded) return c.TryRead(model, s, keyType, nullable: false, out result, out _) && result != null;
             }
             return false;
         }

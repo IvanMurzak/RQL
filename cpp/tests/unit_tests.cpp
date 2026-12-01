@@ -2979,7 +2979,7 @@ void dynamic_subtype_tests() {
         const size_t count = built.size();
         check(has(why(call("AddTrigger", R"J({"object":[{"key":"ActuationThreshold","value":{"lit":1}}]})J")), refusal), "excluded types: no literal builds one");
         check(has(why(call("AddTrigger", R"J({"object":[{"key":"$type","value":{"lit":"InputTrigger"}}]})J")), refusal), "excluded types: its own $type is refused as excluded");
-        check(has(why(call("AddTriggers", R"J({"list":[]})J")), "is excluded by the host; ask the host"), "excluded types: no list of them is built");
+        check(has(why(call("AddTriggers", R"J({"list":[{"object":[]}]})J")), refusal), "excluded types: none is built inside a list");
         check(built.size() == count, "excluded types: nothing was constructed");
         check(call("AddTrigger", R"J({"object":[{"key":"$type","value":{"lit":"InputTriggerTap"}}]})J").ok, "excluded types: $type may name a subtype that is not excluded");
         action.triggers.pop_back();

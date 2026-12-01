@@ -122,7 +122,7 @@ namespace Rql.Tests
             var broken = new PersistedAssemblyBuilder(new AssemblyName("Rql.Tests.BrokenEnums"), typeof(object).Assembly);
             var module = broken.DefineDynamicModule("Rql.Tests.BrokenEnums");
             Define("Mode", typeof(short), null, ("Off", (short)0), ("On", (short)1), ("None", (short)0), ("Lost", (short)-2));
-            Define("Sides", typeof(ulong), new CustomAttributeBuilder(typeof(FlagsAttribute).GetConstructors()[0], Array.Empty<object>()), ("None", 0UL), ("Left", 1UL), ("Right", 2UL), ("Top", 1UL << 63));
+            Define("Sides", typeof(ulong), new CustomAttributeBuilder(typeof(FlagsAttribute).GetConstructors()[0], Array.Empty<object>()), ("None", 0UL), ("Left", 1UL), ("Right", 2UL), ("R", 2UL), ("Both", 3UL), ("Top", 1UL << 63));
             var converter = typeof(System.Text.Json.Serialization.JsonConverterAttribute).GetConstructor(new[] { typeof(Type) })!;
             Define("Converted", typeof(int), new CustomAttributeBuilder(converter, new object[] { typeof(System.Text.Json.Serialization.JsonStringEnumConverter) }), ("A", 0), ("B", 1));
             using var bytes = new MemoryStream();
@@ -145,7 +145,7 @@ namespace Rql.Tests
         public class Holder<T> { public T Value { get; set; } = default!; public T Given(T value) => value; }
 
         private enum ModeHere : short { Off = 0, On = 1, None = 0, Lost = -2 }
-        [Flags] private enum SidesHere : ulong { None = 0, Left = 1, Right = 2, Top = 1UL << 63 }
+        [Flags] private enum SidesHere : ulong { None = 0, Left = 1, Right = 2, R = 2, Both = 3, Top = 1UL << 63 }
 
         [Fact]
         public void EnumsWork()
@@ -156,7 +156,7 @@ namespace Rql.Tests
             var (mode, sides, converted) = (types[0], types[1], types[2]);
 
             // As the runtime answers for the same enum without the attribute.
-            foreach (var (type, here, numbers) in new[] { (mode, typeof(ModeHere), new object[] { (short)0, (short)1, (short)-2, (short)7, (short)-1 }), (sides, typeof(SidesHere), new object[] { 0UL, 1UL, 3UL, 4UL, 5UL, (1UL << 63) | 2, ulong.MaxValue }) })
+            foreach (var (type, here, numbers) in new[] { (mode, typeof(ModeHere), new object[] { (short)0, (short)1, (short)-2, (short)7, (short)-1 }), (sides, typeof(SidesHere), new object[] { 0UL, 1UL, 2UL, 3UL, 4UL, 5UL, (1UL << 63) | 2, ulong.MaxValue }) })
             {
                 Assert.Equal(Enum.GetNames(here), EnumNames.Names(type));
                 Assert.Equal(Enum.GetNames(here), EnumNames.Names(here));
@@ -204,7 +204,7 @@ namespace Rql.Tests
             Assert.Equal("\"Left, Top\"", Show(e, "o | select Value"));
             Assert.Equal("1", Show(e, "o | where Value == \"Top,Left\" | count"));
             Assert.True(e.Mutate("o | set Value = \"Left, Right\"").Ok);
-            Assert.Equal("Left, Right", Now(o));
+            Assert.Equal("Both", Now(o));
 
             // The serializer's converter fails for it: its entries' names.
             e = With(converted, 1, out o);

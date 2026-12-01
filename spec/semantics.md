@@ -361,7 +361,7 @@ unique (`syntax-error` / `invalid-plan` otherwise); `{}` is empty. It behaves as
   read-only → `coercion-failed`; a literal also sets what only construction may set, .NET `init` members and the identity member of
   a plain object (§7), which `set` refuses), the host's per-member write policy applies to it exactly as to `set` (`permission-denied`), and
   its value is coerced recursively to the member type and validated like a `set`. Excluded types (§13) are never
-  constructed: no value a query gives is made one, whatever kind of type it is (a map, a list, an enum, what a converter reads, also inside a value; a list or map type of an excluded one is excluded as well),
+  constructed: no value a query gives is made one, whatever kind of type it is (a map, a list, an enum, what a converter makes, also inside a value, where the runtime builds it; a list or map type of an excluded one is excluded as well),
   except by the host's own code, its adapters' coercion (§13) and text coercion (§8). One that is of the type already is passed as it is. `"$type"` finds none but the target by its own name; the refusal of an excluded type ends with the host's advice for it, if any (§13). Every other object or struct type has a **literal kind** (§13 "Literal construction"), which separates
   *having an identity* from *being a live scene object*:
   * **value** — built from the literal. The default for plain data (structs, records, settings objects); a host marks

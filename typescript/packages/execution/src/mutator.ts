@@ -1454,7 +1454,7 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
       return { ok: true, value: same ? v : items };
     }
     case 'map':
-      return isMapLike(v) ? (excluded(model, t, rules) ?? coerceMap(model, v, t.key, t.of, target, rules)) : { ok: false, why: `expected ${friendlyName(target, model)}` };
+      return isMapLike(v) ? coerceMap(model, v, t.key, t.of, target, rules) : { ok: false, why: `expected ${friendlyName(target, model)}` };
     default:
       return { ok: false, why: `expected ${friendlyName(target, model)}` };
   }
@@ -1607,11 +1607,8 @@ function construct(model: TypeModel, literal: ObjectValue, ctor: Ctor, ti: TypeI
   if (literal.has('$type')) {
     const tn = literal.get('$type');
     if (typeof tn !== 'string') return { ok: false, why: '"$type" must be a type name string' };
-    const hits = model.subtypesNamed(ctor, tn);
-    if (hits.length === 0 && (tn === ctor.name || tn === ti?.shortName)) {
-      const no = excluded(model, { kind: 'class', ctor }, rules);
-      if (no !== undefined) return no;
-    }
+    let hits = model.subtypesNamed(ctor, tn);
+    if (hits.length === 0 && (tn === ctor.name || tn === ti?.shortName) && model.isExcludedType({ kind: 'class', ctor })) hits = [ctor]; // refused below
     if (hits.length === 0) return { ok: false, why: `no registered type named '${tn}' derives from ${ti?.shortName ?? ctor.name}${typeNameHint(tn, model.subtypeNames(ctor))}` };
     if (hits.length > 1) return { ok: false, why: `'${tn}' is ambiguous: ${hits.map((c) => c.name).join(', ')}` };
     concrete = hits[0]!;

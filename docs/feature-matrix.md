@@ -41,7 +41,7 @@ by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++]
 | JSON values and converters' objects compare by what they show (§4.1, ADR-0018) | ✅ | n/a | n/a |
 | Size of a value (§6, ADR-0019): items, cells, scalars | ✅ `EngineDefaults.MaxValueBytes`, presented items too | ✅ `maxValueBytes` | ✅ `max_value_bytes` |
 | Wrapped members (§13, ADR-0019) | ✅ `MemberTable.Wrap` | ✅ `wrap` | ✅ `wrap` (its callbacks get the own accessor) |
-| Excluded types are made from no value but by the host's own code (§4.5) | ✅ | ✅ JavaScript's numbers, texts and arrays have no type: those that need no conversion are passed as they are; the host's advice is asked for classes only | ✅ |
+| Excluded types are made from no value but by the host's own code (§4.5) | ✅ | ✅ numbers, texts, arrays and `Map`s have no declared type at run time: a list that needs no conversion (`[]` too) and an existing map are taken, what has to be built inside them is refused; the host's advice is asked for classes only | ✅ lists and existing maps have no type of their own: they are taken, what has to be built inside them is refused |
 | Collectible contexts unload (ADR-0020); constructed generic types in `"$type"` (§4.5) | ✅ | n/a | n/a |
 | Adapters show members of inline objects, may have a null for their struct, a removed member is configured (§6, §8, §13) | ✅ | ✅ | ✅ |
 | References as they are shown, as text and as `$ref` literals, where an object is expected (§7, ADR-0021) | ✅ also without quotes in values; a literal's other keys are compared | ✅ only `name` beside `$ref` | ✅ only `name` beside `$ref` |

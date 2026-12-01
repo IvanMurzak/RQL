@@ -283,29 +283,33 @@ test('an excluded type is built from no literal (spec §4.5)', () => {
   const Mode = new EnumType('Mode', { Off: 0, On: 1 });
   class Host {
     Id = 1;
+    numbers = new Map([['k', 1]]);
   }
-  const param = (name: string, type: TypeRef) => ({ name, params: [{ name: 'v', type }], invoke: () => 1 });
+  const param = (name: string, type: TypeRef) => ({ name, params: [{ name: 'v', type }, { name: 'n', type: t.int }], invoke: () => 1 });
   const types = new TypeModel()
     .register(Plain, { members: [{ name: 'Id', type: t.int }] })
     .register(Secret, { members: [] })
     .register(Host, {
-      members: [{ name: 'Id', type: t.int }],
+      members: [{ name: 'Id', type: t.int }, { name: 'numbers', type: t.any }],
       methods: [param('secret', t.of(Secret)), param('plain', t.of(Plain)), param('list', t.list(t.of(Secret))), param('map', t.map(t.string, t.number)), param('mode', Mode)],
     });
   const e = new RqlEngine({ types }).addSource('h', () => new Host());
   e.mutations.enabled = true;
   e.mutations.literalRefusalHint = () => 'ask the host';
   const why = (q: string): string => e.execute('h | call ' + q, {}, mut).diagnostics[0]?.message ?? '';
-  const calls = ['secret({Id: 1})', 'secret({$type: "Secret"})', 'list([{Id: 1}])', 'map({a: 1})', 'mode("On")', 'mode(1)'];
+  const calls = ['secret({Id: 1}, 1)', 'secret({$type: "Secret"}, 1)', 'list([{Id: 1}], 1)', 'map({a: 1}, 1)', 'mode("On", 1)', 'mode(1, 1)'];
   for (const q of calls) assert.equal(why(q), '', q);
   types.excludeTypes((r) => r === Mode || (typeof r === 'object' && 'kind' in r && (r.kind === 'map' || (r.kind === 'class' && r.ctor === Secret))));
   for (const q of calls) assert.ok(why(q).includes('is excluded by the host'), `${q}: ${why(q)}`);
-  assert.ok(why('secret({Id: 1})').endsWith('Secret is excluded by the host; ask the host'));
-  assert.ok(why('secret({$type: "Secret"})').endsWith('Secret is excluded by the host; ask the host'));
-  for (const q of ['plain({Id: 1})', 'secret(null)']) assert.equal(why(q), '', q);
+  assert.ok(why('secret({Id: 1}, 1)').endsWith('Secret is excluded by the host; ask the host'));
+  assert.ok(why('secret({$type: "Secret"}, 1)').endsWith('Secret is excluded by the host; ask the host'));
+  for (const q of ['plain({Id: 1}, 1)', 'secret(null, 1)']) assert.equal(why(q), '', q);
+  // An existing map and a list that needs no conversion are taken (feature matrix).
+  assert.equal(why('map(numbers, 1)'), '');
+  assert.equal(why('list([], 1)'), '');
   // The host's own code still makes one.
   e.addAdapter({ target: Secret, coerce: (v) => (typeof v === 'object' ? { ok: true, value: new Secret() } : undefined) });
-  assert.equal(why('secret({Id: 1})'), '');
+  assert.equal(why('secret({Id: 1}, 1)'), '');
 });
 
 test('host lists, sets and typed arrays convert element by element to a typed list', () => {

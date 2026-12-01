@@ -524,7 +524,9 @@ namespace Rql.Execution
                     foreach (var de in V.Entries(existing))
                         if (de.Key is string dk && string.Equals(dk, ks, StringComparison.OrdinalIgnoreCase)) { key = dk; break; }
                 }
-                if (key == null || !(Coerce.FindKey(_x, container, info, key, out var k) || Coerce.TryKey(_x.Kernel, key, info.KeyType, out k)) || k == null)
+                // Of an excluded type a path makes no new key (spec §4.5): one the map has, or the host's own.
+                bool excluded = info.KeyType != null && _x.Types.Info(info.KeyType).IsExcluded;
+                if (key == null || !((Coerce.FindKey(_x, container, info, key, out var k) && (!excluded || (k != null && Coerce.Holds(container, info, k)))) || Coerce.TryKey(_x.Kernel, key, info.KeyType, out k)) || k == null)
                     throw new RqlException("coercion-failed", $"invalid map key in '{label}'");
                 var entryType = container is IVirtualMap vm && k is string sk ? vm.EntryType(sk) : null;
                 return new MapSlot(k, entryType ?? info.ElementType ?? typeof(object));
@@ -1448,7 +1450,7 @@ namespace Rql.Execution
         private static bool Excluded(RqlKernel kernel, Type t, out string why)
         {
             why = "";
-            if (!kernel.Types.IsExcludedType(t)) return false;
+            if (!kernel.Types.Info(t).IsExcluded) return false;
             why = $"{TypeModel.FriendlyName(t)} is excluded by the host" + (kernel.RefusalHint(t) is string hint ? "; " + hint : "");
             return true;
         }
@@ -1494,7 +1496,7 @@ namespace Rql.Execution
                     map = (IDictionary)mapObj;
                 }
                 // A key's converter is run neither while a value is only checked nor before every overload without it was tried.
-                bool converted = model.Info(keyType).ReadConversion != null && kernel.KindOf(keyType) != LiteralKind.Engine && !model.IsExcludedType(keyType);
+                bool converted = model.Info(keyType).ReadConversion != null && kernel.KindOf(keyType) != LiteralKind.Engine && !model.Info(keyType).IsExcluded;
                 bool convert = converted && !probe && (kernel.Allowed == RqlKernel.Tier.All || keyType.IsEnum);
                 if (literal.Count > 0 && (((V.TextExample(keyType) != null || V.IsWideNumber(keyType)) && !kernel.Allows(RqlKernel.Tier.Scalars))
                                           || (((converted && !keyType.IsEnum) || HasNoKeyText(model, keyType)) && !kernel.Allows(RqlKernel.Tier.All))))
@@ -1510,7 +1512,12 @@ namespace Rql.Execution
                     if (!TryKey(kernel, kv.Key, keyType, out var key, probe, convert, outer) || (key == null && !probe))
                     {
                         if (converted && probe && kernel.Allows(RqlKernel.Tier.All)) key = kv.Key; // its converter may take it
-                        else { why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}"; depth = 1; return false; }
+                        else
+                        {
+                            if (!Excluded(kernel, keyType, out why)) why = $"invalid key '{kv.Key}' for {TypeModel.FriendlyName(target)}";
+                            depth = 1;
+                            return false;
+                        }
                     }
                     if (!Convert(kernel, kv.Value, valueType, probe, outer, out var mv, out var w, out var d)) { why = $"'{kv.Key}': {w}"; depth = d + 1; return false; }
                     try
@@ -1912,12 +1919,12 @@ namespace Rql.Execution
         /// </summary>
         internal static bool TryKey(RqlKernel kernel, object? key, Type? keyType, out object? result, bool probe = false, bool convert = true, object? outer = null)
         {
-            if (Compiler.TryCoerceKey(key, keyType, out result, kernel.Types, convert)) return result == null || ReferenceEquals(result, key) || !kernel.Types.IsExcludedType(keyType!);
+            if (Compiler.TryCoerceKey(key, keyType, out result, kernel.Types, convert)) return result == null || ReferenceEquals(result, key) || !kernel.Types.Info(keyType!).IsExcluded;
             result = null;
             if (!(key is string text) || TypeModel.IsScalarType(keyType!)) return false;
             var type = Nullable.GetUnderlyingType(keyType!) ?? keyType!;
             var info = kernel.Types.Info(type);
-            if (info.ReadConversion != null) return false; // its converter decided
+            if (info.ReadConversion != null && !info.IsExcluded) return false; // its converter decided
             if (Exec.Running is Exec x && TryReference(x, text, info, out result)) return true;
             if (Convert(kernel, text, type, probe, outer, out result, out _, out _)) return true;
             return Literal(text) is object literal && Convert(kernel, literal, type, probe, outer, out result, out _, out _);
@@ -1939,7 +1946,7 @@ namespace Rql.Execution
             if (!(key is string text) || TypeModel.IsScalarType(info.KeyType!)) return false;
             var type = Nullable.GetUnderlyingType(info.KeyType!) ?? info.KeyType!;
             var ki = x.Types.Info(type);
-            if (ki.ReadConversion != null && !x.Types.IsExcludedType(type)) return false; // its converter decided
+            if (ki.ReadConversion != null && !ki.IsExcluded) return false; // its converter decided
             // What the text means, if the map has it; else the key that is shown as it (a shortened display); else a new key.
             bool meant = TryReference(x, text, ki, out result)
                 || (ki.CoerceAdapters.Length > 0 && Convert(x.Types.ReadKernel, text, type, probe: false, null, out result, out _, out _) && result != null);
@@ -1957,7 +1964,7 @@ namespace Rql.Execution
         }
 
         // The map's comparer and the key's equality are host code.
-        private static bool Holds(object map, TypeInfo info, object key)
+        internal static bool Holds(object map, TypeInfo info, object key)
         {
             try { return map is IDictionary d ? d.Contains(key) : V.EnumerateMap(map, info).Any(e => key.Equals(((MapEntry)e!).Key)); }
             catch (Exception ex) when (V.Host(ex)) { throw V.ReadFailed(map, ex); }
@@ -2052,7 +2059,12 @@ namespace Rql.Execution
                 why = "expected " + TypeModel.FriendlyName(target);
                 return false;
             }
-            return probe ? JsonForm.TryOf(kernel.Types, v, true, out _, out why) : conversion.TryRead(kernel.Types, v, target, nullable, out result, out why);
+            if (probe) return JsonForm.TryOf(kernel.Types, v, true, out _, out why);
+            if (!conversion.TryRead(kernel.Types, v, target, nullable, out result, out why)) return false;
+            // It may make one of a derived type.
+            if (result == null || !Excluded(kernel, result.GetType(), out why)) return true;
+            result = null;
+            return false;
         }
 
         /// <summary>What an enum takes whose converter writes other texts than its names; null: its names.</summary>
@@ -2129,7 +2141,7 @@ namespace Rql.Execution
             {
                 if (!target.IsValueType || under != null) return true;
                 // Null is a value of JSON, and of a struct whose converter takes it.
-                bool excluded = model.IsExcludedType(target);
+                bool excluded = model.Info(target).IsExcluded;
                 if (Content.IsJson(target) && !excluded) return ToContent(kernel, null, target, probe, outer, out result, out why, out depth);
                 conversion ??= model.Info(target).ReadConversion;
                 if (conversion != null && !target.IsEnum && !excluded) return ReadJson(kernel, conversion, null, target, probe, out result, out why);
