@@ -74,7 +74,7 @@ namespace Rql.Tests
             foreach (var (value, type) in new (object, Type)[] { (json, typeof(Parsed)), (json, typeof(OwnMap)), (new[] { 1 }, typeof(OwnList)), ("On", typeof(Mode)), ("x", typeof(Parsed)) })
             {
                 Assert.False(Engine().TryConvertValue(value, type, out _, out var error));
-                if (!(type == typeof(OwnMap))) Assert.Equal(TypeModel.FriendlyName(type) + " is excluded by the host", error);
+                Assert.Equal(TypeModel.FriendlyName(type) + " is excluded by the host", error);
             }
         }
 

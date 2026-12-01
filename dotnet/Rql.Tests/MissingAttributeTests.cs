@@ -16,13 +16,20 @@ namespace Rql.Tests
     /// </summary>
     public class MissingAttributeTests
     {
-        /// <summary>A type with such an attribute before RQL's on everything; its assembly is loaded without the attribute's.</summary>
-        private static Type Broken(AssemblyLoadContext context)
+        /// <summary>The constructor of the attribute.</summary>
+        private static ConstructorBuilder Gone()
         {
             var gone = new PersistedAssemblyBuilder(new AssemblyName("Rql.Tests.Gone"), typeof(object).Assembly);
             var attribute = gone.DefineDynamicModule("Rql.Tests.Gone").DefineType("Gone.FooAttribute", TypeAttributes.Public, typeof(Attribute));
             var foo = attribute.DefineDefaultConstructor(MethodAttributes.Public);
             attribute.CreateType();
+            return foo;
+        }
+
+        /// <summary>A type with such an attribute before RQL's on everything; its assembly is loaded without the attribute's.</summary>
+        private static Type Broken(AssemblyLoadContext context)
+        {
+            var foo = Gone();
 
             var broken = new PersistedAssemblyBuilder(new AssemblyName("Rql.Tests.Broken"), typeof(object).Assembly);
             var module = broken.DefineDynamicModule("Rql.Tests.Broken");
@@ -110,10 +117,7 @@ namespace Rql.Tests
 
         private static Type[] BrokenEnums(AssemblyLoadContext context)
         {
-            var gone = new PersistedAssemblyBuilder(new AssemblyName("Rql.Tests.Gone"), typeof(object).Assembly);
-            var attribute = gone.DefineDynamicModule("Rql.Tests.Gone").DefineType("Gone.FooAttribute", TypeAttributes.Public, typeof(Attribute));
-            var foo = attribute.DefineDefaultConstructor(MethodAttributes.Public);
-            attribute.CreateType();
+            var foo = Gone();
 
             var broken = new PersistedAssemblyBuilder(new AssemblyName("Rql.Tests.BrokenEnums"), typeof(object).Assembly);
             var module = broken.DefineDynamicModule("Rql.Tests.BrokenEnums");
@@ -207,7 +211,8 @@ namespace Rql.Tests
             Assert.Equal("\"B\"", Show(e, "o | select Value"));
             Assert.True(e.Mutate("o | set Value = \"A\"").Ok);
             Assert.Equal("A", Now(o));
-            Assert.True(e.TryConvertValue(Enum.ToObject(converted, 1), typeof(System.Text.Json.JsonElement), out var json, out var error) || error!.Contains("does not write"));
+            Assert.True(e.TryConvertValue(Enum.ToObject(converted, 1), typeof(System.Text.Json.JsonElement), out var json, out _));
+            Assert.Equal("\"B\"", ((System.Text.Json.JsonElement)json!).GetRawText());
             context.Unload();
         }
 

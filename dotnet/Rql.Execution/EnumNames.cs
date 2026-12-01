@@ -71,6 +71,9 @@ namespace Rql.Execution
         /// <summary>The values of <see cref="Names"/>.</summary>
         internal static IReadOnlyList<object> Values(Type type) => Of(type).Values;
 
+        /// <summary>Whether no function of <see cref="Enum"/>, and so no converter that uses one, works for the type.</summary>
+        internal static bool IsFromFields(Type type) => Of(type).FromFields;
+
         internal static bool IsFlags(Type type) => Of(type).Flags;
 
         internal static bool IsDefined(Type type, object value) => Of(type) is { FromFields: true } entries ? Array.IndexOf(entries.Values, value) >= 0 : Enum.IsDefined(type, value);
