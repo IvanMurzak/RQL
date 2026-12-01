@@ -379,6 +379,7 @@ namespace Rql.Tests
             Assert.Equal(1, Build<Secretive>("{N: 1}", e => e.ExcludeTypes(t => t == typeof(Stream))).N);
             Assert.StartsWith("Loose is excluded by the host", Fails<Loose>("{secret: 1}", e => e.ExcludeTypes(t => t == typeof(Loose))));
             Assert.Equal("Loose is excluded by the host; name it", Fails<Loose>("{secret: 1}", e => e.ExcludeTypes(t => t == typeof(Loose)).Mutations.LiteralRefusalHint = t => t == typeof(Loose) ? "name it" : null));
+            Assert.Equal("Loose is excluded by the host; name it", Fails<Loose>("{$type: \"Loose\", secret: 1}", e => e.ExcludeTypes(t => t == typeof(Loose)).Mutations.LiteralRefusalHint = t => "name it"));
             Assert.Equal("Loose is excluded by the host", Fails<Loose>("{secret: 1}", e => e.ExcludeTypes(t => t == typeof(Loose)).Mutations.LiteralRefusalHint = t => ""));
             Scene.Constructed = 0;
             Assert.Contains("is an engine object", Fails<Scene>("{x: 1}", e => e.AddAdapter(new SceneAdapter())));

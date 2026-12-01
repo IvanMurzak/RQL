@@ -1534,6 +1534,7 @@ namespace Rql.Execution
                 // The host's display name of a type (spec §13) names it too.
                 if (found.Length == 0 && model.TypeDisplayName != null)
                     found = subtypes.All.Where(t => !model.IsExcludedType(t) && model.NameOf(t) == tn).ToArray();
+                if (found.Length == 0 && subtypes.Named(tn).Contains(target)) found = new[] { target }; // excluded: refused below
                 if (found.Length == 0)
                 {
                     why = $"no concrete type named '{tn}' derives from {TypeModel.FriendlyName(target)}" + Suggest.TypeNameHint(tn, SubtypeNames(model, subtypes, tn));

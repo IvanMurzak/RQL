@@ -361,7 +361,7 @@ unique (`syntax-error` / `invalid-plan` otherwise); `{}` is empty. It behaves as
   read-only → `coercion-failed`; a literal also sets what only construction may set, .NET `init` members and the identity member of
   a plain object (§7), which `set` refuses), the host's per-member write policy applies to it exactly as to `set` (`permission-denied`), and
   its value is coerced recursively to the member type and validated like a `set`. Excluded types (§13) are never
-  constructed (the refusal ends with the host's advice for the type, if any, §13; .NET). Every other object or struct type has a **literal kind** (§13 "Literal construction"), which separates
+  constructed (`"$type"` finds none; the refusal of a literal for an excluded target ends with the host's advice for it, if any, §13; .NET). Every other object or struct type has a **literal kind** (§13 "Literal construction"), which separates
   *having an identity* from *being a live scene object*:
   * **value** — built from the literal. The default for plain data (structs, records, settings objects); a host marks
     value-like engine types the same way, e.g. asset resources that are built fresh and embedded where they are written
