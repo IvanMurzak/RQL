@@ -283,9 +283,8 @@ namespace Rql.Execution
             bool allText = true;
             try
             {
-                foreach (var name in Enum.GetNames(Type))
+                foreach (var value in EnumNames.Values(Type))
                 {
-                    var value = Enum.Parse(Type, name);
                     var json = ReadConversion!.Write(_model, value);
                     allText &= json.ValueKind == System.Text.Json.JsonValueKind.String;
                     var text = json.ValueKind == System.Text.Json.JsonValueKind.String ? json.GetString()! : json.ValueKind == System.Text.Json.JsonValueKind.Number ? json.GetRawText() : null;
@@ -502,7 +501,7 @@ namespace Rql.Execution
                 && EnumNames.Resolve(type, text, AliasesOf(type), out value, out _) != EnumNames.Outcome.Found)
             {
                 value = null;
-                if (info.ReadConversion != null && text.IndexOf(',') >= 0 && type.IsDefined(typeof(FlagsAttribute), false)
+                if (info.ReadConversion != null && text.IndexOf(',') >= 0 && EnumNames.IsFlags(type)
                     && info.ReadConversion.TryRead(this, text, type, nullable: false, out var read, out _)) value = read;
             }
             if (texts.Count >= 4096) texts.Clear();

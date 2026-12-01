@@ -138,7 +138,7 @@ builds). The kind is the first answer of the host hook, then the adapters, then 
 | `Mutations.LiteralKindOf(type)` | mark value-like engine types (Godot resources) as value, Unreal `EditInlineNew` classes as instanced |
 | `Mutations.CreateForLiteral(type, outer)` | build the empty value with its outer (Unreal `NewObject(Outer, Class)`, Unity `ScriptableObject.CreateInstance`) |
 | `Mutations.CanConstructFromLiteral(type)` | older override, applied last: false → engine, true → an engine kind becomes value (instanced stays instanced) |
-| `Mutations.LiteralRefusalHint(type)` | the advice after an engine-object refusal (e.g. "use unity.find(…) or an asset path"); .NET: after an excluded type's as well |
+| `Mutations.LiteralRefusalHint(type)` | the advice after an engine-object refusal (e.g. "use unity.find(…) or an asset path"), and after an excluded type's |
 | C++ `MutationPolicy::resolve_subtype(target, name)` | lazy lookup of a literal's `$type` for runtime-built types (Unreal `UClass`es); answers are not cached and must not construct anything. .NET sees every loaded type and TypeScript registration is public, so they need no hook. A misspelt `$type` is answered with "did you mean …?" from the known subtypes (.NET: loaded concrete types, display names included; TS: registered classes; C++: registered descriptors; excluded types are never offered or built). The hook cannot list names, so C++ suggests a runtime-built type only after it was registered with `TypeRegistry::register_descriptor` |
 
 .NET builds a *value* type without a parameterless constructor (records, readonly structs, get-only members) through a

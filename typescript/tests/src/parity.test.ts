@@ -2,7 +2,7 @@
 // handles, copy-on-read members, predicate hiding and type exclusion, destroyed objects, object literals.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { RqlEngine, TypeModel, t, type MutationRecord } from '@rql/execution';
+import { EnumType, RqlEngine, TypeModel, t, type MutationRecord, type TypeRef } from '@rql/execution';
 
 class Color {
   constructor(
@@ -273,6 +273,39 @@ test('object literals: maps, construction with defaults, "$type" ambiguity, adap
   const hidden = e.execute('hs | set shape = {"$type": "Square"}', {}, mut).diagnostics[0];
   assert.equal(hidden?.code, 'coercion-failed');
   assert.ok(!(e.execute('hs | set shape = {"$type": "Sqare"}', {}, mut).diagnostics[0]?.message ?? '').includes('did you mean'));
+});
+
+test('an excluded type is built from no literal (spec §4.5)', () => {
+  class Plain {
+    Id = 0;
+  }
+  class Secret extends Plain {}
+  const Mode = new EnumType('Mode', { Off: 0, On: 1 });
+  class Host {
+    Id = 1;
+  }
+  const param = (name: string, type: TypeRef) => ({ name, params: [{ name: 'v', type }], invoke: () => 1 });
+  const types = new TypeModel()
+    .register(Plain, { members: [{ name: 'Id', type: t.int }] })
+    .register(Secret, { members: [] })
+    .register(Host, {
+      members: [{ name: 'Id', type: t.int }],
+      methods: [param('secret', t.of(Secret)), param('plain', t.of(Plain)), param('list', t.list(t.of(Secret))), param('map', t.map(t.string, t.number)), param('mode', Mode)],
+    });
+  const e = new RqlEngine({ types }).addSource('h', () => new Host());
+  e.mutations.enabled = true;
+  e.mutations.literalRefusalHint = () => 'ask the host';
+  const why = (q: string): string => e.execute('h | call ' + q, {}, mut).diagnostics[0]?.message ?? '';
+  const calls = ['secret({Id: 1})', 'secret({$type: "Secret"})', 'list([{Id: 1}])', 'map({a: 1})', 'mode("On")', 'mode(1)'];
+  for (const q of calls) assert.equal(why(q), '', q);
+  types.excludeTypes((r) => r === Mode || (typeof r === 'object' && 'kind' in r && (r.kind === 'map' || (r.kind === 'class' && r.ctor === Secret))));
+  for (const q of calls) assert.ok(why(q).includes('is excluded by the host'), `${q}: ${why(q)}`);
+  assert.ok(why('secret({Id: 1})').endsWith('Secret is excluded by the host; ask the host'));
+  assert.ok(why('secret({$type: "Secret"})').endsWith('Secret is excluded by the host; ask the host'));
+  for (const q of ['plain({Id: 1})', 'secret(null)']) assert.equal(why(q), '', q);
+  // The host's own code still makes one.
+  e.addAdapter({ target: Secret, coerce: (v) => (typeof v === 'object' ? { ok: true, value: new Secret() } : undefined) });
+  assert.equal(why('secret({Id: 1})'), '');
 });
 
 test('host lists, sets and typed arrays convert element by element to a typed list', () => {

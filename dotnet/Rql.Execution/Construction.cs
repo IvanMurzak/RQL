@@ -174,6 +174,7 @@ namespace Rql.Execution
             null => "default",
             string s => "\"" + s + "\"",
             bool b => b ? "true" : "false",
+            Enum e => EnumNames.Text(e),
             IFormattable f => f.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
             _ => value.ToString() ?? "default",
         };

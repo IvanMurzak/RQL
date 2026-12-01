@@ -49,7 +49,7 @@ namespace Rql.Execution
             else if (info.IsContent) o["literal"] = Content.Literal(t);
             if (info.Kind == TypeKind.Enum)
             {
-                o["values"] = new JsonArray((info.EnumTexts ?? Enum.GetNames(t)).Select(n => (JsonNode)JsonValue.Create(n)!).ToArray());
+                o["values"] = new JsonArray((info.EnumTexts ?? EnumNames.Names(t)).Select(n => (JsonNode)JsonValue.Create(n)!).ToArray());
                 o["members"] = new JsonArray();
                 return o;
             }

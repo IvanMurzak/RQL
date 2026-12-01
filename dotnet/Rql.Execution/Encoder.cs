@@ -382,7 +382,7 @@ namespace Rql.Execution
                     return true;
                 case Enum en:
                     if (_x.Types.Info(en.GetType()).WriteConversion != null) return false;
-                    node = JsonValue.Create(en.ToString());
+                    node = JsonValue.Create(EnumNames.Text(en));
                     return true;
             }
             node = NumberNode(v);
@@ -777,7 +777,7 @@ namespace Rql.Execution
         {
             try { return Json(conversion.Write(_x.Types, v), depth, cutMaps: false); }
             // An entry's name is never wrong.
-            catch (RqlException ex) { return v is Enum ? JsonValue.Create(v.ToString()) : Encode(new RqlError(ex.Code, ex.Message), depth + 1); }
+            catch (RqlException ex) { return v is Enum e ? JsonValue.Create(EnumNames.Text(e)) : Encode(new RqlError(ex.Code, ex.Message), depth + 1); }
         }
 
         /// <summary>The content of a value (<see cref="Content"/>); false: a JSON list or map, encoded as such.</summary>
