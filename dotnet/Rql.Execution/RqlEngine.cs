@@ -127,7 +127,8 @@ namespace Rql.Execution
 
         /// <summary>
         /// The advice that ends the engine-object refusal for a type (spec §4.5), replacing "pass an existing one (e.g.
-        /// ref(\"…\"))", e.g. "use unity.find(…) or an asset path"; null or empty keeps the default.
+        /// ref(\"…\"))", e.g. "use unity.find(…) or an asset path"; null or empty keeps the default. The refusal of an excluded
+        /// type (<see cref="RqlEngine.ExcludeTypes"/>) ends with it as well, without any default.
         /// </summary>
         public Func<Type, string?>? LiteralRefusalHint { get; set; }
 

@@ -1542,7 +1542,11 @@ namespace Rql.Execution
                 if (found.Length > 1) { why = $"'{tn}' is ambiguous: " + string.Join(", ", found.Select(t => t.FullName)); return false; }
                 concrete = found[0];
             }
-            if (model.IsExcludedType(concrete)) { why = $"{TypeModel.FriendlyName(concrete)} is excluded by the host"; return false; }
+            if (model.IsExcludedType(concrete))
+            {
+                why = $"{TypeModel.FriendlyName(concrete)} is excluded by the host" + (kernel.RefusalHint(concrete) is string hint ? "; " + hint : "");
+                return false;
+            }
             // Engine objects are never built from literals (spec §4.5), abstract or not: only existing ones can be passed.
             var kind = kernel.KindOf(concrete);
             if (kind == LiteralKind.Engine)

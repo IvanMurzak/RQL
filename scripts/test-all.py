@@ -41,7 +41,7 @@ def main():
     print("== .NET (unit + conformance, compiled and reflection accessors)")
     run(".NET tests", [dotnet, "test", os.path.join(ROOT, "dotnet", "Rql.slnx"), "--nologo", "-v", "q"])
     print("== .NET conformance runner")
-    run(".NET conformance", [dotnet, "run", "--project", os.path.join(ROOT, "dotnet", "Rql.Conformance"), "-v", "q", "--", "check"])
+    run(".NET conformance", [dotnet, "run", "--project", os.path.join(ROOT, "dotnet", "Rql.Conformance"), "-f", "net10.0", "-v", "q", "--", "check"])
 
     print("== TypeScript")
     ts = os.path.join(ROOT, "typescript")

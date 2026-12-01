@@ -1,5 +1,5 @@
 """Authoring source for fixtures/negative/*.json (inputs only; codes for syntax cases are generated
-by `dotnet run --project dotnet/Rql.Conformance -- regen` and reviewed)."""
+by `dotnet run --project dotnet/Rql.Conformance -f net10.0 -- regen` and reviewed)."""
 import json, os
 here = os.path.dirname(os.path.abspath(__file__))
 neg_syntax = ["", "objects |", "objects | where", "objects | where (a", "objects | select", "objects | sort", "objects | first -1", "objects | first x",

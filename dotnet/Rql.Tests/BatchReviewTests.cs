@@ -304,6 +304,31 @@ namespace Rql.Tests
             Assert.Equal("2", Json(e.Execute("d | group-by $ | count").Value));
         }
 
+        // Whatever System.Text.Json the host has: null is unknown.
+        [Theory]
+        [InlineData("[1]", "[1.0]", true)] [InlineData("[1]", "[1e0]", true)] [InlineData("[-120]", "[-1.2E+2]", true)] [InlineData("[0]", "[-0.0e5]", true)]
+        [InlineData("[0.010]", "[1e-2]", true)] [InlineData("[1]", "[-1]", false)] [InlineData("[10]", "[1]", false)] [InlineData("[0.1]", "[0.01]", false)] [InlineData("[1e-400]", "[0]", false)]
+        [InlineData("[100000000000000000000000000000001]", "[100000000000000000000000000000001.0]", true)] [InlineData("[100000000000000000000000000000001]", "[100000000000000000000000000000002]", false)]
+        [InlineData("[1e2147483647]", "[10e2147483646]", true)] [InlineData("[1e2147483648]", "[1e2147483648]", null)]
+        [InlineData("{\"a\":1,\"b\":{\"c\":2}}", "{\"b\":{\"c\":2.0},\"a\":1}", true)] [InlineData("{\"a\":null}", "{\"b\":null}", false)] [InlineData("{\"a\":null}", "{\"a\":0}", false)] [InlineData("{\"a\":1}", "{\"a\":1,\"b\":1}", false)]
+        [InlineData("{\"a\":1,\"a\":2}", "{\"a\":1,\"a\":2}", null)] [InlineData("[1,2]", "[2,1]", false)] [InlineData("[1]", "[\"1\"]", false)] [InlineData("[]", "{}", false)] [InlineData("[true]", "[false]", false)]
+        [InlineData("[null]", "[null]", true)] [InlineData("[\"\\u0061\"]", "[\"a\"]", true)] [InlineData("[\"a\"]", "[\"A\"]", false)]
+        public void JsonIsTheSameByContent(string a, string b, bool? same)
+        {
+            JsonElement x = JsonDocument.Parse(a).RootElement, y = JsonDocument.Parse(b).RootElement;
+            Assert.Equal(same, Content.Same(x, y));
+            Assert.Equal(same, Content.Same(y, x));
+            if (same == true) Assert.Equal(Content.Hash(x), Content.Hash(y));
+        }
+
+        [Fact]
+        public void JsonDeeperThanAParserReadsIsUnknown()
+        {
+            JsonElement Deep(int depth) => JsonDocument.Parse(new string('[', depth) + new string(']', depth), new JsonDocumentOptions { MaxDepth = 100 }).RootElement;
+            Assert.True(Content.Same(Deep(64), Deep(64)));
+            Assert.Null(Content.Same(Deep(65), Deep(65)));
+        }
+
         [Fact]
         public void ATextBufferIsSetAsAWhole()
         {

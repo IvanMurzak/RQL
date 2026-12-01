@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -53,8 +54,53 @@ namespace Rql.Execution
         public static bool? Same(object a, object b)
         {
             Exec.Running?.CheckTime(); // long documents, compared once per item
-            try { return TryJson(a, out var x) && TryJson(b, out var y) && JsonNode.DeepEquals(JsonNode.Parse(x.GetRawText()), JsonNode.Parse(y.GetRawText())); }
+            try { return TryJson(a, out var x) && TryJson(b, out var y) && Same(JsonNode.Parse(x.GetRawText()), JsonNode.Parse(y.GetRawText())); }
             catch (Exception ex) when (V.Host(ex)) { return null; }
+        }
+
+        // Not JsonNode.DeepEquals: before System.Text.Json 9 it compares numbers as text and {"a":null} with {"b":null} as equal.
+        private static bool Same(JsonNode? a, JsonNode? b)
+        {
+            switch (a)
+            {
+                case null: return b == null;
+                case JsonObject x:
+                    if (!(b is JsonObject y) || x.Count != y.Count) return false;
+                    foreach (var p in x)
+                        if (!y.TryGetPropertyValue(p.Key, out var other) || !Same(p.Value, other)) return false;
+                    return true;
+                case JsonArray x:
+                    if (!(b is JsonArray z) || x.Count != z.Count) return false;
+                    for (int i = 0; i < x.Count; i++)
+                        if (!Same(x[i], z[i])) return false;
+                    return true;
+                default: return b is JsonValue && Same(a.GetValue<JsonElement>(), b.GetValue<JsonElement>());
+            }
+        }
+
+        private static bool Same(JsonElement a, JsonElement b) => a.ValueKind == b.ValueKind && a.ValueKind switch
+        {
+            JsonValueKind.String => a.GetString() == b.GetString(),
+            JsonValueKind.Number => Exact(a.GetRawText()) == Exact(b.GetRawText()),
+            _ => true,
+        };
+
+        /// <summary>A JSON number by its exact value: its sign, its digits without the zeros around them, the power of ten of the last one.</summary>
+        private static (bool Minus, string Digits, long Power) Exact(string number)
+        {
+            int e = number.IndexOfAny(new[] { 'e', 'E' });
+            long power = e < 0 ? 0 : int.Parse(number.AsSpan(e + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+            var digits = e < 0 ? number : number.Substring(0, e);
+            int dot = digits.IndexOf('.');
+            if (dot >= 0)
+            {
+                power -= digits.Length - dot - 1;
+                digits = digits.Remove(dot, 1);
+            }
+            var bare = digits.TrimEnd('0');
+            power += digits.Length - bare.Length;
+            bare = bare.TrimStart('-', '0');
+            return bare.Length == 0 ? (false, "", 0) : (number[0] == '-', bare, power);
         }
 
         /// <summary>A hash of a JSON list or object: equal content has the same, whatever the order of its members and however its numbers are written.</summary>

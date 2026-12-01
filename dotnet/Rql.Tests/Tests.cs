@@ -22,6 +22,20 @@ namespace Rql.Tests
         }
     }
 
+    public class RuntimeTests
+    {
+        // A roll-forward setting would run the net8.0 tests on a later runtime.
+        [Fact]
+        public void TestsRunOnTheRuntimeTheyAreBuiltFor()
+        {
+#if NET10_0
+            Assert.Equal(10, System.Environment.Version.Major);
+#else
+            Assert.Equal(8, System.Environment.Version.Major);
+#endif
+        }
+    }
+
     public class ParserTests
     {
         [Fact]
