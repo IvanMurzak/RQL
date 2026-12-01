@@ -364,7 +364,14 @@ namespace Rql.Tests
             },
             ["converters, the host's options"] = (e, s) =>
             {
-                foreach (var options in new[] { JsonSerializerOptions.Default, JsonSerializerOptions.Web, new JsonSerializerOptions(JsonSerializerDefaults.Web) })
+                foreach (var options in new[]
+                {
+                    JsonSerializerOptions.Default,
+#if NET9_0_OR_GREATER
+                    JsonSerializerOptions.Web,
+#endif
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web),
+                })
                 {
                     var own = new RqlEngine { JsonOptions = () => options };
                     Literal(own, typeof(Coin), "5");

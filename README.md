@@ -288,19 +288,19 @@ has no dependency on any engine, MCP or hosted service.
 
 ## Build and test
 
-Requirements: .NET SDK 10, Node.js ≥ 22, CMake ≥ 3.20 with a C++17 compiler, Python ≥ 3.9 (runs `scripts/test-all.py`).
+Requirements: .NET SDK 10 with the .NET 8 runtime (the tests run on both), Node.js ≥ 22, CMake ≥ 3.20 with a C++17 compiler, Python ≥ 3.9 (runs `scripts/test-all.py`).
 
 ```bash
 python3 scripts/test-all.py   # everything: .NET, TypeScript, C++, conformance, task self-check (Windows: python)
 dotnet test dotnet/Rql.slnx
-dotnet run --project dotnet/Rql.Conformance -- check
+dotnet run --project dotnet/Rql.Conformance -f net10.0 -- check
 (cd typescript && npm install && npm test)
 cmake -S cpp -B cpp/build && cmake --build cpp/build && ctest --test-dir cpp/build
 ```
 
 On macOS without admin rights, install the SDK with
-`curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 --install-dir ~/.dotnet`; the scripts pick
-up `~/.dotnet` automatically.
+`curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 --install-dir ~/.dotnet` (then the same with
+`--channel 8.0 --runtime dotnet`); the scripts pick up `~/.dotnet` automatically.
 
 ## Documentation
 

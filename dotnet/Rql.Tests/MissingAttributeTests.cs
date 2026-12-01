@@ -1,3 +1,4 @@
+#if NET9_0_OR_GREATER // PersistedAssemblyBuilder
 using System;
 using System.IO;
 using System.Linq;
@@ -108,3 +109,4 @@ namespace Rql.Tests
         }
     }
 }
+#endif

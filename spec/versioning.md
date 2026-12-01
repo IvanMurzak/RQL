@@ -215,3 +215,5 @@
   small stacks) — **behaviour change**: deeper ones are `syntax-error` / `invalid-plan` (§11).
 * Denied members (protocol stays `0.1`; no new error code, no plan change): what the lists, maps and structs of a member hold that the host denies is
   denied with it (§8) — **behaviour change**: `set L[0]` and `set M["k"]` wrote through `[RqlReadOnly]`, `readOnly` and the per-member policy. The per-member policy is asked about members without a setter, too, when what they hold is written. An attribute whose assembly is missing costs only itself (.NET; the type was unusable).
+* JSON values are compared by content on every System.Text.Json (.NET; §4.1): before version 9 numbers inside lists and objects were compared as text
+  (`1` and `1.0` were two groups) and `{"a":null}` equalled `{"b":null}`. The refusal of an excluded type ends with the host's advice (§4.5; .NET).

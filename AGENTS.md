@@ -17,7 +17,7 @@ on ReflectorNet, Unity, Unreal, MCP or any hosted service.
 
 ## Rules
 1. **Semantics change = spec change.** Edit `spec/semantics.md` (and schemas) first, then every runtime,
-   then regenerate goldens with `dotnet run --project dotnet/Rql.Conformance -- regen`, review the diff
+   then regenerate goldens with `dotnet run --project dotnet/Rql.Conformance -f net10.0 -- regen`, review the diff
    by hand, and make all three runtimes pass. Never let a runtime silently diverge — document gaps in
    `docs/feature-matrix.md`.
 2. Executors work on live objects; never serialize the whole graph before filtering/projection.
@@ -34,8 +34,8 @@ on ReflectorNet, Unity, Unreal, MCP or any hosted service.
    No other publishing or deployments.
 
 ## Commands
-- .NET: `dotnet test dotnet/Rql.slnx` (needs .NET SDK 10; libraries target netstandard2.1 + net8.0 + net10.0).
-- Conformance (.NET): `dotnet run --project dotnet/Rql.Conformance -- check`.
+- .NET: `dotnet test dotnet/Rql.slnx` (needs .NET SDK 10 and the .NET 8 runtime: tests run on both; libraries target netstandard2.1 + net8.0 + net10.0).
+- Conformance (.NET): `dotnet run --project dotnet/Rql.Conformance -f net10.0 -- check`.
 - TS: `cd typescript && npm install && npm test`.
 - C++: `cmake -S cpp -B cpp/build && cmake --build cpp/build && ctest --test-dir cpp/build`.
 - Everything: `python3 scripts/test-all.py` (stdlib Python 3.9+; the repo has no PowerShell).

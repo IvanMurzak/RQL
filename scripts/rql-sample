@@ -3,5 +3,5 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [ -z "${DOTNET_ROOT:-}" ] && [ -x "$HOME/.dotnet/dotnet" ]; then export DOTNET_ROOT="$HOME/.dotnet" PATH="$HOME/.dotnet:$PATH"; fi
-dotnet build "$ROOT/dotnet/Rql.SampleRuntime" -v q -nologo -clp:ErrorsOnly >/dev/null
+dotnet build "$ROOT/dotnet/Rql.SampleRuntime" -f net10.0 -v q -nologo -clp:ErrorsOnly >/dev/null
 exec dotnet "$ROOT/dotnet/Rql.SampleRuntime/bin/Debug/net10.0/rql-sample.dll" "$@"
