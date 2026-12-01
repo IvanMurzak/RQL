@@ -3,6 +3,7 @@
  * Kleene logic, comparisons, arithmetic, core functions and collection methods.
  * Port of dotnet/Rql.Execution/Compiler.cs.
  */
+import { close, readTick } from './guard.js';
 import { RqlError, diagnostic, formatNumber, segmentToString, type CallExpr, type Expr, type OpExpr, type PathExpr } from '@rql/contracts';
 import { elements, findMapKey, indexAt, isMapLike, mapEntries, mapGet, sizeOf, type MapLike } from './collections.js';
 import { firstAnswer, type AnyAdapter } from './adapters.js';
@@ -671,6 +672,9 @@ function mapList(x: Exec, list: object, f: (el: unknown) => unknown): unknown[] 
   return out;
 }
 
+/** Lists a member is read through, one in another. */
+const MAX_MAP_DEPTH = 32;
+
 export function member(x: Exec, v: unknown, site: MemberSite): unknown {
   if (v === null || v === undefined) return MISSING;
   if (isAbsent(v)) return v;
@@ -684,14 +688,20 @@ export function member(x: Exec, v: unknown, site: MemberSite): unknown {
         return sizeOf(v, x.types) ?? 0;
       }
       // Implicit map over elements, flattening one level (spec §3).
+      if (x.mapDepth >= MAX_MAP_DEPTH) return MISSING; // a list that holds itself
       const out: unknown[] = [];
-      for (const el of liveElements(x, v as object, info)) {
-        x.visit();
-        const r = member(x, el === undefined ? null : el, site);
-        if (r === MISSING) continue;
-        if (typeof r === 'object' && r !== null && x.types.infoOf(r).isList) {
-          for (const inner of liveElements(x, r)) out.push(inner);
-        } else out.push(r);
+      x.mapDepth++;
+      try {
+        for (const el of liveElements(x, v as object, info)) {
+          x.visit();
+          const r = member(x, el === undefined ? null : el, site);
+          if (r === MISSING) continue;
+          if (typeof r === 'object' && r !== null && x.types.infoOf(r).isList) {
+            for (const inner of liveElements(x, r)) out.push(inner);
+          } else out.push(r);
+        }
+      } finally {
+        x.mapDepth--;
       }
       return out;
     }
@@ -734,6 +744,12 @@ export function member(x: Exec, v: unknown, site: MemberSite): unknown {
       site.cachedInfo = info;
       site.cachedMember = m;
     }
+  }
+  if (!m.canRead) {
+    const text = `member '${m.name}' of ${info.shortName} is write-only: it can be set, never read`;
+    if (site.refused?.detail === text) return site.refused;
+    if (!site.guarded) x.warnOnce('writeonly-member', text, undefined, site.span);
+    return (site.refused = new ErrorValue('writeonly-member', text));
   }
   site.hits++;
   x.membersRead++;
@@ -858,7 +874,8 @@ export function equal(x: Exec, a: unknown, b: unknown): Truth {
   }
   if (a instanceof EnumValue) return enumEqual(a, b);
   if (b instanceof EnumValue) return enumEqual(b, a);
-  if (typeof a === 'string') return typeof b === 'string' ? a === b : undefined;
+  if (typeof a === 'string') return typeof b === 'string' ? a === b : b instanceof Date ? dateOfText(a) === b.getTime() : undefined;
+  if (typeof b === 'string' && a instanceof Date) return dateOfText(b) === a.getTime();
   if (typeof a === 'boolean') return typeof b === 'boolean' ? a === b : undefined;
   if (typeof a !== 'object' || typeof b !== 'object') return undefined;
   if (a instanceof Date || b instanceof Date) return a instanceof Date && b instanceof Date ? a.getTime() === b.getTime() : undefined;
@@ -878,19 +895,30 @@ export function equal(x: Exec, a: unknown, b: unknown): Truth {
 function listEqual(x: Exec, a: object, ia: TypeInfo, b: object, ib: TypeInfo): Truth {
   if (a === b) return true;
   if (compareDepth >= MAX_COMPARE_DEPTH) return undefined; // a list nested this deep (or containing itself) is not compared
-  const ea = [...elements(a, ia)];
-  const eb = [...elements(b, ib)];
-  if (ea.length !== eb.length) return false;
+  // Two arrays state their size: no element needs to be compared when they differ.
+  if (Array.isArray(a) && Array.isArray(b) && a.length !== b.length) return false;
+  const eb = elements(b, ib)[Symbol.iterator]();
   let unknown = false;
+  let ended = false;
   compareDepth++;
   try {
-    for (let i = 0; i < ea.length; i++) {
-      const r = equal(x, x.live(ea[i] ?? null), x.live(eb[i] ?? null));
+    // Read only as far as needed: up to the first difference, a length included.
+    for (const el of elements(a, ia)) {
+      readTick();
+      const other = eb.next();
+      if (other.done === true) {
+        ended = true;
+        return false;
+      }
+      const r = equal(x, x.live(el ?? null), x.live(other.value ?? null));
       if (r === false) return false;
       if (r === undefined) unknown = true;
     }
+    if (eb.next().done !== true) return false;
+    ended = true;
   } finally {
     compareDepth--;
+    if (!ended) close(eb);
   }
   return unknown ? undefined : true;
 }
@@ -1001,10 +1029,27 @@ export function compare(model: TypeModel, a: unknown, b: unknown): number | unde
     }
     return undefined;
   }
+  if (b instanceof EnumValue) {
+    const ev = typeof a === 'string' ? b.type.parse(a) : undefined;
+    return ev !== undefined ? compareNumbers(ev.ordinal, b.ordinal) : undefined;
+  }
   if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : a > b ? 1 : 0;
   if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b);
-  if (a instanceof Date && b instanceof Date) return compareNumbers(a.getTime(), b.getTime());
-  return undefined;
+  // A date with a date or with the text of one (spec §4.1).
+  const da = a instanceof Date ? a.getTime() : b instanceof Date && typeof a === 'string' ? dateOfText(a) : undefined;
+  const db = b instanceof Date ? b.getTime() : a instanceof Date && typeof b === 'string' ? dateOfText(b) : undefined;
+  return da !== undefined && db !== undefined ? compareNumbers(da, db) : undefined;
+}
+
+/** The instant an ISO 8601 text stands for (UTC where it has no offset, as a Date is shown); undefined: none. */
+function dateOfText(text: string): number | undefined {
+  const m = /^(?!0000)(\d{4}-\d{2}-\d{2})(T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?)?(\.\d{1,7})?(Z|[+-](?:0\d|1[0-3]):[0-5]\d|[+-]14:00)?$/.exec(text);
+  if (m === null || (m[2] === undefined && m[4] !== undefined) || (m[3] !== undefined && m[2]?.length !== 9)) return undefined;
+  // Finer than a Date's milliseconds: between two of them, so that it equals no Date.
+  const time = Date.parse(m[1] + (m[2] === undefined ? '' : m[2] + (m[4] ?? 'Z'))) + Number((m[3] ?? '').slice(1, 4).padEnd(3, '0')) + (Number((m[3] ?? '').slice(4)) > 0 ? 0.5 : 0);
+  // Date.parse rolls 2020-02-30 over on some engines: the day must be the one written.
+  const day = Date.parse(text.slice(0, 10));
+  return Number.isNaN(time) || Number.isNaN(day) || new Date(day).toISOString().slice(0, 10) !== text.slice(0, 10) ? undefined : time;
 }
 
 function ord(x: Exec, a: unknown, b: unknown, test: (c: number) => boolean): unknown {

@@ -1,7 +1,7 @@
 # Feature matrix
 
-Conformance status (latest local run): **.NET 819/819** golden checks (compiled and reflection
-accessors) · **TypeScript 819/819** · **C++ 621 passed, 49 skipped** (text-only cases; no parser
+Conformance status (latest local run): **.NET 1064/1064** golden checks (compiled and reflection
+accessors) · **TypeScript 1064/1064** · **C++ 843 passed, 51 skipped** (text-only cases; no parser
 by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++](feature-matrix-cpp.md).
 
 | Feature | .NET | TS | C++ |
@@ -24,7 +24,29 @@ by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++]
 | Extension sources/functions/stages | ✅ (lazy) | ✅ | ✅ (stages materialize input) |
 | Host function as query source (`ns.fn(…) \| …`, spec §2) | ✅ | — pending | ✅ (0.2.0) |
 | Adapter kernel, `IRqlModule` modules, module guides (`AddGuide`) | ✅ | — pending | — pending |
-| `TreatAsObject` (enumerable types read as objects) | ✅ | — pending (no enumerable ambiguity in TS) | — pending |
+| Enumerable objects (§1.1, ADR-0016), `[RqlKind]`, `TypeModel.TreatAsObject` / `TreatAsList` | ✅ | n/a: a registered class is an object, an unregistered iterable a list | n/a: registered as an object or a list |
+| Bounded reading of collections (§6, §10, ADR-0016): endless, huge, slow and throwing ones; `…+?` | ✅ (also `Present`: no `total`) | ✅ | partial: lists and maps state their size, so nothing is counted; gaps (huge or throwing host adapters in evaluation, an endless `for_each`): [C++](feature-matrix-cpp.md) |
+| Write-only members (§3, §8, ADR-0016) | ✅ set-only properties, `MemberTable.AddWriteOnly`, `MemberAccessor.CanRead`, `MutationRecord.OldKnown` | ✅ setters without getters, `writeOnly`, virtual members without `get`, `oldKnown` | ✅ `ClassBuilder::write_only`, `MemberTable::write_only`, `MutationRecord::old_known` |
+| Integers beyond 2^53 exact, text scalars (dates, times, ids, URIs, versions) written as the text they are shown as, multi-dimensional arrays (§1.1, §8, §12, ADR-0016) | ✅ | — numbers are doubles (such literals round; `bigint` members encode as text when unsafe); a `Date` is shown as ISO text but there is no declared date type to write one as text (use an adapter); no multi-dimensional arrays | — numbers are doubles; no such types |
+| Text scalars compare with their text (§4.1, ADR-0017) | ✅ | ✅ dates (text without an offset is UTC, as a `Date` is shown) | n/a (no such types) |
+| Serializer attributes (§13, ADR-0017): `[JsonConverter]` on types and members, `[JsonIgnore]`, `[NonSerialized]`, JSON names, `[JsonInclude]`, `[JsonDerivedType]` | ✅ `RqlEngine.JsonOptions`, `SerializerAttributes`, `TypeWarning` | n/a | n/a |
+| JSON values, text buffers and memory by their content (§6, §8, ADR-0017) | ✅ | n/a | n/a |
+| Results bounded by size, data instead of references (§6 "Results", ADR-0018) | ✅ `Present`, `EngineDefaults.MaxFullResultBytes` | n/a (no results) | n/a |
+| Map keys have one text (§8, ADR-0018) | ✅ | scalars and enums | scalars and enums |
+| Numbers of enums without an entry (§8, ADR-0018) | ✅ in the range of the underlying type | ✅ numeric enums, safe integers | ✅ scoped enums, in the range of the underlying type; an unscoped enum and a runtime-built descriptor take their entries only (`TypeDescriptor::enum_min` / `enum_max`) |
+| Liveness of structs by adapters, destroyed values convert as null (§8, §13, ADR-0018) | ✅ | ✅ | ✅ |
+| A literal sets the identity of a new object (§7, ADR-0018) | ✅ | ✅ | ✅ |
+| `init` members read-only to `set`, inline arrays (§1.1, §8, ADR-0018) | ✅ | n/a | n/a |
+| Digits beyond a double in literals (§12, ADR-0018) | ✅ decimals, integers of any width, JSON | n/a (numbers are doubles) | n/a (numbers are doubles) |
+| JSON values and converters' objects compare by what they show (§4.1, ADR-0018) | ✅ | n/a | n/a |
+| Size of a value (§6, ADR-0019): items, cells, scalars | ✅ `EngineDefaults.MaxValueBytes`, presented items too | ✅ `maxValueBytes` | ✅ `max_value_bytes` |
+| Wrapped members (§13, ADR-0019) | ✅ `MemberTable.Wrap` | ✅ `wrap` | ✅ `wrap` (its callbacks get the own accessor) |
+| Collectible contexts unload (ADR-0020); constructed generic types in `"$type"` (§4.5) | ✅ | n/a | n/a |
+| Adapters show members of inline objects, may have a null for their struct, a removed member is configured (§6, §8, §13) | ✅ | ✅ | ✅ |
+| References as they are shown, as text and as `$ref` literals, where an object is expected (§7, ADR-0021) | ✅ also without quotes in values; a literal's other keys are compared | ✅ only `name` beside `$ref` | ✅ only `name` beside `$ref` |
+| A string on the left orders with an enum (§4.1) | ✅ | ✅ | ✅ |
+| Agent text that reads back, `"$type"` in results, references of adapters' objects in values, delegates as text, `set` through a member's converter (§6, §13, ADR-0021) | ✅ | — (no results, agent text, delegates or converters) | — (no results, agent text, delegates or converters) |
+| Base-library getters with effects and reflection objects explicit-only (§3, §6) | ✅ | n/a | n/a (no reflection) |
 | `MutationRecord.Owners` (enclosing-object chain for host undo) | ✅ | — pending | — pending |
 | Copy-on-read write-back through objects inside the copy | ✅ | — pending | — pending |
 | Error-cell messages in the agent table format (`CellErrors`, not in JSON) | ✅ | — pending | — pending |
@@ -49,3 +71,4 @@ by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++]
 | Read stages after read-only calls (§5, §8 "Reading call results"): `where` / `sort` / `first` / `skip` / `select` after a `call` whose planned calls are all read-only, over rows `$ref` / `method` / live `result`; any other method keeps the terminal-stage `invalid-plan`, nothing called | ✅ (`[RqlCallable(ReadOnly = true)]`, `CallableMethod.ReadOnly`, `ReadOnlyMethods`) | ✅ (`MethodSpec.readOnly`, `readOnlyMethods`) | ✅ (`MethodDescriptor::read_only`, `read_only_method()`, `read_only_methods`) |
 | Constructors in object literals, ADR-0015 (§4.5): records, readonly structs and classes without a parameterless constructor, keys bound to constructor parameters by name | ✅ (`RqlEngine.LiteralShapes`, `constructors` in type descriptors); on Unity 2022.3 IL2CPP the declared default of a nullable enum parameter is not readable: such a parameter (of a constructor or a callable method), when not named, is null | — gap: JavaScript has no reflected parameter names or types; `createForLiteral` factories build the empty value | — gap: no constructor reflection; `constructible()` / `create_for_literal` build the empty value |
 | AOT-safe accessor mode | ✅ `AccessorMode.Reflection` | n/a | n/a |
+| NativeAOT | ✅ no metadata tokens or dynamic code needed (trimming: the host keeps its types) | n/a | n/a |

@@ -53,6 +53,7 @@ namespace Rql.Tests
         public List<GameObjectLike> Objects { get; } = new List<GameObjectLike>();
     }
 
+    [Collection("process-wide kinds")] // TreatAsObject clears every model
     public class AdapterTests
     {
         private sealed class EngineObjectAdapter : RqlTypeAdapter<EngineObject>

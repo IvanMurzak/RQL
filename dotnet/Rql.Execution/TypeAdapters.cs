@@ -325,9 +325,41 @@ namespace Rql.Execution
         public MemberTable Add(string name, Type type, Func<object, object?> get, Action<object, object?>? set = null,
             Func<object, object?, string?>? validate = null, string? description = null, bool owning = false)
         {
+            if (get == null) throw new ArgumentNullException(nameof(get));
+            return AddMember(name, type, get, set, validate, description, owning);
+        }
+
+        /// <summary>
+        /// Add (or replace) a virtual member that can be set and is never read (spec §3 "Write-only members"), e.g. a password or a
+        /// command slot. A failed change cannot restore it: it is written after every readable member (spec §8).
+        /// </summary>
+        public MemberTable AddWriteOnly(string name, Type type, Action<object, object?> set, Func<object, object?, string?>? validate = null, string? description = null)
+        {
+            if (set == null) throw new ArgumentNullException(nameof(set));
+            return AddMember(name, type, null, set, validate, description, owning: false);
+        }
+
+        /// <summary>
+        /// Replace how an existing member is read, written or checked, keeping everything else about it: its type, whether it is
+        /// read-only, init-only or explicit-only, its validation, reference, copy, JSON and description settings, its place in
+        /// constructors. For guards around members that are not safe to touch in every state:
+        /// <code>members.Wrap(m.Name, get: o => Dead(o) ? null : m.Getter(o), validate: (o, v) => Dead(o) ? "no native object" : null);</code>
+        /// <paramref name="get"/> and <paramref name="set"/> usually call the member's own <see cref="MemberAccessor.Getter"/> and
+        /// <see cref="MemberAccessor.SetValue"/>, taken before; null keeps them. A getter may return null whatever the type: where a value type has none, the member cannot be set either
+        /// (a failed change could not restore it).
+        /// <paramref name="validate"/> runs while a mutation is planned, before the member's own validation, which still runs when it
+        /// accepts. A setter of a plain struct gets the boxed copy that is written back afterwards (and may write to it). What a
+        /// member does not have is not added: a getter for a write-only member, a setter or validation for a read-only one, never run.
+        /// </summary>
+        public MemberTable Wrap(string name, Func<object, object?>? get = null, Action<object, object?>? set = null, Func<object, object?, string?>? validate = null) =>
+            Change(new[] { name }, m => m.Wrapped(get, set, validate));
+
+        private MemberTable AddMember(string name, Type type, Func<object, object?>? get, Action<object, object?>? set,
+            Func<object, object?, string?>? validate, string? description, bool owning)
+        {
             if (string.IsNullOrEmpty(name)) throw new ArgumentException("member name required", nameof(name));
             if (set != null && _type.IsValueType && !IsWritesThrough)
-                throw new ArgumentException($"virtual setters on value type {_type.Name} would write to a copy; expose a writable field or property instead (or mark the type WritesThrough if it is a handle)");
+                throw new ArgumentException($"virtual setters on value type {_type.Name} would write to a copy; expose a writable field or property instead, wrap an existing one (Wrap) (or mark the type WritesThrough if it is a handle)");
             var accessor = MemberAccessor.Virtual(name, type, _type, get, set, validate, description, owning, NextOrder(name));
             int i = _members.FindIndex(m => m.Name == name);
             if (i >= 0) _members[i] = accessor;
@@ -352,11 +384,16 @@ namespace Rql.Execution
         /// <summary>Names (any case) of the members removed so far; null: none.</summary>
         internal HashSet<string>? Removed { get; private set; }
 
+        private bool IsRemoved(string name) => _removed.Contains(name);
+
+        private readonly HashSet<string> _removed = new HashSet<string>(StringComparer.Ordinal);
+
         // A misspelt name would silently leave a member exposed (e.g. Hide("Pasword")): configuring is all-or-error.
-        private void RequireAll(string[] names)
+        // What another adapter removed is configured already: nothing is left of it to expose.
+        private void RequireAll(string[] names, bool present = false)
         {
             foreach (var n in names)
-                if (!_members.Any(m => m.Name == n)) throw new ArgumentException($"type {_type.Name} has no member '{n}' to configure");
+                if (!_members.Any(m => m.Name == n) && (present || !IsRemoved(n))) throw new ArgumentException($"type {_type.Name} has no member '{n}' to configure");
         }
 
         public MemberTable ReadOnly(params string[] names) => Change(names, m => m.With(canWrite: false, writeDenied: true));
@@ -367,6 +404,7 @@ namespace Rql.Execution
             foreach (var m in _members.Where(hide).ToList())
             {
                 _members.Remove(m);
+                _removed.Add(m.Name);
                 (Removed ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase)).Add(m.Name);
             }
             return this;
@@ -395,10 +433,10 @@ namespace Rql.Execution
         internal string? DisplayName { get; private set; }
 
         /// <summary>The member used for stable refs <c>Type#id</c> (default: [RqlId], then <c>Id</c>).</summary>
-        public MemberTable Identity(string name) { RequireAll(new[] { name }); IdentityName = name; return this; }
+        public MemberTable Identity(string name) { RequireAll(new[] { name }, present: true); IdentityName = name; return this; }
 
         /// <summary>The member shown as <c>name</c> in summaries (default: [RqlDisplay], then a string <c>Name</c>; e.g. Unity's lowercase <c>name</c>).</summary>
-        public MemberTable Display(string name) { RequireAll(new[] { name }); DisplayName = name; return this; }
+        public MemberTable Display(string name) { RequireAll(new[] { name }, present: true); DisplayName = name; return this; }
 
         /// <summary>Mark non-owning references (generic recurse and snapshots do not follow them).</summary>
         public MemberTable Reference(params string[] names) => Change(names, m => m.With(owning: false));
@@ -426,6 +464,7 @@ namespace Rql.Execution
             foreach (var n in names)
             {
                 int i = _members.FindIndex(m => m.Name == n);
+                if (i < 0 && IsRemoved(n)) continue;
                 if (i < 0) throw new ArgumentException($"type {_type.Name} has no member '{n}' to configure");
                 _members[i] = change(_members[i]);
             }
@@ -452,6 +491,25 @@ namespace Rql.Execution
             Action<object, object?>? s = set == null ? null : (o, v) => set((T)o, (TValue)v!);
             Func<object, object?, string?>? val = validate == null ? null : (o, v) => validate((T)o, (TValue)v!);
             Untyped.Add(name, typeof(TValue), o => get((T)o), s, val, description, owning);
+            return this;
+        }
+
+        /// <summary>A virtual member that can be set and is never read (<see cref="MemberTable.AddWriteOnly"/>).</summary>
+        public MemberTable<T> AddWriteOnly<TValue>(string name, Action<T, TValue> set, Func<T, TValue, string?>? validate = null, string? description = null)
+        {
+            if (set == null) throw new ArgumentNullException(nameof(set));
+            Untyped.AddWriteOnly(name, typeof(TValue), (o, v) => set((T)o, (TValue)v!),
+                validate == null ? null : (o, v) => validate((T)o, (TValue)v!), description);
+            return this;
+        }
+
+        /// <summary>Typed <see cref="MemberTable.Wrap"/>; a setter of a plain struct needs <see cref="Untyped"/> (<typeparamref name="T"/> would be another copy).</summary>
+        public MemberTable<T> Wrap<TValue>(string name, Func<T, TValue>? get = null, Action<T, TValue>? set = null, Func<T, TValue, string?>? validate = null)
+        {
+            if (set != null && typeof(T).IsValueType && !Untyped.IsWritesThrough)
+                throw new ArgumentException($"a typed setter of value type {typeof(T).Name} would write to a copy; use Untyped.Wrap, whose setter gets the boxed value");
+            Untyped.Wrap(name, get == null ? null : (Func<object, object?>)(o => get((T)o)), set == null ? null : (Action<object, object?>)((o, v) => set((T)o, (TValue)v!)),
+                validate == null ? null : (Func<object, object?, string?>)((o, v) => validate((T)o, (TValue)v!)));
             return this;
         }
 
@@ -524,8 +582,7 @@ namespace Rql.Execution
     internal sealed class AdapterRegistry
     {
         private readonly List<RqlTypeAdapter> _adapters = new List<RqlTypeAdapter>();
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<Type, RqlTypeAdapter[]> _byType =
-            new System.Collections.Concurrent.ConcurrentDictionary<Type, RqlTypeAdapter[]>();
+        private readonly TypeCache<RqlTypeAdapter[]> _byType = new TypeCache<RqlTypeAdapter[]>();
 
         public bool Any => _adapters.Count > 0;
 

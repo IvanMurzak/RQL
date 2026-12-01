@@ -10,6 +10,7 @@
  */
 import { AdapterRegistry, adapterName, adapterSet, firstAnswer, type AdapterSet, type AnyAdapter, type Capability, type ClassAdapter, type InterfaceAdapter, type MemberTable, type TypeAdapter, type VirtualMemberSpec } from './adapters.js';
 import type { JsonValue } from '@rql/contracts';
+import { guard } from './guard.js';
 import { ErrorValue, MapEntry, Missing, ObjectValue, RowValue, Unknown } from './values.js';
 
 /** Any class constructor (including abstract classes and classes with constructor parameters). */
@@ -141,6 +142,7 @@ export class EnumType {
       ? (values as readonly string[]).map((n, i) => [n, i])
       : Object.entries(values as Readonly<Record<string, number | string>>).filter(([k]) => !/^-?\d+(\.\d+)?$/.test(k));
     this.values = entries.map(([n, v], i) => new EnumValue(this, v, n, typeof v === 'number' ? v : i));
+    this.numeric = this.values.every((v) => typeof v.value === 'number');
     for (const ev of this.values) if (!this.byRaw.has(ev.value)) this.byRaw.set(ev.value, ev);
     this.aliases = Object.entries(options.aliases ?? {}).flatMap(([alias, entry]): [string, EnumValue][] => {
       const ev = this.values.find((v) => v.name === entry);
@@ -155,6 +157,9 @@ export class EnumType {
     if (typeof raw === 'string') return new EnumValue(this, raw, raw, -1);
     return new EnumValue(this, raw, this.formatUndefined(raw), raw);
   }
+
+  /** Whether its values are numbers. */
+  readonly numeric: boolean;
 
   isDefined(ev: EnumValue): boolean {
     return ev.type === this && this.byRaw.get(ev.value) === ev;
@@ -337,16 +342,16 @@ export class VirtualMap extends StringMap {
   }
   get size(): number {
     let n = 0;
-    for (const _ of this.spec.keys(this.owner)) n++;
+    for (const _ of this.keys()) n++;
     return n;
   }
   has(key: string): boolean {
     if (this.spec.has !== undefined) return this.spec.has(this.owner, key);
-    for (const k of this.spec.keys(this.owner)) if (k === key) return true;
+    for (const k of this.keys()) if (k === key) return true;
     return false;
   }
   keys(): Iterable<string> {
-    return this.spec.keys(this.owner);
+    return guard(this, () => this.spec.keys(this.owner)); // an adapter's keys may be a lazy sequence
   }
   get(key: string): unknown {
     return this.has(key) ? this.spec.get(this.owner, key) : undefined;
@@ -359,7 +364,7 @@ export class VirtualMap extends StringMap {
     throw new TypeError('entries of a virtual map cannot be removed');
   }
   *entries(): IterableIterator<[string, unknown]> {
-    for (const k of [...this.spec.keys(this.owner)]) yield [k, this.spec.get(this.owner, k)];
+    for (const k of this.keys()) yield [k, this.spec.get(this.owner, k)];
   }
   override validate(key: string, value: unknown): string | undefined {
     return this.spec.validate?.(this.owner, key, value);
@@ -397,6 +402,8 @@ export interface MemberSpec<T extends object = object> {
   reference?: boolean;
   /** Readable but never writable through `set`. */
   readonly?: boolean;
+  /** Writable and never read (spec §3); implied when the class has a setter without a getter and `get` is absent. */
+  writeOnly?: boolean;
   description?: string;
   /** Custom getter (default: `target[name]`). */
   get?(target: T): unknown;
@@ -464,14 +471,24 @@ export interface MemberInit {
   /** Writes the member (enum values unwrapped); undefined when not writable. */
   readonly set?: ((target: object, value: unknown) => void) | undefined;
   readonly canWrite: boolean;
+  /** Read-only by decision (`readonly`, an adapter), not only without a setter: what it holds is not changed in part either (spec §8). */
+  readonly writeDenied?: boolean;
+  /** False for a write-only member (spec §3): it can be set and is never read. Default true. */
+  readonly canRead?: boolean;
   /** False for non-owning references: not followed by generic recurse. */
   readonly owning: boolean;
   readonly order: number;
   readonly description?: string | undefined;
+  /** Read and written as the object's own property of that name, so a subclass accessor decides what it can do. */
+  readonly plain?: boolean;
+  /** An adapter replaced its getter, which may give null whatever the type. */
+  readonly wrapped?: boolean;
   /** Read only when a path names it (spec §13). */
   readonly explicitOnly?: boolean;
   /** The getter returns a copy: writes into the value are assigned back through the setter (spec §13). */
   readonly copyOnRead?: boolean;
+  /** The identity of a plain object: a literal sets it on the new object it builds, a path never (spec §7). */
+  readonly literalOnly?: boolean;
   /** Validation of a coerced value while a mutation is planned; returns a rejection reason. */
   readonly validate?: ((target: object, value: unknown) => string | undefined) | undefined;
 }
@@ -499,6 +516,18 @@ export class MemberAccessor {
   get canWrite(): boolean {
     return this.init.canWrite;
   }
+  /** Read-only by decision, not only without a setter (spec §8). */
+  get writeDenied(): boolean {
+    return this.init.writeDenied ?? false;
+  }
+  /** False for a write-only member (spec §3): `get` is never called. */
+  get canRead(): boolean {
+    return this.init.canRead ?? true;
+  }
+  /** Read implicitly (results, generic recurse, ref search): neither explicit-only nor write-only. */
+  get implicit(): boolean {
+    return this.canRead && !this.explicitOnly;
+  }
   get owning(): boolean {
     return this.init.owning;
   }
@@ -511,6 +540,17 @@ export class MemberAccessor {
   get copyOnRead(): boolean {
     return this.init.copyOnRead ?? false;
   }
+  /** A wrapped member of a type without null: one read as null has no value to restore. */
+  get isNeverNull(): boolean {
+    const t = unwrapNullable(this.type);
+    const reference = t === 'any' || (typeof t === 'object' && !(t instanceof EnumType) && !(t.kind === 'class' && this.model?.infoForCtor(t.ctor)?.kind === 'struct'));
+    return this.init.wrapped === true && this.canRead && !isNullable(this.type) && !reference;
+  }
+
+  /** Whether an object literal may set it (spec §4.5). */
+  get inLiterals(): boolean {
+    return this.canWrite || (this.init.literalOnly ?? false);
+  }
   get explicitOnly(): boolean {
     return this.init.explicitOnly ?? false;
   }
@@ -518,8 +558,40 @@ export class MemberAccessor {
     return this.init.validate;
   }
 
+  get plain(): boolean {
+    return this.init.plain ?? false;
+  }
+
+  /** This member as a write-only one (spec §3). */
+  asWriteOnly(): MemberAccessor {
+    return new MemberAccessor({ ...this.init, get: unreadable(this.name), canRead: false }, this.model);
+  }
+
+  /** The same member with other accessors (`MemberTable.wrap`); absent: the member's own. */
+  wrapped(spec: VirtualMemberSpec<object>): MemberAccessor {
+    const own = this.init;
+    const ownValidate = own.validate;
+    return new MemberAccessor(
+      {
+        ...own,
+        ...(spec.get !== undefined && this.canRead
+          ? {
+              wrapped: true,
+              get: (o: object) => {
+                const v = spec.get!(o);
+                return v === undefined ? null : v;
+              },
+            }
+          : {}),
+        ...(spec.set !== undefined && own.set !== undefined ? { set: (o: object, v: unknown) => spec.set!(o, v) } : {}),
+        ...(spec.validate !== undefined ? { validate: (o: object, v: unknown) => spec.validate!(o, v) ?? ownValidate?.(o, v) } : {}),
+      },
+      this.model,
+    );
+  }
+
   /** A copy with some properties changed (identity members, inheritance, adapters). */
-  with(changes: Partial<Pick<MemberInit, 'canWrite' | 'order' | 'owning' | 'explicitOnly' | 'description' | 'copyOnRead'>>): MemberAccessor {
+  with(changes: Partial<Pick<MemberInit, 'canWrite' | 'writeDenied' | 'order' | 'owning' | 'explicitOnly' | 'description' | 'copyOnRead' | 'literalOnly'>>): MemberAccessor {
     return new MemberAccessor({ ...this.init, ...changes }, this.model);
   }
 
@@ -590,7 +662,7 @@ export class TypeInfo {
       rawCallable?: readonly MethodAccessor[];
     } = {},
   ) {
-    this.implicitMembers = members.some((m) => m.explicitOnly) ? members.filter((m) => !m.explicitOnly) : members;
+    this.implicitMembers = members.every((m) => m.implicit) ? members : members.filter((m) => m.implicit);
     this.typeNames = new Set([...(options.typeNames ?? [shortName])].map((n) => n.toUpperCase()));
     this.idMember = options.idMember;
     this.displayMember = options.displayMember;
@@ -634,7 +706,7 @@ export class TypeInfo {
   readonly rawMembers: readonly MemberAccessor[];
   /** Declared callable methods before adapters added or hid some (what subclasses inherit). */
   readonly rawCallable: readonly MethodAccessor[];
-  /** Members read implicitly (all but explicit-only ones), for declared types. */
+  /** Members read implicitly (all but explicit-only and write-only ones), for declared types. */
   readonly implicitMembers: readonly MemberAccessor[];
 
   get isList(): boolean {
@@ -657,7 +729,9 @@ export class TypeInfo {
    * distinct keys): never explicit-only ones (spec §13).
    */
   implicitMembersOf(o: unknown): readonly MemberAccessor[] {
-    return this.dynamic !== undefined ? this.dynamic(o) : this.implicitMembers;
+    if (this.dynamic === undefined) return this.implicitMembers;
+    const ms = this.dynamic(o);
+    return ms.every((m) => m.implicit) ? ms : ms.filter((m) => m.implicit);
   }
 
   /** Exact ordinal match, then a unique case-insensitive match (spec §3). */
@@ -670,13 +744,13 @@ export class TypeInfo {
 
   idMemberOf(o: unknown): MemberAccessor | undefined {
     if (this.dynamic === undefined) return this.idMember;
-    const ms = this.dynamic(o);
+    const ms = this.implicitMembersOf(o);
     return ms.find((m) => m.name === 'Id') ?? ms.find((m) => m.name === 'id');
   }
 
   displayMemberOf(o: unknown): MemberAccessor | undefined {
     if (this.dynamic === undefined) return this.displayMember;
-    const ms = this.dynamic(o);
+    const ms = this.implicitMembersOf(o);
     const cand = ms.find((m) => m.name === 'Name') ?? ms.find((m) => m.name === 'name');
     if (cand === undefined) return undefined;
     const v = safeGet(cand, o);
@@ -953,6 +1027,11 @@ export class TypeModel {
   }
 
   /** Metadata of a registered class (or of a subclass of one); undefined when unknown. */
+  /** The types met so far. */
+  known(): readonly TypeInfo[] {
+    return [...this.infos.values()];
+  }
+
   infoForCtor(ctor: Ctor): TypeInfo | undefined {
     this.sync();
     const proto = ctor.prototype as object;
@@ -1010,7 +1089,9 @@ export class TypeModel {
     const baseCtor = spec.base !== undefined ? spec.base ?? undefined : this.registeredAncestor(ctor);
     const base = baseCtor !== undefined ? this.infoForCtor(baseCtor) : undefined;
     const name = spec.name ?? ctor.name;
-    const members: MemberAccessor[] = base !== undefined ? [...base.rawMembers] : [];
+    // A subclass that overrides an accessor with a setter only hides the inherited getter.
+    const inherited = (m: MemberAccessor): MemberAccessor => (m.plain && m.canRead && m.canWrite && isSetterOnly(ctor.prototype as object, m.name) ? m.asWriteOnly() : m);
+    const members: MemberAccessor[] = base !== undefined ? base.rawMembers.map(inherited) : [];
     for (const ms of spec.members) {
       const m = this.makeMember(ctor, typeof ms === 'string' ? { name: ms } : ms, members.length);
       const i = members.findIndex((x) => x.name === m.name);
@@ -1062,7 +1143,7 @@ export class TypeModel {
     methods.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.params.length - b.params.length));
     const pick = (explicit: string | null | undefined, inherited: MemberAccessor | undefined, dflt: (m: MemberAccessor) => boolean): MemberAccessor | undefined => {
       if (explicit === null) return undefined;
-      const implicit = (m: MemberAccessor): boolean => !m.explicitOnly;
+      const implicit = (m: MemberAccessor): boolean => m.implicit;
       if (explicit !== undefined) {
         if (!declared.has(explicit) && !members.some((x) => x.name === explicit)) throw new Error(`type '${name}': member '${explicit}' is not declared`);
         return members.find((x) => x.name === explicit && implicit(x)); // undefined when hidden or explicit-only
@@ -1073,7 +1154,9 @@ export class TypeModel {
     let idMember = pick(idSpec, inheritedId, (m) => m.name === 'Id' && ID_TYPES.has(unwrapNullable(m.type)));
     if (idMember !== undefined && idMember.canWrite) {
       // Stable identities never change through RQL (refs would silently break).
-      const ro = idMember.with({ canWrite: false });
+      // A literal builds a new object, which has no reference yet; the host's own objects have theirs from the host.
+      const host = table?.identityName !== undefined || adapters.some((a) => a.stableId !== undefined || a.isAlive !== undefined);
+      const ro = idMember.with({ canWrite: false, literalOnly: !host });
       members[members.indexOf(idMember)] = ro;
       idMember = ro;
     }
@@ -1157,6 +1240,8 @@ export class TypeModel {
         (o as Record<string, unknown>)[key] = v;
       };
     }
+    const writeOnly = spec.writeOnly ?? (spec.get === undefined && isSetterOnly(ctor.prototype as object, key));
+    if (writeOnly && (rawSet === undefined || spec.readonly)) throw new Error(`type '${ctor.name}': member '${key}' can be neither read nor written`);
     const declared = unwrapNullable(type);
     let get: (o: object) => unknown;
     let set = rawSet;
@@ -1181,7 +1266,7 @@ export class TypeModel {
         const s = rawSet;
         set = (o, v) => {
           // Keep plain-object storage when the host uses it.
-          if (v instanceof Map && isPlainObject(rawGet(o))) {
+          if (v instanceof Map && !writeOnly && isPlainObject(rawGet(o))) {
             const rec: Record<string, unknown> = {};
             for (const [k, x] of v) recordView(rec).set(String(k), x);
             s(o, rec);
@@ -1196,7 +1281,7 @@ export class TypeModel {
     }
     const canWrite = !spec.readonly && set !== undefined;
     const validate = spec.validate !== undefined ? spec.validate.bind(spec) : undefined;
-    return new MemberAccessor({ name: key, type, get, set, canWrite, owning: !spec.reference, order, description: spec.description, validate }, this);
+    return new MemberAccessor({ name: key, type, get: writeOnly ? unreadable(key) : get, set, canWrite, writeDenied: spec.readonly === true, canRead: !writeOnly, plain: spec.get === undefined && spec.set === undefined, owning: !spec.reference, order, description: spec.description, validate }, this);
   }
 
   private makeMethod(spec: MethodSpec): MethodAccessor {
@@ -1245,16 +1330,18 @@ export class TypeModel {
       for (const key of Object.getOwnPropertyNames(level)) {
         if (key === 'constructor' || key === '__proto__') continue;
         const d = Object.getOwnPropertyDescriptor(level, key);
-        if (d?.get === undefined) continue;
+        if (d === undefined || (d.get === undefined && d.set === undefined)) continue;
         const existing = out.findIndex((m) => m.name === key);
         const canWrite = d.set !== undefined || isSetterSomewhere(proto, key);
+        const canRead = d.get !== undefined; // a setter without a getter hides an inherited getter
         const m = new MemberAccessor(
           {
             name: key,
             type: 'any',
-            get: (o) => normalize((o as Record<string, unknown>)[key]),
+            get: canRead ? (o) => normalize((o as Record<string, unknown>)[key]) : unreadable(key),
             set: canWrite ? (o, v) => { (o as Record<string, unknown>)[key] = v; } : undefined,
             canWrite,
+            canRead,
             owning: true,
             order: existing >= 0 ? existing : out.length,
           },
@@ -1275,24 +1362,25 @@ export class TypeModel {
       // Inspect descriptors so listing members never runs getters.
       const d = Object.getOwnPropertyDescriptor(rec, key);
       if (d !== undefined && typeof d.value === 'function') continue;
-      out.push(this.dynamicAccessor(key, out.length));
+      out.push(this.dynamicAccessor(key, out.length, d?.set === undefined || d.get !== undefined));
     }
     return getters.length === 0 ? out : [...out, ...getters.filter((g) => !Object.prototype.hasOwnProperty.call(rec, g.name))];
   }
 
-  private dynamicAccessor(key: string, order: number): MemberAccessor {
-    const cacheKey = key + '\u0000' + order;
+  private dynamicAccessor(key: string, order: number, canRead: boolean): MemberAccessor {
+    const cacheKey = key + '\u0000' + order + (canRead ? '' : 'w');
     let m = this.dynamicAccessors.get(cacheKey);
     if (m === undefined) {
       m = new MemberAccessor(
         {
           name: key,
           type: 'any',
-          get: (o) => normalize((o as Record<string, unknown>)[key]),
+          get: canRead ? (o) => normalize((o as Record<string, unknown>)[key]) : unreadable(key),
           set: (o, v) => {
             (o as Record<string, unknown>)[key] = v;
           },
           canWrite: true,
+          canRead,
           owning: true,
           order,
         },
@@ -1312,6 +1400,22 @@ function isGetterOnly(proto: object, key: string): boolean {
     if (d !== undefined) return d.get !== undefined && d.set === undefined;
   }
   return false;
+}
+
+/** The nearest declaration of `key` has a setter and no getter: JavaScript reads it as undefined. */
+function isSetterOnly(proto: object, key: string): boolean {
+  for (let p: object | null = proto; p !== null && p !== Object.prototype; p = Object.getPrototypeOf(p) as object | null) {
+    const d = Object.getOwnPropertyDescriptor(p, key);
+    if (d !== undefined) return d.get === undefined && d.set !== undefined;
+  }
+  return false;
+}
+
+/** The getter of a write-only member (spec §3): reading one is always a caller's mistake. */
+function unreadable(name: string): () => never {
+  return () => {
+    throw new TypeError(`member '${name}' is write-only`);
+  };
 }
 
 function isSetterSomewhere(proto: object, key: string): boolean {
@@ -1395,13 +1499,13 @@ class MemberTableImpl implements MemberTable<object> {
   }
 
   identity(name: string): this {
-    this.requireAll([name]);
+    this.requireAll([name], true);
     this.identityName = name;
     return this;
   }
 
   display(name: string): this {
-    this.requireAll([name]);
+    this.requireAll([name], true);
     this.displayName = name;
     return this;
   }
@@ -1458,8 +1562,9 @@ class MemberTableImpl implements MemberTable<object> {
 
   add<V>(name: string, spec: VirtualMemberSpec<object, V>): this {
     if (name.length === 0) throw new Error('virtual member name required');
+    if (spec.get === undefined && spec.set === undefined) throw new Error(`virtual member '${name}' needs a getter or a setter`);
     if (spec.set !== undefined && this.kind === 'struct' && !this.isWritesThrough) {
-      throw new Error(`virtual setters on value type ${this.typeName} would write to a copy; expose a writable member instead (or mark the type writesThrough() if it is a handle)`);
+      throw new Error(`virtual setters on value type ${this.typeName} would write to a copy; expose a writable member instead, wrap an existing one (wrap()) (or mark the type writesThrough() if it is a handle)`);
     }
     const i = this.list.findIndex((m) => m.name === name);
     const order = i >= 0 ? this.list[i]!.order : this.list.reduce((mx, m) => Math.max(mx, m.order + 1), 0);
@@ -1468,10 +1573,11 @@ class MemberTableImpl implements MemberTable<object> {
       {
         name,
         type: spec.type ?? 'any',
-        get: (o) => {
-          const v = s.get(o);
+        get: s.get === undefined ? unreadable(name) : (o) => {
+          const v = s.get!(o);
           return v === undefined ? null : v;
         },
+        canRead: s.get !== undefined,
         set: s.set !== undefined ? (o, v) => s.set!(o, v) : undefined,
         canWrite: s.set !== undefined,
         owning: spec.owning ?? false,
@@ -1484,6 +1590,11 @@ class MemberTableImpl implements MemberTable<object> {
     if (i >= 0) this.list[i] = accessor;
     else this.list.push(accessor);
     return this;
+  }
+
+  wrap<V>(name: string, spec: Pick<VirtualMemberSpec<object, V>, 'get' | 'set' | 'validate'>): this {
+    const s = spec as VirtualMemberSpec<object, unknown>;
+    return this.change([name], (m) => m.wrapped(s));
   }
 
   hide(...names: string[]): this {
@@ -1499,12 +1610,12 @@ class MemberTableImpl implements MemberTable<object> {
   }
 
   /** A typo in hide("Pasword") must not leave Password exposed: unknown names are a host bug. */
-  private requireAll(names: readonly string[]): void {
-    for (const n of names) if (!this.has(n)) throw new Error(`type ${this.typeName} has no member '${n}' to configure`);
+  private requireAll(names: readonly string[], present = false): void {
+    for (const n of names) if (!this.has(n) && (present || !this.removed.has(n))) throw new Error(`type ${this.typeName} has no member '${n}' to configure`);
   }
 
   readOnly(...names: string[]): this {
-    return this.change(names, (m) => m.with({ canWrite: false }));
+    return this.change(names, (m) => m.with({ canWrite: false, writeDenied: true }));
   }
 
   reference(...names: string[]): this {
@@ -1519,13 +1630,18 @@ class MemberTableImpl implements MemberTable<object> {
     return this.change([name], (m) => m.with({ description }));
   }
 
+  /** What another adapter removed is configured already. */
+  private readonly removed = new Set<string>();
+
   private retain(keep: (m: MemberAccessor) => boolean): void {
+    for (const m of this.list) if (!keep(m)) this.removed.add(m.name);
     retainInPlace(this.list, keep);
   }
 
   private change(names: readonly string[], f: (m: MemberAccessor) => MemberAccessor): this {
     for (const n of names) {
       const i = this.list.findIndex((m) => m.name === n);
+      if (i < 0 && this.removed.has(n)) continue;
       // A host bug: the query fails with internal-error.
       if (i < 0) throw new Error(`type ${this.typeName} has no member '${n}' to configure`);
       this.list[i] = f(this.list[i]!);

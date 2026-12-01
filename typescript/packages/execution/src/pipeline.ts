@@ -27,7 +27,7 @@ import {
   type SortStage,
   type Stage,
 } from '@rql/contracts';
-import { elements, mapEntries, sizeOf, type MapLike } from './collections.js';
+import { elements, listItems, mapEntries, sizeOf, type MapLike } from './collections.js';
 import { Compiler, MAX_COMPARE_DEPTH, compare, describeValue, isOwnType, pathText, rangeOf, reduce, toText, type Eval } from './compiler.js';
 import { describeRun, reachableTypes } from './describe.js';
 import { Encoder } from './encoder.js';
@@ -163,7 +163,7 @@ export class Pipeline {
     // a name that no reachable type declares and no select produces is certainly a typo.
     let known: ReadonlyMap<string, string> | undefined;
     for (const site of x.sites) {
-      if (!site.bare || site.hits > 0 || site.misses > 0 || reported.has(site.name)) continue;
+      if (!site.bare || site.hits > 0 || site.misses > 0 || site.refused !== undefined || reported.has(site.name)) continue;
       // Another read of the name found it (e.g. `where X > n | set X = X + 1` on an emptied stream).
       const upper = site.name.toUpperCase();
       if (x.sites.some((o) => o.hits > 0 && o.name.toUpperCase() === upper)) continue;
@@ -181,7 +181,11 @@ export class Pipeline {
       result.diagnostics.push(typo);
     }
     for (const site of x.sites) {
-      if (site.hits > 0 || site.misses === 0 || reported.has(site.name)) continue;
+      const refused = site.refused?.detail;
+      if (refused !== undefined && site.hits === 0 && !site.guarded && this.writeOnlyReads.every((d) => d.message !== refused)) {
+        this.writeOnlyReads.push(diagnostic('warning', 'writeonly-member', refused, undefined, site.span));
+      }
+      if (site.hits > 0 || site.misses === 0 || site.refused !== undefined || reported.has(site.name)) continue;
       reported.add(site.name);
       if (site.rowColumns !== undefined && site.missTypes.size === 0) {
         result.diagnostics.push(
@@ -220,6 +224,9 @@ export class Pipeline {
    */
   private readonly unknownMembers: { name: string; warning: Diagnostic }[] = [];
 
+  /** The warnings of write-only members whose every read was refused: they empty a mutation like a typo. */
+  private readonly writeOnlyReads: Diagnostic[] = [];
+
   /** The registered source the query starts from, if any: known names may read it (spec §8). */
   private planSource: string | undefined;
   /** Whether this query has read (or tried to read) its own source: known names then never read it again. */
@@ -235,14 +242,15 @@ export class Pipeline {
     const stages = x.plan.stages;
     // Only a receipt: read stages after a call may empty a stream the call did reach.
     const last = stages[stages.length - 1];
-    if (this.unknownMembers.length === 0 || !x.options.allowMutation || last === undefined || !isMutation(last) || (result.rows?.length ?? 0) > 0 || (result.unchanged ?? 0) > 0) return undefined;
+    if (this.unknownMembers.length + this.writeOnlyReads.length === 0 || !x.options.allowMutation || last === undefined || !isMutation(last) || (result.rows?.length ?? 0) > 0 || (result.unchanged ?? 0) > 0) return undefined;
     const known = new Map(this.knownNames());
     for (const s of x.sites) if (s.hits > 0) known.set(s.name.toUpperCase(), s.name); // another read found it
-    const typos = this.unknownMembers.filter((u) => !known.has(u.name.toUpperCase()) && !x.engine.hostKnowsMember(u.name));
+    const typos = this.unknownMembers.filter((u) => !known.has(u.name.toUpperCase()) && !x.engine.hostKnowsMember(u.name)).map((u) => u.warning);
+    typos.push(...this.writeOnlyReads);
     if (typos.length === 0) return undefined;
     const op = stages[stages.length - 1]!.op;
     return failResult(
-      typos.map(({ warning: d }) => ({ ...d, severity: 'error' as const, message: `${d.message}; no item reached '${op}', nothing was changed` })),
+      typos.map((d) => ({ ...d, severity: 'error' as const, message: `${d.message}; no item reached '${op}', nothing was changed` })),
     );
   }
 
@@ -284,7 +292,7 @@ export class Pipeline {
     }
     for (const t of types) {
       for (const m of t.members) {
-        if (t.base?.members.includes(m)) continue;
+        if (t.base?.members.includes(m) || !m.canRead) continue;
         const declared = unwrapNullable(m.type);
         let el = declared;
         if (typeof el === 'object' && !(el instanceof EnumType) && (el.kind === 'list' || el.kind === 'map')) el = unwrapNullable(el.of);
@@ -317,7 +325,7 @@ export class Pipeline {
       case 'expr': {
         const sel = this.c.compile(terminal.expr!);
         const r = reduce(x, this.values(stream, sel), terminal.op);
-        return { ok: true, kind: 'scalar', value: encoder.encode(r), diagnostics: [], stats: { visited: 0, membersRead: 0, elapsedMs: 0 } };
+        return encoder.scalar(r);
       }
       case 'set':
         return new Mutator(x, this.c, encoder).set(stream, terminal);
@@ -525,7 +533,12 @@ export class Pipeline {
     }
     const info = x.types.infoOf(v);
     if (info.isList || info.isMap) {
-      const n = sizeOf(v, x.types) ?? 0;
+      let n: number | string = '?';
+      try {
+        n = sizeOf(v, x.types) ?? 0;
+      } catch (e) {
+        if (!(e instanceof RqlError)) throw e; // endless or failing: its size is not known
+      }
       throw new RqlError(
         'invalid-plan',
         `call target ${label} is a ${info.isList ? 'list' : 'map'} of ${n} item(s), not one object; nothing was called`,
@@ -562,7 +575,7 @@ export class Pipeline {
     const info = typeof value === 'object' ? x.types.infoOf(value) : undefined;
     if (info?.isList) {
       let i = 0;
-      for (const el of value as Iterable<unknown>) {
+      for (const el of listItems(value as object)) {
         x.visit();
         const p = path !== null ? path.at(i) : null;
         i++;
@@ -816,10 +829,17 @@ export class Pipeline {
     const x = this.x;
     if (typeof v !== 'object' || v === null) return;
     const isObj = (o: unknown): boolean => typeof o === 'object' && o !== null && x.types.infoOf(o).isObject && !(o instanceof MapEntry);
+    // A collection that generic recurse found by itself and whose iterator throws gives the elements before and the
+    // getter-threw warning, like a getter that throws (spec §10 "Reading collections").
     const addElements = (coll: unknown, p: PathNode | null): void => {
-      for (const c of this.expand(coll, p)) {
-        const cv = c.value instanceof MapEntry ? c.value.Value : c.value;
-        if (isObj(cv)) into.push({ v: cv, path: c.path });
+      try {
+        for (const c of this.expand(coll, p)) {
+          const cv = c.value instanceof MapEntry ? c.value.Value : c.value;
+          if (isObj(cv)) into.push({ v: cv, path: c.path });
+        }
+      } catch (e) {
+        if (!(e instanceof RqlError) || e.code !== 'getter-threw') throw e;
+        x.readThrew(e);
       }
     };
     const info = x.types.infoOf(v);
@@ -1060,7 +1080,7 @@ export function distinctKey(x: Exec, v: unknown): unknown {
     if (info.isList && listKeyDepth < MAX_COMPARE_DEPTH) {
       listKeyDepth++;
       try {
-        return `l:[${[...elements(v, info)].map((e) => keyPart(x, x.live(e ?? null))).join(',')}]`;
+        return `l:[${[...elements(v, info)].map((e) => (x.readTick(), keyPart(x, x.live(e ?? null)))).join(',')}]`;
       } finally {
         listKeyDepth--;
       }

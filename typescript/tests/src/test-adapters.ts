@@ -68,6 +68,15 @@ export const nodeAdapter: TypeAdapter<Node> = {
         validate: (_n, v) => (v === '' || v === null ? 'title must not be empty' : undefined),
         description: 'upper-cased Name; assigning sets Name lower-cased',
       })
+      .add<string>('command', {
+        type: t.string,
+        set: (n, v) => {
+          if (v === 'refuse') throw new Error('command refused');
+          n.Value = v.length;
+        },
+        validate: (_n, v) => (v === '' || v === null ? 'command must not be empty' : undefined),
+        description: 'sets Value to the length of the text',
+      })
       .hide('Note')
       .explicitOnly('Children')
       .map<number>(

@@ -1,6 +1,8 @@
 /** Per-query execution state (evaluation scope, budgets, counters, diagnostics). */
+import type { ErrorValue } from './values.js';
 import { RqlError, diagnostic, formatNumber, type Budgets, type Diagnostic, type QueryOptions, type QueryPlan, type TextSpan } from '@rql/contracts';
 import type { RqlEngine } from './engine.js';
+import { LEAST_VALUE_BYTES } from './fit.js';
 import { EnumValue, type MemberAccessor, type TypeInfo, type TypeModel } from './types.js';
 
 const perf = (globalThis as { performance?: { now(): number } }).performance;
@@ -22,7 +24,7 @@ export class PathNode {
   key(key: unknown): PathNode {
     const text =
       typeof key === 'string'
-        ? '"' + key.replace(/"/g, '\\"') + '"'
+        ? '"' + key.replace(/[\\"]/g, '\\$&') + '"'
         : typeof key === 'number'
           ? formatNumber(key)
           : key instanceof EnumValue
@@ -47,6 +49,8 @@ export class MemberSite {
   rowColumns: readonly string[] | undefined;
   /** The rows that lacked the member were group-by rows (hint: aggregate their items). */
   groupRows = false;
+  /** The error of a write-only member that was named (spec §3). */
+  refused: ErrorValue | undefined;
   cachedInfo: TypeInfo | undefined;
   cachedMember: MemberAccessor | undefined;
 
@@ -73,6 +77,8 @@ export class IsSite {
 }
 
 export class Exec {
+  /** The lists a member is read through, one in another. */
+  mapDepth = 0;
   readonly types: TypeModel;
   readonly maxVisited: number;
   readonly maxRows: number;
@@ -80,6 +86,7 @@ export class Exec {
   readonly maxDepth: number;
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
+  readonly maxValueBytes: number;
   readonly maxMutationTargets: number;
   trackPaths = false;
 
@@ -122,6 +129,7 @@ export class Exec {
     this.maxDepth = budgets.maxDepth ?? d.maxDepth;
     this.timeoutMs = Math.min(budgets.timeoutMs ?? d.timeoutMs, d.hardTimeoutMs);
     this.maxOutputBytes = budgets.maxOutputBytes ?? d.maxOutputBytes;
+    this.maxValueBytes = Math.max(LEAST_VALUE_BYTES, budgets.maxOutputBytes ?? Math.min(Number.isFinite(d.maxValueBytes) ? d.maxValueBytes : 32_768, d.maxOutputBytes));
     // Requests may change the per-request limit, but never beyond the host's hard ceiling (an out-of-range request is
     // refused by the pipeline before anything runs, spec §8).
     this.requestedMaxTargets = budgets.maxMutationTargets;
@@ -176,12 +184,12 @@ export class Exec {
   private warned: Set<string> | undefined;
 
   /** Adds a warning once per `key` (default: code + message), however often it recurs. */
-  warnOnce(code: Diagnostic['code'], message: string, key?: string): void {
+  warnOnce(code: Diagnostic['code'], message: string, key?: string, at?: TextSpan): void {
     this.warned ??= new Set<string>();
     const k = key ?? code + '\n' + message;
     if (this.warned.has(k)) return;
     this.warned.add(k);
-    this.warn(code, message);
+    this.diagnostics.push(diagnostic('warning', code, message, undefined, at));
   }
 
   visit(): void {
@@ -197,10 +205,35 @@ export class Exec {
     if ((this.visited & 1023) === 0) this.checkTime();
   }
 
+  private readDeadline: number | undefined;
+
+  /** Output is not evaluation: what is read for it gets a time allowance of its own, once. */
+  beginOutput(): void {
+    this.readDeadline ??= this.elapsedMs + this.timeoutMs;
+  }
+
+  /** Whether the time for reading collections is up (the query's, or the output's once it began). */
+  get readTimeUp(): boolean {
+    return this.elapsedMs > (this.readDeadline ?? this.timeoutMs);
+  }
+
+  private reads = 0;
+
+  readTick(): void {
+    if ((++this.reads & 15) === 0 && this.readTimeUp) throw this.timedOut();
+  }
+
+  private timedOut(): RqlError {
+    return new RqlError('timeout', `query exceeded ${this.timeoutMs} ms`, undefined, 'narrow the query' + (this.budgetsAdjustable ? ' or raise budgets.timeoutMs' : ''));
+  }
+
+  /** A collection that was read without being named failed: counted like a getter that threw. */
+  readThrew(e: RqlError): void {
+    if (this.getterErrors++ === 0) this.firstGetterError = e.message;
+  }
+
   checkTime(): void {
-    if (this.elapsedMs > this.timeoutMs) {
-      throw new RqlError('timeout', `query exceeded ${this.timeoutMs} ms`, undefined, 'narrow the query' + (this.budgetsAdjustable ? ' or raise budgets.timeoutMs' : ''));
-    }
+    if (this.elapsedMs > this.timeoutMs) throw this.timedOut();
   }
 
   get budgetsAdjustable(): boolean {

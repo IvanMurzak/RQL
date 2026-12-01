@@ -39,9 +39,9 @@ sealed class RendererAdapter : RqlTypeAdapter<Renderer>
 
 | Capability | Members of `RqlTypeAdapter` | Effect |
 |---|---|---|
-| Members | `ConfigureMembers(MemberTable)` / `Members(MemberTable<T>)`: `Add` (virtual member: getter, optional setter, `validate`, description), `Hide`, `Only`, `IncludeFields`, `ReadOnly`, `Reference`, `ExplicitOnly`, `Describe` | Paths, `where`, `select`, `set`, `describe`, generic `recurse`, ref search |
+| Members | `ConfigureMembers(MemberTable)` / `Members(MemberTable<T>)`: `Add` (virtual member: getter, optional setter, `validate`, description), `AddWriteOnly` (setter only: set, never read, spec §3), `Wrap` (other accessors for an existing member, which keeps its rules: guards), `Hide`, `Only`, `IncludeFields`, `ReadOnly`, `Reference`, `ExplicitOnly`, `Describe` | Paths, `where`, `select`, `set`, `describe`, generic `recurse`, ref search |
 | Encode | `Encode(value, EncodeContext)` (context: `EncodeValue`, `Summary`, `Depth`) | Output cells |
-| Coerce | `TryCoerce(value, target, out result, out reason)` → `NotHandled` / `Ok` / `Failed` | `set` values, `call` arguments |
+| Coerce | `TryCoerce(value, target, out result, out reason)` → `NotHandled` / `Ok` / `Failed`; a text or literal that is a reference arrives as its object (spec §7 "References as text") | `set` values, `call` arguments |
 | Compare | `AreEqual(value, other)`, `Compare(value, other)` | `==`, `!=`, `<`…, `sort`, `in`, `contains` |
 | Methods | `MemberTable.AddMethod`, typed `Method` / `Function` (optional `validate` per call), `Expose(name)` for unannotated CLR methods, `HideMethods`, `ReadOnlyMethods` (they change nothing: read stages may follow the call, spec §8); `[RqlCallable]` methods take a companion `string Validate<Name>(same parameters)` | `call` stage (validators run for every target before the first call, dry runs too: `invalid-value`), `describe` |
 | Virtual maps | `MemberTable.AddMap` / typed `Map<TValue>(name, keys, get, set?, validate?)` | `M["k"]` reads, `set M["k"] = v` writes |
@@ -64,11 +64,12 @@ sealed class RendererAdapter : RqlTypeAdapter<Renderer>
 (closed type, then its open generic definition, at each level), then interfaces, then open generic interfaces. Ties go
 by `Priority` (higher first), then registration order. Member configuration runs in the reverse order (least specific
 first), so a `Renderer` adapter refines what the `UnityEngine.Object` adapter configured. `engine.Types.Explain(type)`
-prints the resolved order.
+prints the resolved order. A host that skips work for types no adapter handles asks `TypeInfo.ValueAdapters`: adapters that
+only configure members or describe a type, e.g. one for `typeof(object)`, are not in it.
 
 **Safety rules.** Validation runs before any write, and a setter that throws triggers the normal rollback. Virtual
-setters should round-trip their getter (the rollback writes the old value back through the setter). Virtual setters on
-value types are rejected (they would write to a copy). Configuring a member that does not exist fails the query with
+setters should round-trip their getter (the rollback writes the old value back through the setter; a write-only member has none and is written last). Virtual setters on
+value types are rejected (they would write to a copy; a wrapped setter gets the copy that is written back). Configuring a member that does not exist fails the query with
 `internal-error` and names the member. Adapters are per engine: engines without adapters keep the shared,
 adapter-free type model. Objects reachable only through explicit-only members are not found by `ref("Type#id")`
 search, so give such hosts a `ResolveStableRef`. `distinct` / `group-by` don't use adapter equality in 0.1 (structs key by

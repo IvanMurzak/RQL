@@ -151,10 +151,11 @@ namespace Rql.Execution
             result = value;
             object boxed = value;
             var info = kernel.Types.Info(typeof(T));
+            if (info.WritesThrough) return false; // its copy writes the live value
             foreach (var kv in literal)
             {
                 var m = info.Find(kv.Key);
-                if (m == null || !m.CanWrite || !kernel.TryCoerce(kv.Value, m.Type, out var coerced, out _)) return false;
+                if (m == null || !m.InLiterals || !kernel.TryCoerce(kv.Value, m.Type, out var coerced, out _)) return false;
                 try { m.SetValue(boxed, coerced); }
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; }
             }

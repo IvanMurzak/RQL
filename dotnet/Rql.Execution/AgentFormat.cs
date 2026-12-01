@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Rql.Parsing;
 
 namespace Rql.Execution
 {
@@ -141,6 +142,8 @@ namespace Rql.Execution
             sb.Append(prefix);
             // A receipt is shortened, never the change: paging a mutation would repeat it (spec §8 receipt).
             if (r.Truncated && r.Receipt) sb.Append(shown).Append(" of ").Append(total).Append(" receipt rows");
+            // A sequence too long (or endless) to count has no total (spec §6).
+            else if (r.Truncated && r.Total == null) sb.Append(shown).Append(" of an unknown total (truncated)");
             else if (r.Truncated) sb.Append(shown).Append(" of ").Append(total).Append(" (truncated; page with skip N | first M, or count)");
             else sb.Append(total).Append(total == 1 ? " result" : " results");
             sb.Append(suffix).Append('\n');
@@ -149,11 +152,8 @@ namespace Rql.Execution
         /// <summary>One value as compact text: strings raw (quoted only when ambiguous), objects "Type#id(Name)".</summary>
         public static string Cell(JsonNode? n) => Cell(n, nested: false);
 
-        // Inside {…} / […] a string is also quoted when it holds a separator or a space, so the value reads back unambiguously
-        // ({description:"List tools, filter by name"} rather than {description:List tools, filter by name}).
-        // Agent-facing text, not HTML: '+', '<', '&' and non-ASCII stay as they are inside quotes.
         /// <summary>
-        /// A JSON string literal that escapes only what JSON requires (<c>"</c>, <c>\</c>, control characters) and keeps every
+        /// Agent-facing text, not HTML: a JSON string literal that escapes only what JSON requires (<c>"</c>, <c>\</c>, control characters) and keeps every
         /// other character raw, emoji included (System.Text.Json's encoders escape non-BMP characters as surrogate pairs).
         /// </summary>
         internal static string Quote(string s)
@@ -168,9 +168,7 @@ namespace Rql.Execution
                     case '\n': sb.Append("\\n"); break;
                     case '\r': sb.Append("\\r"); break;
                     case '\t': sb.Append("\\t"); break;
-                    case '\b': sb.Append("\\b"); break;
-                    case '\f': sb.Append("\\f"); break;
-                    default:
+                    default: // also \b and \f: RQL text keeps those escapes as they are (regular expressions)
                         if (c < ' ') sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
                         else sb.Append(c);
                         break;
@@ -179,7 +177,37 @@ namespace Rql.Execution
             return sb.Append('"').ToString();
         }
 
-        private static readonly char[] NestedSeparators = { ',', ':', '{', '}', '[', ']', '"', ' ', '\t' };
+        private static bool NeedsQuotes(string s) => s.Length == 0 || s.IndexOfAny(RowBreakers) >= 0 || s == "null" || s.Trim() != s;
+
+        private static readonly char[] RowBreakers = { '|', '\n', '\r' };
+
+        /// <summary>
+        /// A text inside a value (spec §6 "Agent text"): without quotes exactly when that reads back as the text. Markers of what was left
+        /// out ("…", "…+3") are no text: what is written for one is refused as a value.
+        /// </summary>
+        public static string NestedText(string s) => NestedText(s, Quote);
+
+        /// <summary>As <see cref="NestedText(string)"/> with the host's own escaping in <paramref name="quote"/>.</summary>
+        public static string NestedText(string s, Func<string, string> quote)
+        {
+            int cut = MarkerAt(s);
+            if (cut == 0) return s;
+            if (cut > 0) return (Bare(s.Substring(0, cut)) ? s.Substring(0, cut) : quote(s.Substring(0, cut))) + s.Substring(cut);
+            return Bare(s) ? s : quote(s);
+        }
+
+        // Numbers that are shown as text keep their quotes.
+        private static bool Bare(string s) => RqlParser.IsWord(s) && !s.Equals("NaN", StringComparison.OrdinalIgnoreCase) && !s.Equals("Infinity", StringComparison.OrdinalIgnoreCase);
+
+        // Where a text ends in "…+N" or is "…"; -1: it does not.
+        private static int MarkerAt(string s)
+        {
+            if (s == "…") return 0;
+            int i = s.Length;
+            while (i > 0 && s[i - 1] >= '0' && s[i - 1] <= '9') i--;
+            if (i == s.Length && i > 0 && s[i - 1] == '?') i--;
+            return i < s.Length && i >= 2 && s[i - 1] == '+' && s[i - 2] == '…' ? i - 2 : -1;
+        }
 
         private static string Cell(JsonNode? n, bool nested)
         {
@@ -187,38 +215,38 @@ namespace Rql.Execution
             {
                 case null: return "null";
                 case JsonValue v:
-                    if (v.TryGetValue<string>(out var s))
-                        return s.Length == 0 || s.IndexOfAny(new[] { '|', '\n', '\r' }) >= 0 || s == "null" || s.Trim() != s
-                               || (nested && (s.IndexOfAny(NestedSeparators) >= 0 || s == "true" || s == "false" || LooksNumeric(s)))
-                            ? Quote(s) : s;
+                    if (v.TryGetValue<string>(out var s)) return nested ? NestedText(s) : NeedsQuotes(s) ? Quote(s) : s;
                     var json = v.ToJsonString();
-                    // Display numbers (spec §6): fractional values with at most 15 significant digits (0.1 + 0.2 → 0.3).
-                    return json.Length > 0 && (json[0] == '-' || char.IsDigit(json[0])) && json.IndexOfAny(FractionMarks) >= 0
-                           && double.TryParse(json, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)
-                        ? FormatNumber(d) : json;
-                case JsonObject o when o["$ref"] is JsonValue rv && rv.TryGetValue<string>(out var r):
-                    return o.TryGetPropertyValue("name", out var name) && name is JsonValue nv && nv.TryGetValue<string>(out var ns) ? r + "(" + ns + ")" : r;
-                case JsonObject o when o["$error"] is JsonValue ev && ev.TryGetValue<string>(out var code):
+                    return json.Length > 0 && (json[0] == '-' || char.IsDigit(json[0])) && json.IndexOfAny(FractionMarks) >= 0 ? Shortest(json) : json;
+                // A summary; an object shown with its members has its $ref among them (spec §6 "Results").
+                case JsonObject o when o.Count <= 2 && o["$ref"] is JsonValue rv && rv.TryGetValue<string>(out var r) && r.IndexOfAny(ReferenceText.Marks) > 0
+                                       && (o.Count == 1 || (o["name"] is JsonValue text && text.TryGetValue<string>(out _))):
+                    var name = o["name"]?.GetValue<string>();
+                    if (!nested) return name != null ? r + "(" + name + ")" : r;
+                    if (ReferenceText.Show(r, name, Quote) is string shown) return shown;
+                    goto default;
+                case JsonObject o when o.Count == 1 && o["$error"] is JsonValue ev && ev.TryGetValue<string>(out var code):
                     return "error(" + code + ")";
-                case JsonObject o:
-                    return "{" + string.Join(",", o.Select(kv => Key(kv.Key) + ":" + Cell(kv.Value, nested: true))) + "}";
                 case JsonArray a:
                     return "[" + string.Join(",", a.Select(x => Cell(x, nested: true))) + "]";
                 default:
-                    return n.ToJsonString();
+                    return n is JsonObject members ? "{" + string.Join(",", members.Select(Member)) + "}" : n.ToJsonString();
             }
         }
 
-        // Keys that are not plain identifiers ("tool-12", "a b", "1x") are quoted so the object reads back unambiguously.
-        private static string Key(string key)
+        private static string Member(KeyValuePair<string, JsonNode?> kv)
         {
-            bool plain = key.Length > 0 && (char.IsLetter(key[0]) || key[0] == '_' || key[0] == '$');
-            for (int i = 1; plain && i < key.Length; i++) plain = char.IsLetterOrDigit(key[i]) || key[i] == '_' || key[i] == '$';
-            return plain ? key : Quote(key);
+            var text = kv.Value is JsonValue v && v.TryGetValue<string>(out var s) ? s : null;
+            bool bare = kv.Key == "…" ? text?.StartsWith("+", StringComparison.Ordinal) == true // how many are left out
+                : kv.Key == "$ref" && text != null && ReferenceText.TryParse(text, out var reference, out bool named) && !named && reference == text;
+            return Key(kv.Key) + ":" + (bare ? text : Cell(kv.Value, nested: true));
         }
 
-        private static bool LooksNumeric(string s) =>
-            double.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _);
+        // Keys that are not plain identifiers ("tool-12", "a b", "1x") are quoted so the object reads back unambiguously.
+        private static string Key(string key) => NestedKey(key, Quote);
+
+        /// <summary>A key inside a value: quoted unless it is a name.</summary>
+        public static string NestedKey(string key, Func<string, string> quote) => key.IndexOf('-') < 0 && RqlParser.IsName(key) ? key : quote(key);
 
         // ------------------------------------------------------------ schema
 
@@ -240,7 +268,7 @@ namespace Rql.Execution
                 }
                 foreach (var f in engine.Functions.Keys.OrderBy(k => k, StringComparer.Ordinal))
                     sb.Append("  ").Append(f).Append("(…)").Append(engine.FunctionDescriptions.TryGetValue(f, out var fd) ? " — " + fd : "").Append('\n');
-                sb.Append("types (members: name type; ").Append(engine.Mutations.Enabled ? "ro = read-only; " : "").Append("derived types list only added members):\n");
+                sb.Append("types (members: name type; ").Append(engine.Mutations.Enabled ? "ro = read-only; " : "").Append(types.Any(HasWriteOnly) ? "wo = write-only (set, never read); " : "").Append("derived types list only added members):\n");
             }
             // Short names are not unique across namespaces (two FilterMode enums): the first one wins for base lookups.
             var byName = new Dictionary<string, JsonObject>();
@@ -292,6 +320,19 @@ namespace Rql.Execution
                 sb.Append("enum ").Append(name).Append(": ").Append(string.Join(" ", ((JsonArray)t["values"]!).Select(v => v!.GetValue<string>()))).Append('\n');
                 return;
             }
+            if (kind == "scalar")
+            {
+                sb.Append("scalar ").Append(name);
+                if (t["literal"] is JsonObject literal && Text(literal["type"]) is string type)
+                {
+                    sb.Append(": ").Append(type == "string" ? "text" : type);
+                    if (literal["examples"] is JsonArray ex && ex.Count > 0 && ex[0] is JsonNode example)
+                        sb.Append(", e.g. ").Append(Text(example) is string sample ? Quote(sample) : example.ToJsonString());
+                }
+                if (t.TryGetPropertyValue("description", out var sd) && sd != null) sb.Append(" — ").Append(sd.GetValue<string>());
+                sb.Append('\n');
+                return;
+            }
             sb.Append(kind == "struct" ? "struct " : "").Append(name);
             if (t.TryGetPropertyValue("base", out var b) && b != null) sb.Append(" : ").Append(b.GetValue<string>());
             sb.Append(" {");
@@ -304,6 +345,8 @@ namespace Rql.Execution
                 if (baseType != null && inherited.Contains(mn)) continue;
                 var part = mn + " " + mo["type"]!.GetValue<string>();
                 if (markReadOnly && !(mo.TryGetPropertyValue("writable", out var w) && w != null && w.GetValue<bool>())) part += " ro";
+                if (markReadOnly && mo.ContainsKey("initOnly")) part += " (literals set it)";
+                if (mo.ContainsKey("writeOnly")) part += " wo";
                 if (markExplicitOnly && mo.ContainsKey("explicitOnly")) part += " explicit-only";
                 if (mo.TryGetPropertyValue("description", out var md) && md != null) part += " (" + md.GetValue<string>() + ")";
                 parts.Add(part);
@@ -311,6 +354,7 @@ namespace Rql.Execution
             sb.Append(string.Join(", ", parts)).Append('}');
             if (t.TryGetPropertyValue("constructors", out var cs) && cs is JsonArray built)
                 sb.Append(" constructors: ").Append(string.Join(" | ", built.Select(x => x!.GetValue<string>())));
+            if (t["literal"] is JsonObject lit && Text(lit["description"]) is string how && how.StartsWith(Describe.ConverterLiteral, StringComparison.Ordinal)) sb.Append(" literal: ").Append(how);
             if (t.TryGetPropertyValue("methods", out var ms) && ms is JsonArray arr && arr.Count > 0)
             {
                 var inheritedMethods = new HashSet<string>(baseType != null && baseType.TryGetPropertyValue("methods", out var bm) && bm is JsonArray barr
@@ -322,12 +366,46 @@ namespace Rql.Execution
             sb.Append('\n');
         }
 
+        private static bool HasWriteOnly(JsonObject t) => t["members"] is JsonArray members && members.Any(m => ((JsonObject)m!).ContainsKey("writeOnly"));
+
         private static IEnumerable<string> AllMemberNames(JsonObject t) =>
             ((JsonArray)t["members"]!).Select(m => ((JsonObject)m!)["name"]!.GetValue<string>());
 
         private static readonly char[] FractionMarks = { '.', 'e', 'E' };
 
-        /// <summary>A display number (spec §6): at most 15 significant digits; NaN / Infinity / -Infinity as such.</summary>
-        public static string FormatNumber(double d) => d.ToString("G15", CultureInfo.InvariantCulture);
+        /// <summary>A display number (spec §6): the shortest text that reads back as it; NaN / Infinity / -Infinity as such.</summary>
+        public static string FormatNumber(double d) => V.FormatNumber(d);
+
+        // A JSON number with a fraction or an exponent: 15 significant digits where those are the number, else all it has (§6 "Display
+        // numbers"): a decimal has more than a double.
+        private static string Shortest(string json)
+        {
+            if (double.TryParse(json, NumberStyles.Float, CultureInfo.InvariantCulture, out var d))
+            {
+                var text = d.ToString("G15", CultureInfo.InvariantCulture);
+                if (text == json || Digits(text) == Digits(json)) return text;
+            }
+            return json.IndexOfAny(ExponentMarks) >= 0 ? json : json.TrimEnd('0').TrimEnd('.');
+        }
+
+        private static readonly char[] ExponentMarks = { 'e', 'E' };
+
+        // A number's digits without its leading and trailing zeros, and the exponent of the last one: the same for the same number.
+        private static (string digits, long exponent) Digits(string number)
+        {
+            int e = number.IndexOfAny(ExponentMarks);
+            var head = e < 0 ? number : number.Substring(0, e);
+            if (!long.TryParse(e < 0 ? "0" : number.Substring(e + 1), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var exponent)) return (number, 0);
+            int dot = head.IndexOf('.');
+            if (dot >= 0)
+            {
+                exponent -= head.Length - dot - 1;
+                head = head.Remove(dot, 1);
+            }
+            bool negative = head.Length > 0 && head[0] == '-';
+            var digits = (negative ? head.Substring(1) : head).TrimStart('0');
+            var significant = digits.TrimEnd('0');
+            return significant.Length == 0 ? ("0", 0) : ((negative ? "-" : "") + significant, exponent + digits.Length - significant.Length);
+        }
     }
 }

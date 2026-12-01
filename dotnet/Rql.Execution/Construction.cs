@@ -19,6 +19,8 @@ namespace Rql.Execution
         public Type Type { get; }
         /// <summary>The member the key sets, directly or through a constructor; null for a parameter without one.</summary>
         public MemberAccessor? Member { get; }
+        /// <summary>The class of the member's own System.Text.Json converter, which reads the key's value; null: none (spec §13 "Serializer attributes").</summary>
+        public string? JsonConverterName => Member?.JsonConverterName;
         /// <summary>The constructor parameter the key is passed to; null for a member that is assigned.</summary>
         public ParameterInfo? Parameter { get; }
     }
@@ -36,7 +38,7 @@ namespace Rql.Execution
             // its own setter and validator; a name that does not say which member it stands for cannot be checked. Delegates,
             // native pointers and excluded types are never values.
             Nameable = Name.Length > 0 && !typeof(Delegate).IsAssignableFrom(Type) && Type != typeof(IntPtr) && Type != typeof(UIntPtr) && !model.IsExcludedType(Type)
-                && (Member != null ? Member.Member != null && !Member.WriteDenied : !owner.ByNameCI.ContainsKey(Name))
+                && (Member != null ? Member.Member != null && !Member.WriteDenied && Member.IgnoredBy == null : !owner.ByNameCI.ContainsKey(Name))
                 && (Member?.Name == Name || !IsHidden(owner, Name));
             HasDefault = ParameterDefault.TryGet(info, out var value);
             Default = value;
@@ -71,8 +73,8 @@ namespace Rql.Execution
             for (var t = owner.Type; t != null && t != typeof(object); t = t.BaseType)
                 foreach (var m in t.GetMember(name, MemberTypes.Field | MemberTypes.Property, flags))
                 {
-                    bool shown = m is FieldInfo f ? f.IsPublic : ((PropertyInfo)m).GetMethod is MethodInfo get && get.IsPublic;
-                    if (shown ? !owner.ByName.ContainsKey(m.Name) : m.IsDefined(typeof(RqlIgnoreAttribute)) || m.IsDefined(typeof(RqlReadOnlyAttribute))) return true;
+                    bool shown = m is FieldInfo f ? f.IsPublic : ((PropertyInfo)m).GetAccessors().Length > 0;
+                    if (shown ? !owner.ByName.ContainsKey(m.Name) : LoadedAttributes.Has<RqlIgnoreAttribute>(m, unknown: true) || LoadedAttributes.Has<RqlReadOnlyAttribute>(m, unknown: true)) return true;
                 }
             return false;
         }
@@ -153,6 +155,16 @@ namespace Rql.Execution
             return found;
         }
 
+        /// <summary>The parameter a key of a literal names, and the member it names: a member's or parameter's own name before a JSON name.</summary>
+        public int FindKey(TypeInfo info, string key, out MemberAccessor? member)
+        {
+            member = info.Find(key);
+            int p = Find(key, member);
+            if (p >= 0 || member != null) return p;
+            member = info.FindKey(key);
+            return member == null ? -1 : Find(key, member);
+        }
+
         /// <summary>C#-like text: <c>Marker(Vector3 position, Color tint = …)</c>; parameters a literal cannot name are left out.</summary>
         public string Signature(TypeModel model) => model.NameOf(Info.DeclaringType!) + "("
             + string.Join(", ", Parameters.Where(p => p.Nameable).Select(p => model.FriendlyNameOf(p.Type) + " " + p.Name + (p.HasDefault ? " = " + DefaultText(p.Default) : ""))) + ")";
@@ -190,7 +202,7 @@ namespace Rql.Execution
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException)) { return; }
             var found = new List<ConstructorCandidate>();
-            foreach (var c in constructors.OrderBy(c => c.MetadataToken))
+            foreach (var c in TypeModel.InDeclarationOrder(constructors))
             {
                 try
                 {
@@ -205,7 +217,7 @@ namespace Rql.Execution
             // A type that tells System.Text.Json / Newtonsoft which constructor to use means the same one here. By name: no dependency.
             var marked = found.Where(IsMarked).ToList();
             Candidates = (marked.Count == 1 ? marked : found).ToArray();
-            TakesReadOnly = Candidates.Any(c => c.Parameters.Any(p => p.Nameable && p.Member != null && !p.Member.CanWrite));
+            TakesReadOnly = Candidates.Any(c => c.Parameters.Any(p => p.Nameable && p.Member != null && !p.Member.InLiterals));
         }
 
         /// <summary>Built without a constructor argument (value types, a public parameterless constructor).</summary>
@@ -221,7 +233,7 @@ namespace Rql.Execution
         /// </summary>
         public IReadOnlyList<IReadOnlyList<LiteralKey>> Shapes(TypeInfo info, bool constructors)
         {
-            var members = info.Members.Where(m => m.CanWrite).ToList();
+            var members = info.Members.Where(m => m.InLiterals).ToList();
             var plain = members.Select(m => new LiteralKey(m.Name, m.Type, m, null)).ToList();
             if (!constructors || !ByConstructor) return new[] { plain };
             var shapes = new List<List<LiteralKey>>();
@@ -230,7 +242,7 @@ namespace Rql.Execution
             {
                 var ps = c.Parameters.Where(p => p.Nameable).ToList();
                 // A struct or class with a parameterless constructor uses the others for read-only members only.
-                if (Parameterless && !ps.Any(p => p.Member != null && !p.Member.CanWrite)) continue;
+                if (Parameterless && !ps.Any(p => p.Member != null && !p.Member.InLiterals)) continue;
                 shapes.Add(ps.Select(p => new LiteralKey(p.Label, p.Type, p.Member, p.Info))
                     .Concat(plain.Where(k => ps.All(p => !ReferenceEquals(p.Member, k.Member)))).ToList());
             }
@@ -241,11 +253,7 @@ namespace Rql.Execution
         /// <summary>Whether a literal builds (some values of) the type through a constructor with parameters.</summary>
         public bool ByConstructor => Candidates.Length > 0 && (!Parameterless || TakesReadOnly);
 
-        private static bool IsMarked(ConstructorCandidate c)
-        {
-            try { return c.Info.GetCustomAttributes(false).Any(a => a.GetType().Name == "JsonConstructorAttribute"); }
-            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; } // an attribute that does not load
-        }
+        private static bool IsMarked(ConstructorCandidate c) => LoadedAttributes.Of(c.Info).Any(a => a.GetType().Name == "JsonConstructorAttribute");
 
         private static bool Unbindable(ParameterInfo p)
         {
@@ -269,14 +277,24 @@ namespace Rql.Execution
         private static bool Allowed(Type t)
         {
             if (t.IsAbstract || t.IsInterface || IsByRefLike(t) || t.ContainsGenericParameters || typeof(Delegate).IsAssignableFrom(t)
-                || t.Assembly == typeof(Construction).Assembly || typeof(IDisposable).IsAssignableFrom(t)
-                || t.GetInterfaces().Any(i => i.FullName == "System.IAsyncDisposable")) return false;
+                || t.Assembly == typeof(Construction).Assembly || IsResource(t)) return false;
             if (t.IsValueType || (t.IsGenericType && t.FullName!.StartsWith("System.Tuple`", StringComparison.Ordinal))) return true;
-            var asm = t.Assembly;
-            if (asm == typeof(object).Assembly) return false;
-            var name = asm.GetName().Name ?? "";
-            return name != "System" && name != "mscorlib" && name != "netstandard"
-                && !name.StartsWith("System.", StringComparison.Ordinal) && !name.StartsWith("Microsoft.Win32.", StringComparison.Ordinal);
+            return !IsOfRuntime(t);
         }
+
+        /// <summary>A type of the runtime's own libraries: no data of a game or a tool.</summary>
+        internal static bool IsOfRuntime(Type t)
+        {
+            var asm = t.Assembly;
+            if (asm == typeof(object).Assembly) return true;
+            var name = asm.GetName().Name ?? "";
+            return name == "System" || name == "mscorlib" || name == "netstandard"
+                || name.StartsWith("System.", StringComparison.Ordinal) || name.StartsWith("Microsoft.Win32.", StringComparison.Ordinal)
+                || name == "Microsoft.CSharp" || name == "Microsoft.VisualBasic" || name.StartsWith("Microsoft.VisualBasic.", StringComparison.Ordinal)
+                || name == "PresentationCore" || name == "PresentationUI" || name == "PresentationFramework" || name.StartsWith("PresentationFramework.", StringComparison.Ordinal) || name == "WindowsBase";
+        }
+
+        /// <summary>A type whose values hold something that is released.</summary>
+        internal static bool IsResource(Type t) => typeof(IDisposable).IsAssignableFrom(t) || t.GetInterfaces().Any(i => i.FullName == "System.IAsyncDisposable");
     }
 }

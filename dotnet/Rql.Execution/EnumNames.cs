@@ -33,15 +33,16 @@ namespace Rql.Execution
                 Unprefixed = Names.Select(WithoutPrefix).ToArray();
             }
 
+            public ConcurrentDictionary<string, Result> Memo { get; } = new ConcurrentDictionary<string, Result>();
             public string[] Names { get; }
             public object[] Values { get; }
             public string?[] Unprefixed { get; }
         }
 
-        private static readonly ConcurrentDictionary<Type, Entries> EntriesOf = new ConcurrentDictionary<Type, Entries>();
+        private static readonly TypeCache<Entries> EntriesOf = new TypeCache<Entries>();
 
-        // Comparisons resolve the same literal once per item: memoize per (type, host aliases, text), bounded.
-        private static readonly ConcurrentDictionary<(Type, object?, string), Result> Memo = new ConcurrentDictionary<(Type, object?, string), Result>();
+        // The same literal is resolved once per item: memoized per type and text, bounded. Not what a host's aliases decide: they would be
+        // kept, and engines memoize comparisons themselves (TypeModel.EnumText).
         private const int MemoLimit = 4096;
 
         /// <summary>
@@ -50,12 +51,13 @@ namespace Rql.Execution
         /// </summary>
         internal static Outcome Resolve(Type type, string text, IReadOnlyDictionary<string, string>? aliases, out object? value, out string? why)
         {
-            var key = (type, (object?)aliases, text);
-            if (!Memo.TryGetValue(key, out var r))
+            var memo = aliases == null ? EntriesOf.GetOrAdd(type, t => new Entries(t)).Memo : null;
+            Result r;
+            if (memo == null || !memo.TryGetValue(text, out r))
             {
                 r = Compute(type, text, aliases);
-                if (Memo.Count >= MemoLimit) Memo.Clear();
-                Memo[key] = r;
+                if (memo?.Count >= MemoLimit) memo.Clear();
+                if (memo != null) memo[text] = r;
             }
             value = r.Value;
             why = r.Why;

@@ -125,6 +125,13 @@ namespace Rql.Conformance
                         },
                         validate: (n, v) => string.IsNullOrEmpty(v) ? "title must not be empty" : null,
                         description: "upper-cased Name; assigning sets Name lower-cased")
+                    .AddWriteOnly<string>("command", (n, v) =>
+                        {
+                            if (v == "refuse") throw new InvalidOperationException("command refused");
+                            n.Value = v.Length;
+                        },
+                        validate: (n, v) => string.IsNullOrEmpty(v) ? "command must not be empty" : null,
+                        description: "sets Value to the length of the text")
                     .Hide("Note")
                     .ExplicitOnly("Children")
                     .Map("stats", n => n.Props.Keys, (n, k) => n.Props[k], (n, k, v) => n.Props[k] = v,

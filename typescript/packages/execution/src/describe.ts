@@ -20,7 +20,7 @@ export function describeRun(x: Exec, values: Iterable<unknown>): QueryResult {
 export function typeDescriptor(model: TypeModel, info: TypeInfo, showWritable: boolean, sample?: unknown): JsonObject {
   const o: JsonObject = { name: info.shortName };
   if (info.base !== undefined) o.base = info.base.shortName;
-  o.kind = info.kind === 'enum' ? 'enum' : info.kind === 'struct' ? 'struct' : 'object';
+  o.kind = info.kind === 'enum' ? 'enum' : info.kind === 'struct' || info.kind === 'scalar' ? info.kind : 'object';
   if (info.description !== undefined) o.description = info.description;
   if (info.literalSchema !== undefined) o.literal = JSON.parse(JSON.stringify(info.literalSchema)) as JsonValue;
   if (info.enumType !== undefined) {
@@ -29,11 +29,12 @@ export function typeDescriptor(model: TypeModel, info: TypeInfo, showWritable: b
     return o;
   }
   const members = sample instanceof RowValue
-    ? sample.columns.map((c) => ({ name: c, type: 'any' as TypeRef, canWrite: false, explicitOnly: false, description: undefined }))
+    ? sample.columns.map((c) => ({ name: c, type: 'any' as TypeRef, canWrite: false, canRead: true, explicitOnly: false, description: undefined }))
     : info.membersOf(sample);
   o.members = members.map((m) => {
     const mo: JsonObject = { name: m.name, type: friendlyName(m.type, model) };
     if (showWritable && m.canWrite) mo.writable = true;
+    if (!m.canRead) mo.writeOnly = true;
     if (m.explicitOnly) mo.explicitOnly = true;
     if (m.description !== undefined) mo.description = m.description;
     return mo;

@@ -26,14 +26,25 @@ Every expression evaluates to one of:
 | `missing` | The path does not exist on this value (no such member or list index). An absent map key is not `missing`: it reads as `null` (§3). |
 | `null` | The member exists and its value is null / empty optional / nullptr. |
 | `error` | Evaluation failed (getter threw, division by zero, type mismatch in arithmetic). Carries a code. |
-| `bool`, `number`, `string` | Scalars. Numbers are compared numerically regardless of the runtime's int/float types. A single-precision (float) value is the double of its shortest round-trip decimal wherever it is used as a number (`4.2f` is `4.2`, not `4.19999980926514`), so arithmetic, functions and aggregates over float members compute with the value the member shows; the widened value converts back to the same float, so comparisons in float precision (§4.1) are unchanged. |
+| `bool`, `number`, `string` | Scalars. Numbers are compared numerically regardless of the runtime's int/float types. A single-precision (float) value is the double of its shortest round-trip decimal wherever it is used as a number (`4.2f` is `4.2`, not `4.19999980926514`), so arithmetic, functions and aggregates over float members compute with the value the member shows; the widened value converts back to the same float, so comparisons in float precision (§4.1) are unchanged. In runtimes with integers wider than 53 bits, two integers beyond 2^53 compare, order, group, convert and encode by their own value, never by a shared double (§12). |
 | `enum` | Runtime enum value; compares to strings by name (enum name resolution, §8) and to numbers by underlying value. |
 | `object` | A reference-like runtime object with identity. |
 | `struct` | A value type (e.g. `Vector3`); no identity. `==` compares two values of one type member by member, or through a type adapter (§4.1, §13); arithmetic is component-wise when a type adapter declares its components (§4.2); `distinct` / `group-by` key it by its members with numbers rounded for display (§5). |
-| `list` | Ordered collection (array, list, set, generic enumerable that is not a string or map). |
+| `list` | Ordered collection (array, list, set, generic enumerable that is not a string, a map or an enumerable object, below). A multi-dimensional array is the list of its rows (arrays of one dimension less, read as copies; `set` replaces the whole array, an element of it is `readonly-member`). An inline array (.NET `[InlineArray(n)]` struct) is the list of its n elements, written whole by a list of exactly n; a runtime that cannot read it shows its type and size (`"float[3]"`). |
 | `map` | Key→value collection (dictionary/map). |
 
 `missing`, `null` and `error` are distinct and MUST NOT be conflated.
+
+**Enumerable objects.** In a runtime whose classes can be enumerable without being collections (.NET: a Unity `Transform`
+enumerates its children), such a type is an **object** with members when it has at least one public member RQL can write
+(a field or property of a type RQL has values of, declared or inherited, not hidden and not read-only) and shows no sign of
+being a collection: it is no array, dictionary or collection interface's implementation (.NET `ICollection`,
+`ICollection<T>`, `IReadOnlyCollection<T>`, the dictionary interfaces), no enumerator, and has no public `Add` method and
+no public indexer by `int`. Every other enumerable type stays a list. The type's author MAY force either kind (.NET
+`[RqlKind(RqlKind.Object)]` / `[RqlKind(RqlKind.List)]`), and so MAY the host, process-wide (`TypeModel.TreatAsObject` /
+`TypeModel.TreatAsList`); both cover subclasses, the declaration nearest to the type wins, and on one type the host's wins.
+The elements of an enumerable object are reached through its members only. The kind depends on the type alone, never on
+adapters.
 
 ### 1.2 Truth (three-valued logic)
 
@@ -90,11 +101,23 @@ If the source value is a `list` its elements become the item stream; a `map` yie
 
 * **Member lookup** — exact (ordinal, case-sensitive) name first; if absent, a *unique*
   case-insensitive match; otherwise `missing`. Visible members are public instance fields and
-  readable properties (excluding indexers) that the runtime's descriptor policy exposes.
+  properties with a public getter or setter (a setter alone: write-only, below; excluding indexers) that the runtime's descriptor policy exposes.
   Getter side effects: runtimes MUST only read through getters the policy allows; the sample
-  runtimes expose plain auto-properties only.
+  runtimes expose plain auto-properties only. When a type hides a base member of the same name (.NET `new`), the most
+  derived one is the member, whatever its kind; an override of one accessor keeps the other. A member of a type that has no
+  values here (by-reference, pointer, stack-only, delegate, a fixed buffer) does not exist. Getters of the runtime's base
+  library that run code, wait or allocate (.NET: `Lazy<T>.Value`, `Task<T>.Result`, `ThreadLocal<T>.Value`,
+  `CancellationToken.WaitHandle`) are explicit-only (§13).
+* **Write-only members** — a property with a public setter and no public getter is a member that can be written (`set`,
+  object literals, constructor and call binding, adapters) and is **never read**: it is in no result, inline encoding,
+  recursion, comparison, key or reference search, and is no identity or display member. Naming it in an expression gives
+  `error(writeonly-member)` and one `writeonly-member` warning per member ("member 'W' of T is write-only: it can be set,
+  never read"); `has(W)` is true, without the warning. A mutation that no item reaches and whose reads of such a member were
+  all refused fails with `writeonly-member` like an emptying typo (§8). `describe` lists it with `"writeOnly": true`.
+  Adapters can add a write-only virtual member (§13). A property that can be neither read nor written (set-only and made
+  read-only) is no member.
 * **Maps** — `m.key` and `m["key"]` look up the key (string keys compare ordinally; for non-string
-  key types the key literal is coerced). A real member of the map type with that name (e.g.
+  key types the key literal is coerced, §8 "Map keys"). A real member of the map type with that name (e.g.
   `Count`) takes precedence for `.name` syntax; `["name"]` is always a key lookup. **An absent key reads as `null`**,
   not `missing`: a map's keys are data, not members, so `Props["mp"] == null`, `Props["mp"] is null` and
   `coalesce(Props["mp"], 0)` treat an object without the entry like one whose entry is null, and `where Props["mp"] != 5`
@@ -162,7 +185,15 @@ path; the same object reached by another query has another `$path`. Hosts expose
   type adapter's comparison answers first (§13). A list against a non-list, structs of different types and maps:
   `unknown` — including a struct against an object literal (§4.5), unless a type adapter's comparison answers. So
   `set` receipts (§8) count a struct written with the value it already has as unchanged. `in` / `contains` use the same equality, so `Tags in [["root"], []]` works.
-* `<`, `<=`, `>`, `>=`: numbers, strings (ordinal), enums (underlying value). Otherwise `unknown`.
+  A **text scalar** (.NET dates, times, ids, URIs, versions, §8) against a string compares with the value the string stands
+  for in the form it is written in (`Born == "2020-01-02"`, `Id == "0F8F…"` in any case, `Span == "1.02:30:00"`); a string that stands for none is
+  not equal (like an enum's). A date without a time is its midnight. A text without an offset is
+  compared by its clock time with a `DateTime` of any kind; one with an offset (or `Z`) is an instant, compared as one with a UTC or
+  local `DateTime` and by the clock time written with one of no kind; a `DateTimeOffset` needs the offset in the text.
+  JSON (.NET `JsonElement`, `JsonDocument`, `JsonValue`) compares, orders, groups and is told apart as what it shows: a JSON text, number or bool as that,
+  objects and lists as JSON. An object written by a converter (§13) equals another by the type's own equality.
+* `<`, `<=`, `>`, `>=`: numbers, strings (ordinal), enums (underlying value; against a number or, on either side, the
+  string of an entry), text scalars of one type or against their text (a string that stands for none is incomparable). Otherwise `unknown`.
 * `contains`, `starts-with`, `ends-with`: on strings — ordinal **case-insensitive** substring test.
   `contains` on a list — membership using `==`. Otherwise `unknown`.
 * `matches`: .NET-compatible regex subset (literal chars, `. * + ? ^ $ [] () |` and `\d \w \s`),
@@ -315,16 +346,20 @@ unique (`syntax-error` / `invalid-plan` otherwise); `{}` is empty. It behaves as
 `len({…})`, encoding as a JSON object, equality is unknown). Its purpose is writes: when coerced to a member type
 (§8),
 
-* type adapters' coercion (§13) runs first;
+* references (§7 "References as text"), then type adapters' coercion (§13) come first;
 * a **map** type is built entry by entry (keys coerced to the key type, values to the value type);
+* where **any value** is taken (`object`), it stays a map, unless (.NET) `"$type"` is the full name of a public concrete class or struct that is
+  data: no host object, no resource (.NET `IDisposable`), not excluded, not of the runtime's own libraries. That type is built as below, also inside the lists and maps of such a value, where references are objects as well and nothing may have failed (.NET), so a shown value (§6 "Results") can be given back;
 * an **object or struct** type is constructed and its members assigned: the concrete type is the target type, or the
-  type named by the key `"$type"` (short or full name) among concrete types assignable to the target, which includes
+  type named by the key `"$type"` (short or full name; in .NET also a constructed generic type as schemas write it, `"Pair<int, Vector3>"`)
+  among concrete types assignable to the target, which includes
   types the host resolves on demand (§13 "Subtype lookup") (no match or an ambiguous name → `coercion-failed`; a name
   that matches nothing ends with the closest names the lookup accepts by the §10 suggestion rules, e.g. "no concrete
   type named 'BoxMsh' derives from Mesh (did you mean 'BoxMesh'?)"); the type must be constructible (a default/parameterless constructor, a factory
   (below), a constructor whose parameters the keys name ("Constructors", below) or an adapter that coerces object
   literals); every other key must name a writable member of that type or a parameter of that constructor (unknown or
-  read-only → `coercion-failed`), the host's per-member write policy applies to it exactly as to `set` (`permission-denied`), and
+  read-only → `coercion-failed`; a literal also sets what only construction may set, .NET `init` members and the identity member of
+  a plain object (§7), which `set` refuses), the host's per-member write policy applies to it exactly as to `set` (`permission-denied`), and
   its value is coerced recursively to the member type and validated like a `set`. Excluded types (§13) are never
   constructed. Every other object or struct type has a **literal kind** (§13 "Literal construction"), which separates
   *having an identity* from *being a live scene object*:
@@ -364,7 +399,7 @@ assigned like any member.
 * *When.* A type that the rules above build is built exactly as they say: the adapters' coercion, then the factory, then
   the parameterless constructor (every struct has one) win. A constructor with parameters is used only when no factory
   answers and either the type has no public parameterless constructor, or a key names a member that cannot be assigned
-  (a get-only property, a readonly field, the identity member) and that some candidate constructor takes. Engine objects
+  (a get-only property, a readonly field, an identity the host gives) and that some candidate constructor takes. Engine objects
   and abstract types stay refused; *instanced* types are built only by factories and parameterless constructors.
 * *Candidates* are the public constructors with at least one parameter, except the copy constructor (one parameter of
   the type itself that corresponds to no member) and constructors with by-reference (`ref`, `out`), pointer or stack-only
@@ -416,7 +451,7 @@ assigned like any member.
 | `sum/min/max/avg e` | terminal aggregate, same rules as the collection methods (`sum` of nothing → `0`). |
 | `group-by e` | replaces the stream by rows `{key, count}` (members `key`, `count`) in order of first appearance of the key; `null`/`missing` keys form one `null` group. Can be followed by `sort count desc`, `where count > 1`, etc. **Group items**: every group row also has the member `items`, the list of the group's items in stream order, so per-group aggregates are collection methods (§4.3): `group-by Category \| select key, count, avg = items.avg(Weight)`, `items.sum(Mass)`, `items.count(Enabled)`, `items.first().Name`. `items` is not a column (not encoded with the row); a key column named `items` takes precedence. Runtimes MAY keep the items only when the plan reads a member named `items`. A member missing on group rows gets a hint that shows `items.avg(…)` with the rows' own key columns (`group-by mat=(…) | select key` → `select mat, count, avg = items.avg(…)`; a missing key column is never offered as the member to aggregate). |
 | `group-by [n=]e, [n=]e ...` | several keys, or a named key: one row per distinct **combination** of key values, in order of first appearance, with one column per key — named like `select` columns (alias, or the key's source text: `group-by Folder, $type` → columns `Folder`, `$type`, `count`) — then `count`. Key values compare like `distinct` (lists by their elements: `group-by Tags` merges equal tag lists); `null`/`missing` values group as `null` per column. Keys are separated by commas or whitespace like `select` fields; computed keys need parentheses (`group-by Kind, big=(Mass > 10)`). Column names must be distinct (case-insensitive) and none may be `count` (`syntax-error` / `invalid-plan`). A single key without a name keeps the `{key, count}` form above. |
-| `describe` | terminal: schema of the distinct runtime types of the items (members, kinds, writability). |
+| `describe` | terminal: schema of the distinct runtime types of the items (members, kinds, writability). A scalar type has kind `scalar`, no members and, in .NET, as `literal` the JSON Schema of the literals it takes, text scalars (§8) with an example. |
 | `set p = e, ...` | mutation (§8). |
 | `call m(args)` | mutation: invoke an allowlisted method on each item (§8); a call of read-only methods may be followed by read stages over its rows (§8 "Reading call results"). |
 | `call q.m(args)` | mutation: invoke the method `m` of the one object the source expression `q` yields, once per item (source-qualified call, §8). |
@@ -471,22 +506,80 @@ member). Objects with **neither** an identity member nor a display member are va
 members, where nested identified objects become summaries and collections become the string
 `"<Type>[<count>]"`; structs → object of their public members (nested structs up to depth 2, deeper →
 `"…"`); lists → JSON array of encoded values (max `budgets.maxListItems`, default 20, then a
-trailing string `"…+N"`); maps → JSON object (string keys) of encoded values with the same limit. A list or map nested
+trailing string `"…+N"`); maps → JSON object of encoded values (a key's text is the one it is written by, §8 "Map keys") with the same limit (then `"…": "+N"`). A list or map nested
 inside itself (or nested more than 32 levels deep) encodes the repeated (or too deep) occurrence as the string `"…"`.
+`N` is the collection's own count when it states one, else the elements are counted within the budgets ("Reading
+collections", §10); where that does not reach the end (an endless or too long sequence) the number is unknown and the
+marker says so: `"…+?"`, `"…": "+?"`, `"<Type>[?]"`. A collection whose enumeration fails encodes the elements read before
+and then `{"$error": "getter-threw"}` (in a map under the key `"…"`), or that error alone when there is none. One encoded
+item or cell writes out at most 100 000 collections, structs and objects (nested lists of fresh lists multiply per level; what an adapter asks
+to be encoded counts too, at most 32 levels deep); the rest of it is `"…"`. Values that hold text or JSON encode as that content, bounded like any collection (.NET: `JsonElement`,
+`JsonDocument`, `JsonNode` as their JSON; `StringBuilder` and memory of characters as text;
+`Memory<T>` / `ReadOnlyMemory<T>` as the list of their elements), and their members are explicit-only (§13). A value of the runtime's reflection (a type, method, assembly) encodes as its name and its members are
+explicit-only (§13): through it everything loaded is reachable. So is a delegate: its text is what it calls, `"Door.Open"` (`"Door.Open +2"`: and
+two more; a lambda is `"Door.Start.lambda"`), never its target. Integers encode exactly (§12).
 Numbers: integral values without fraction; floats in shortest round-trip form of the *runtime's
 own precision* (a C# `float` 0.1f encodes as `0.1`, not `0.10000000149`; `(float)Math.PI / 2` as `1.5707964`, the
 shortest of the 9-digit forms, not `1.57079637`). Non-finite numbers encode as the strings `"NaN"`, `"Infinity"` and
 `"-Infinity"`. This JSON form is exact: it is what plans, receipts and hosts may parse back.
 
+**Results.** A host that shows a value as a whole, such as what a tool returned (.NET `RqlEngine.Present`), presents a *result*.
+It is encoded as above with these differences, because the agent may have no other way to read the data:
+
+* *Objects.* The **host's own objects** — an identity or liveness adapter covers their type, or an adapter chose its identity
+  member (§13) — are summaries wherever they stand when they have an identity member, and deeper than 3 levels. One whose identity
+  only an adapter gives, and that `ref()` gives back, is a summary where it is part of another value, so that the value can be given back; on
+  its own, as an element of a top-level list and inside another object of the host's it shows its `$ref` before its members. The others
+  show their members, within the limits of a query (what they hold can be queried). Every other object shows its members, the
+  top-level one (and each element of a top-level list) always. A *nested* object with an identity member (`Id`, `[RqlId]`) is a summary only when `ref()` of its
+  `$ref` gives back that very object; otherwise the summary would be all that is left of it. A top-level one that `ref()` gives
+  back shows its `$ref` before its members. The search (the host's lookup, or one walk of the sources per result) has a tenth of `timeoutMs`, which is not taken from
+  reading the result; what was not found by then shows its members.
+* *Types.* A value whose type is not the one its place declares (a member, what the host says a method returns, an element or entry of the list or map
+  *it* declares: an interface, a base class, any value) shows `"$type"` before its members: the name a literal (§4.5) names it by there, the short one where
+  it is unique among the subtypes of the place's type, else the full one; the full one where the place takes any value. Not the
+  host's objects, types that are not public, resources, excluded types and those of the runtime's own libraries, which such a literal does not build.
+* *Size.* A result is bounded by its size, not by its shape: up to a budget (.NET `EngineDefaults.MaxFullResultBytes`, 16 384) lists
+  and maps show all their elements and structs, objects and collections nest up to 32 levels. A result that passes it has the
+  limits of a query's values throughout (`maxListItems`, structs to depth 2) and objects and their collections to depth 3 (deeper:
+  a summary, `"<Type>[<count>]"`, with `?` for a count the collection does not state); `maxOutputBytes` drops whole items as for
+  a query, no item is longer than a value may be (below; at least the budget above), and what would be written past four times
+  `maxOutputBytes` for one item is `"…"`.
+* *Repetition.* An object inside itself, and every object after the first 2 000 of one item, is a summary, so objects that refer to
+  each other do not multiply.
+
+**Size of a value.** One value — an item, a cell, a scalar, a presented item — is at most `maxValueBytes` long (UTF-8 bytes of its
+compact JSON; a host setting, default 32 768 and never more than the host's `maxOutputBytes`; a request's `budgets.maxOutputBytes`
+replaces it; at least 1 024). The cells of a first row, which is always returned, share `maxOutputBytes` (at least 32 each). A longer value is shortened:
+
+* an object, a struct or a map keeps its members: those that are small are whole, the others share the room that is left, so a large one
+  hides no other. Members that have no room for their name and 32 bytes (a `$ref`: for all of it) are left out: `"…": "+N"`;
+* a list keeps its first elements, the first that does not fit has the room that is left (from 256 bytes on): `"…+N"`;
+* a text keeps its beginning: `"abc…+N"`, N in the units of `substring`;
+* a number that does not fit is `"…"`: a part of a number is another number. Keys and references are never shortened.
+
+N counts what is missing altogether, whatever limit left it out (`?`: not known; a collection whose enumeration failed keeps its
+error). A text of the host's that is exactly such a marker reads as one; a map's own key `"…"` gives way to it and is counted. The result gets one `output-truncated` warning that names
+the first places as paths and how to read the rest; `truncated` and `total` are about rows and items and stay as they are.
+
 **Display numbers.** Text meant for agents and people (the compact `table` encoding of the tool layer,
-`docs/agent-tool-contract.md`) prints every number with at most 15 significant digits, so a computed
-`0.1 + 0.2` shows as `0.3` (its JSON form stays `0.30000000000000004`); integral values print without fraction and
-non-finite values as `NaN` / `Infinity` / `-Infinity`. Numeric tuple text written by type adapters follows §13.
+`docs/agent-tool-contract.md`) prints the number: with 15 significant digits where those are the number (`1.50` prints `1.5`), else with all
+it has, so a literal copied from the text is that number (a computed `0.1 + 0.2` is `0.30000000000000004`); integral values
+print without fraction and non-finite values as `NaN` / `Infinity` / `-Infinity`. Numeric tuple text written by type adapters follows §13.
 
 `unchanged` (`set` receipts only): the number of no-op assignments left out of the rows (§8).
 
 `total` is the number of items/rows the pipeline produced; when it exceeds `budgets.maxRows`
-(default 50) only that many are returned and `truncated: true`.
+(default 50) only that many are returned and `truncated: true`. A host value presented as items (.NET `RqlEngine.Present`)
+whose end was not reached has no `total`: it is `truncated` with a warning (`output-truncated`, or `getter-threw` when its
+enumeration failed) saying how many items were read; the tool layer's header says "N of an unknown total".
+
+**Agent text.** What the compact text shows of a value with parts (`{…}`, `[…]`) is a value (§11 "Values"): given back it means the same, or it
+is refused with a reason; never another value. A text inside it is quoted exactly when it would not read back as that text without quotes: it
+reads back when it is a name that is no keyword (in any letter case), or a `$name` (texts that read as a number, `NaN` and `Infinity` too, are
+quoted as well). A key is quoted unless it is a name. An object is its reference (§7 "References as text"). What was left out stays without
+quotes and is refused: `…`, `…+3`, `error(getter-threw)`; a shortened text is its beginning and the marker, `"red dust"…+12`. A text on its own (a
+cell, an item, a scalar) is written as it is: it has no bounds to be read by, and who gives it gives that text.
 
 Runtimes MAY offer additional encodings at the tool layer (e.g. the compact text `table`
 format used for agents, see `docs/agent-tool-contract.md`); the JSON form above is the
@@ -507,8 +600,22 @@ conformance form.
 * A `ref()` text that is not a reference (no `Type#id` / `Type@n` form, typically an object name) is `stale-ref` too;
   its hint says that `ref()` takes a `$ref`, not a name, and how to find the object by name — the host's finder when
   the host names one (e.g. `unity.find("Floor")`), otherwise a `where Name == "…"` query.
+* **References as text.** An object is shown as `Enemy#12(Goblin)` (its `$ref` and its name), `Enemy#12` or, as JSON,
+  `{"$ref": "Enemy#12", "name": "Goblin"}`, and is taken in the same forms:
+  * inside a value (§11 "Values") `Enemy#12(Goblin)` without quotes is `ref("Enemy#12")`. The id ends at whitespace, quotes, `( ) { } [ ] , ; |`; the name
+    ends at the parenthesis that closes the first one and is followed by `,` `}` `]` `)` or the end, or is a string. Writers show such a
+    name as a string, and a reference that this does not read (an id with spaces) as its literal `{$ref:"…",name:…}`;
+  * where an object with identity, or a type with a coercing adapter (a reference type of the host), is expected (§8), a text that is a `$ref`, with or without the name, is that
+    object, before any adapter reads the text. The whole text is the reference, else what is before the name in parentheses it ends with; unlike for `ref()`, nothing else is left out. One that does not resolve is `coercion-failed`, never another reading of the text, when it has the name or some type of the
+    host's objects (or of the target) is called so; else it is a text as any other (`"Enemy#2"` may be a name). .NET also refuses a text that is a reference written as an expression once more (`"ref(\"Enemy#12\")"`) and, where an
+    object of the host's or an adapter's type is expected, a `$ref` that is no reference (`{$ref: "Lamp"}`);
+  * an object literal with a `$ref` of that form is that object for any target but a map, JSON, a struct, a type or member that a converter reads (§13) and a type with a member `$ref`: it resolves or is
+    `coercion-failed` (where any value is taken, only when some type of the host's objects is called so: else it is a map). Its other keys are what the result showed beside: `name` alone only says which object it is, as in the text; else they are the object's members with their current
+    values; one that says something else is `coercion-failed` (such a literal changes nothing; `set` does).
 * Object identity (for cycles, `distinct`, `==`) is reference identity in the owning runtime.
-* The identity member that backs `$ref` is always read-only through RQL (`readonly-member`).
+* The identity member that backs `$ref` is always read-only to `set` (`readonly-member`). A literal builds a new object, which has
+  no reference yet: it may set the member where it could be written, except when an adapter chose it or the type has an
+  identity or liveness adapter.
 
 ## 8. Mutations
 
@@ -544,13 +651,29 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   the host's hard ceiling (target limit, below). A value outside that range (`0`, `1001` with the default ceiling) is refused with `invalid-value` before anything runs, naming
   the limit argument (§10) and the range — never clamped, so a caller never believes it raised the limit when it did not.
 * `set p = e`: for each item, evaluate `e` against the item, coerce to the member type of `p`
-  (number→integral only if integral and in range; string→enum by enum name resolution, below; null only for nullable /
-  reference types; a list → list/array type, element by element with the element coercion and validation of a list
+  (number→integral only if integral and in range, number→floating-point only if the result is finite or the number was not; string→enum by enum name resolution, below; an integer→enum, its underlying value, with or without an entry (a converter of the enum decides instead, §13); null only for nullable /
+  reference types and structs whose adapter makes one of it; a list → list/array type, element by element with the element coercion and validation of a list
   literal: list literals, computed lists and any other list value (a host array or collection, another member's list;
-  never a string, a map or a type the host treats as an object, §13); object literal → map / constructed object, §4.5), then write. Writing through value types
+  never a string, a map or an enumerable object, §1.1; a value that is no list is never filled from one); text → a **text scalar** in the form
+  it is encoded (.NET: `DateTime` / `DateTimeOffset` in ISO 8601 only, the latter with its offset, `DateOnly` as `yyyy-MM-dd`,
+  `TimeOnly` as `HH:mm[:ss[.fffffff]]`, `TimeSpan` as `[d.]hh:mm:ss[.fffffff]`, `Guid`, `Uri`, `Version`; also as map keys
+  and in text), and an integer's digits → an integer type wider than 64 bits; any literal → a JSON type (.NET `JsonElement`,
+  `JsonNode`, `JsonDocument`; null is JSON null for `JsonElement`), text → `StringBuilder` / memory of characters, a list → memory of its elements; object literal → map / constructed object, §4.5), then write. A destroyed object or handle (§13) that a host's function,
+  variable or literal hands over converts as null, and so is refused where null is no value (a collection of the host's own is
+  passed as it is, destroyed elements included); in a value that a host evaluates on its own (a tool's argument, .NET
+  `TryEvaluateValue`) it is refused, for `null` is another value. Writing through value types
   (`Transform.Position.x = 1`) MUST write back the modified copy to every enclosing value-type
   member up to the first reference object. Target member must be writable and allowed by
-  policy (`readonly-member`, `permission-denied`). An indexed target (`set Tags[1] = "x"`) replaces an existing
+  policy (`readonly-member`, `permission-denied`); a member that only construction may set (.NET `init`, of structs and classes)
+  is `readonly-member`, also where a changed copy would have to be written back through it, and `describe` marks it
+  `"initOnly": true`. A member the host **denies** (marked read-only by an attribute, a registration or an adapter, or refused by the per-member
+  write policy) is not changed in part either: a path through it to what its value holds — an element, an entry, a member of a struct, and what lists,
+  maps and structs in it hold, up to the first object — is refused like the member itself (`readonly-member`, `permission-denied`; `set L[0]`,
+  `set M["k"]`, an entry that `get M` streams). A member that only cannot be assigned (a get-only collection) is changed in part as before,
+  and an object that a denied member names is another object. An item that is itself a list, a map,
+  an entry without a path or a part of one (`o.M`, `get Maps`, `get S | get M`, a computed `get`, `recurse`) does not say what holds it: the `set` is refused when a
+  member that is denied on any type met so far, and may hold parts, is named where the stream is read from (the source's path, `get`, `select`, `group-by`, `recurse`, host stages' arguments;
+  `recurse` without members and a computed index name every one). Another member that shows the same collection is not looked for. An indexed target (`set Tags[1] = "x"`) replaces an existing
   element; an index out of range is `invalid-plan`, with a hint to assign the whole list instead
   (`set Tags = append(Tags, "x")`, `insert(…)` or a list literal).
 * `call m(args)`: only methods allowlisted by the runtime policy; arguments coerced as above. A method MAY declare a
@@ -584,8 +707,12 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
      with no extra overload. An overload that takes the literal itself (one object, struct or map parameter) wins over
      binding by name; a literal next to other arguments is never bound by name.
 
-  Both steps first run without constructors that bind arguments (§4.5 "Constructors"); when no overload fits and a literal
-  needed one, they run again with them.
+  Conversions that were added later choose later, so a call that resolved without them always resolves the same way: both steps
+  first run without constructors that bind arguments (§4.5 "Constructors"), conversions of text to text scalars (map keys too) and
+  to numbers wider than 64 bits; when no overload fits and a value needed one of them, they run again with them; and then, when a
+  value needed one, with converters (§13 "Serializer attributes"), JSON, text buffers and memory, numbers of enums without an entry
+  and the keys of other types (booleans, characters, half floats, nullables, structs, objects; "Map keys" below). The same order
+  decides between equal constructors (§4.5).
 
   Validators, batch validation, the before-write hook, receipts (`method` is the chosen overload's signature) and
   dry runs are the same whichever way the arguments were bound. When no overload fits, the stage fails with
@@ -661,8 +788,8 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   row per entry: `$ref` is the owner of the change (the nearest enclosing object, §13) and `member` the written path.
   `call` on entries is `invalid-plan` (call the values: `… | get Value | call …`).
 * **Enum name resolution**: a string meets an enum type (a write coercion, a map key, a comparison) and is resolved
-  to one entry. Leading and trailing spaces are ignored; integer text is the underlying value (writes accept only
-  defined values, or any combination for a flags enum); a runtime whose enums support flags MAY accept a comma-separated
+  to one entry. Leading and trailing spaces are ignored; integer text is the underlying value, in the range of the underlying type (a value without an entry too: results show it as that
+  number); a runtime whose enums support flags MAY accept a comma-separated
   list of names, each resolved by these rules. Otherwise the first step that finds a candidate decides:
   1. an entry name equal to the text (ordinal, case-sensitive), or a host alias equal to it;
   2. when the text is qualified — `Type::Name`, or `Type.Name` when it has no `::` — the steps 1, 3 and 4 run on the
@@ -680,6 +807,14 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   steps, and a lenient step never picks between two entries. **Host aliases**: a host MAY declare alias names for
   enum entries (an engine's display names, `"Fill"` for `HAlign_Fill`); they take part in steps 1 to 3 like entry
   names (not in step 4), encoding still uses the entry name.
+* **Map keys** have one text (except for classes with a `ToString` of their own, below): the one results show (§6, and `$path`) is
+  the one a literal and a path name the key by. A path finds it among the map's keys and builds nothing.
+  Scalars have their own text (`"true"`, `"1.5"`, enum names, the text scalars' forms; an integer key takes no fraction). A value whose type adapter encodes it
+  as text or a number has that (`"(1, 2, 3)"`), read back by the adapters' coercion; a key of another struct its members as
+  JSON (`"{\"X\":1,\"Y\":2}"`), read back as an object literal (objects in it are their `$ref`,
+  and one longer than a whole result, §6, is shortened like a query's value, which names no new key); an object its `$ref`, which resolves to that object. In .NET a class
+  with its own `ToString` and neither identity nor adapter is shown by that text, which names no key. A host's text coercion (below)
+  reads keys too. A text that is none of these is `coercion-failed` (`invalid key '…'`).
 * **Host text coercion**: a host MAY register a text coercion that converts a string written to a struct or object
   type that no type adapter coerces (an engine's own text form, `"(Minimum=(X=0.5,Y=0),Maximum=(X=0.5,Y=0))"`). It
   runs after the adapters and before the built-in rules, on every write coercion (`set`, `call` arguments, object
@@ -692,7 +827,16 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   removed by the same `call`. Per-target validators (§13) still run first.
 * **All-or-nothing**: every target and assignment is resolved and coerced before any write. If
   more than `budgets.maxMutationTargets` items reach the stage → `mutation-limit`,
-  nothing written. If a write fails midway the runtime MUST restore already-written values.
+  nothing written. If a write fails midway the runtime MUST restore already-written values. **Write-only members** (§3) have
+  no old value to restore: their assignments are written after all others of the stage (in their own order), so whatever
+  fails among the others leaves them alone, and when one of them fails the others are restored and the error names the
+  write-only members that could not be. A `set` that also assigns what a write-only member is reached through (`set A.W = 1,
+  A = B`) is `invalid-plan`: the order the query means would be lost. So is one that assigns a part of what it assigned before (`set A = B, A.X = 1`,
+  however the place is written): the part was checked on the old value, and what is put back would reach the new one; the parts of a struct
+  (`set Pos = (1, 2, 3), Pos.x = 5`) are no such parts. A write that reaches another object than the planned one, because an earlier write changed what a
+  getter returns, is checked again on that object before it is made. Once every write is made the change is reported as made: what cannot
+  be shown or compared in time is an error in its cell or a listed change, never a failed query (.NET). Write-only members are not partially writable (`set W.x = …` is `writeonly-member`: assign the
+  whole value).
 * **Target limit**: the limit guards the *breadth* of a change — a filter that is wider than intended (a forgotten
   `where`, a name that matches more than expected) — not its correctness: resolution, coercion, validation, batch
   validation, the host's before-write hook (e.g. one undo step for the whole stage), rollback on failure and dry runs
@@ -717,7 +861,9 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   clamped back to the old value is not, it stays listed so the caller sees that it did not take; a no-op is still
   written (setters and host hooks see it) and omitted from `rows`, and the result's `unchanged` field counts the omitted assignments (absent when none), so
   `set y = (y < 0 ? 0.5 : y)` over 40 items reports the 4 that changed plus `unchanged: 36`. A receipt with no rows but
-  `unchanged > 0` is not an empty mutation (the typo rule above does not apply).
+  `unchanged > 0` is not an empty mutation (the typo rule above does not apply). The row of a write-only member has the
+  text `"(write-only)"` as `old` and the planned value as `new` (nothing is read back), and is never a no-op; in the host's
+  records the old value is null and marked unknown (.NET `MutationRecord.OldKnown`), since writing it back cannot undo the change.
   After the writes, `new` is the value **read back** from each written member, i.e. what the host actually stored (a
   setter or the host may clamp, normalise or ignore a value: `set mass = -1` can report `1E-07`, an unknown tag can
   keep the old one). On a dry run nothing is written and `new` is the planned (coerced) value. If the read-back fails,
@@ -750,8 +896,28 @@ Budgets (request-level, all optional, runtime may clamp to its own hard caps):
 | `maxListItems` (per encoded list) | 20 | truncation marker |
 | `maxDepth` (recurse cap) | 16 | clamp + warning |
 | `timeoutMs` | 2 000 | `timeout` |
-| `maxOutputBytes` | 65 536 | truncation of rows + warning `output-truncated` |
+| `maxOutputBytes` | 65 536 | truncation of rows + warning `output-truncated`; also the size of one value when a request gives it (§6 "Size of a value", host default 32 768) |
 | `maxMutationTargets` | the host's (20 unless set, §8) | `mutation-limit` |
+
+**Reading collections.** Every collection a query reads — a source, a nested list or map, a collection method's argument,
+a comparison, a key, an index, a list being written, the fallback search of `ref()`, the output — is bounded; a lazy
+sequence may be endless.
+
+* *Evaluation* fails with `budget-exceeded` after `maxVisited` elements of one collection (a stream reports its own
+  `maxVisited`), and with `timeout` when reading takes longer than the query may: an answer from a part of a collection
+  would be wrong. Collections of the runtime's own library that are stored and read without running host code (arrays,
+  .NET `List<T>` / `HashSet<T>` / `Dictionary<K, V>`, JavaScript `Set` / `Map`) are finite: they are not counted, only timed
+  where they nest. What needs a part only reads that part (`first`, `[0]`, `any`, `contains`, `==` up to the first
+  difference).
+* *Output* never fails for it: it shows what fits and says what it does not know (§6). What it reads only to count is
+  bounded by `maxVisited` for the whole result, and reading for the output has a time allowance of its own (`timeoutMs`).
+* *Failing enumeration*: a collection the query named fails the query with `getter-threw` naming the collection's type and
+  the exception; one that generic `recurse` found by itself gives the elements before and the `getter-threw` warning, like
+  a getter that throws; the `ref()` search skips the rest of it.
+* *`ref()` search*: a collection that is not stored and longer than `maxVisited` is left out of the search, which goes on.
+
+A single element that never comes (a blocking enumerator or getter) is out of scope: the runtime does not interrupt host
+code.
 
 Budget hints: the hints of `budget-exceeded` and `timeout` advise raising a budget (`budgets.*`) only when the host
 declares that its callers can pass request budgets (default: they can); hosts whose tools take no budgets argument turn
@@ -780,7 +946,7 @@ are a closed set per release (package 0.2.0 added `call-threw`, `function-threw`
 `unknown-meta`, `type-mismatch`, `arity`, `div-by-zero`, `getter-threw` (a member read threw), `call-threw` (a `call`ed
 method threw, §8), `function-threw` (an extension function threw, §9), `hook-threw` (warning: a host committed hook
 threw, §13), `invalid-regex` (§4.1), `stale-ref`,
-`permission-denied`, `readonly-member`, `coercion-failed` (a value cannot be converted to the member type),
+`permission-denied`, `readonly-member`, `writeonly-member` (a write-only member was read or written in part, §3), `coercion-failed` (a value cannot be converted to the member type),
 `invalid-value` (the value converts, but the host's validation of the member rejects it, §13), `mutation-limit`, `budget-exceeded`,
 `timeout`, `output-truncated`, `unsupported`, `internal-error` (a runtime bug surfaced as a diagnostic instead of
 a crash), `no-match` (warning: an `x is T` test was false
@@ -835,8 +1001,9 @@ alias produces it, no other read of the name found it and the host's known-membe
 
 ## 11. Lexical conveniences (normative)
 
-Parsers MUST bound expression nesting (reference: 100 levels) and operator count (reference: 1000) and
-report `syntax-error` beyond them; numeric literals must be finite; select aliases may not start with `$`.
+Parsers MUST bound expression nesting (reference: 30 levels), operator count and path length (reference: 1000) and the depth of the expression itself, which
+chains of operators and calls add to (100 levels), and report `syntax-error` beyond them; codecs and executors take plans of at most 100 levels, too (`invalid-plan`). No recursion over a text, a plan or a value may overflow the stack of a
+256 KB thread; a runtime refuses what the stack of the thread it runs on has no room for with the same errors, below these limits; numeric literals must be finite; select aliases may not start with `$`.
 
 Numbers in RQL text use ASCII digits only. In QueryPlan JSON an integer field accepts any JSON number with an integral value (`2` and `2.0`), never `2.5`.
 
@@ -860,6 +1027,9 @@ hint names the line and says to end the query before it with `;` (§14) or to ru
 
 These never appear in canonical plans; plans only contain the core operators.
 
+**Values.** Hosts take values outside of a query, such as tool arguments (.NET `TryEvaluateValue`): one expression, in which a bare word
+and a `$name` are their text and references may be written as they are shown (§7 "References as text").
+
 ## 12. Portability decisions (resolving runtime questions)
 
 Recorded from the TypeScript and C++ ports (`typescript/SPEC-QUESTIONS.md`, `cpp/SPEC-QUESTIONS.md`).
@@ -873,6 +1043,7 @@ Recorded from the TypeScript and C++ ports (`typescript/SPEC-QUESTIONS.md`, `cpp
 | `$type` of scalars/collections | Portable only for objects, structs and enums (the short declared type name). For scalars and collections it is runtime-specific. |
 | Session handles without a liveness hook | Hosts SHOULD provide liveness. Without it a runtime MAY re-validate `Type@n` by reachability over owning members (an object only reachable through references then reports `stale-ref`). |
 | Integers in JSON | Any JSON number with an integral value (`2`, `2.0`) — in plans and budgets. |
+| Digits beyond a double | Numbers are doubles. A runtime with wider integers (.NET) keeps an integer literal that no double holds exactly (in text and in plans), compares and converts two integers by their own values and encodes integers exactly. A literal of more than 15 digits keeps them besides the number (.NET; nested in other literals and in plans too), so a decimal (28 digits), an integer of any width, a map key or JSON it is written to gets every digit, and a whole number beyond 2^53 is compared with them where they are a whole number too (however it is written: `1e20`, `5.0`); everything else, host functions and adapters included, sees the double. Arithmetic and aggregates are in doubles. TypeScript and C++ read such literals as the nearest double (feature matrix): portable plans pass such ids as text through a host function. |
 | List assignment | Uses the runtime's natural semantics (alias in .NET/JS, copy in C++). Portable callers must not rely on aliasing. |
 | Extension stages | SHOULD be lazy (pull-based) so `first` bounds work; a runtime whose extension contract materializes input must say so. |
 | `maxOutputBytes` | Advisory size budget in UTF-8 bytes of the compact JSON encoding; runtimes may approximate within ±10%. |
@@ -896,14 +1067,14 @@ templates in the reflection layer) only implement the exact / base / interface t
 
 | Capability | Contract |
 |---|---|
-| Members | Applied from the least to the most specific adapter, so a subclass adapter refines a base adapter. Can **add** virtual members (name, declared type, getter, optional setter with validation, description), **hide** members, keep **only** a whitelist, include **non-public fields** by predicate (e.g. Unity `[SerializeField]`), mark members read-only, non-owning reference, or **explicit-only** (never read implicitly: not by generic `recurse`, inline encoding, ref search or snapshots — only when a path names it; `describe` lists it with `"explicitOnly": true`). Hidden members are unreadable AND unwritable (reads → `unknown-member` warning, writes → `unknown-member` error). Virtual members are non-owning by default (computed values are not structural children). Identity and display members are chosen among non-explicit-only members (they are read for every `$ref` and summary). Configuring a member that does not exist — including `hide` / `only` with an unknown name — is a host bug and fails the query with `internal-error`. |
+| Members | Applied from the least to the most specific adapter, so a subclass adapter refines a base adapter. Can **add** virtual members (name, declared type, getter, optional setter with validation, description), **hide** members, keep **only** a whitelist, include **non-public fields** by predicate (e.g. Unity `[SerializeField]`), mark members read-only (what they hold too, §8), non-owning reference, write-only (a virtual member with a setter and no getter, §3), or **explicit-only** (never read implicitly: not by generic `recurse`, inline encoding, ref search or snapshots — only when a path names it; `describe` lists it with `"explicitOnly": true`). An existing member can be **wrapped**: other accessors or an additional validation (before the member's own, which still runs), and everything else as it was, "read-only" included; a plain struct's members too (the setter writes the copy that is written back). A literal built by a constructor is validated once it is built (what the object then holds, where the parameter has another type). A wrapper may read null; where the member has no null it cannot be set then (`invalid-value`: a failed change could not restore it). Hidden members are unreadable AND unwritable (reads → `unknown-member` warning, writes → `unknown-member` error). Virtual members are non-owning by default (computed values are not structural children). Identity and display members are chosen among non-explicit-only members (they are read for every `$ref` and summary). Configuring a member that does not exist — including `hide` / `only` with an unknown name — is a host bug and fails the query with `internal-error`; one that an adapter configured before removed is configured already (nothing changes), except as identity or display. |
 | Methods | Add callable methods (name, typed parameters with optional defaults, result type, description, optional validator, §8) invoked by the `call` stage exactly like host-allowlisted methods: arguments are coerced to the parameter types (adapter coercion applies), overloads are chosen by arity then coercibility, results go to the receipt, `dryRun` invokes nothing, and calls are not rolled back. Runtimes with method reflection MAY also expose existing host methods by name (for engine types that cannot be annotated) and hide methods. `describe` lists every callable method as `name(type param, …)` plus the description. |
 | Virtual maps | A member whose value is a string-keyed map defined by the adapter: the owner's keys, per-key get, optional per-key set and validation. An optional per-key existence test avoids scanning the keys on lookups. Reads and writes use the ordinary map paths (`M["k"]`, `set M["k"] = v`): values are coerced to the declared value type, validation runs before any write (`invalid-value` with the reason), writes take part in rollback, a map without setter is `readonly-member`, writes go to existing entries only (an absent key is `invalid-value` "no entry", because a new entry could not be
 removed again on rollback), and entries are never removed. Schemas show the type as `Dictionary<string, T>`. |
 | Encode | Replace the output encoding of values of the type (first adapter that encodes wins). |
 | Coerce | Convert a value supplied by a query (literal, list, other type) to the type on writes (`set`, `call` arguments). Values already of the target type bypass it. A failure carries a reason → `coercion-failed`, reason in the message. |
 | Compare | Equality and/or ordering of a value of the type with any other value (first adapter of the left operand that answers wins, then of the right operand with the result mirrored). Ordering applies everywhere values are ordered: comparison operators, `sort`, `min` / `max` (which also accept values whose type has an ordering adapter). An adapter typically coerces the other operand, so `Pos == "(1, -1)"` works. |
-| Identity / liveness | Stable id for `$ref`, resolution of `Type#id`, and an `IsAlive` verdict. A destroyed object (the liveness verdict — first answering adapter, then the host's liveness hook; only objects, never collections, maps, structs or scalars, are asked — is "not alive", e.g. Unity's fake-null) **reads as null everywhere**: the conversion happens where values enter expressions (member reads, list / map elements, sources), so `== null` / `is null` / `coalesce` / sort / `distinct` / encoding all see `null`, members of it read as members of null (no getter runs), stream expansion skips it like a null element (collection methods still see the `null`, e.g. `targets.any($ == null)`), it is therefore never a mutation target, and `ref()` to it is `stale-ref`. Adapters may choose the **identity** and **display** members by name (e.g. Unity's lowercase `name`). A type with an identity or liveness adapter is an **engine object** by default: object literals never construct it (§4.5) unless its literal kind says otherwise (below). |
+| Identity / liveness | Stable id for `$ref`, resolution of `Type#id`, and an `IsAlive` verdict. A destroyed object (the liveness verdict — first answering adapter, then the host's liveness hook; only objects, and structs that a liveness adapter covers (handles; adapters alone are asked about those), never collections, maps, other structs or scalars, have one — is "not alive", e.g. Unity's fake-null) **reads as null everywhere**: the conversion happens where values enter expressions (member reads, list / map elements, sources), so `== null` / `is null` / `coalesce` / sort / `distinct` / encoding all see `null`, members of it read as members of null (no getter runs), stream expansion skips it like a null element (collection methods still see the `null`, e.g. `targets.any($ == null)`), it is therefore never a mutation target, and `ref()` to it is `stale-ref`. Adapters may choose the **identity** and **display** members by name (e.g. Unity's lowercase `name`). A type with an identity or liveness adapter is an **engine object** by default: object literals never construct it (§4.5) unless its literal kind says otherwise (below). |
 | Literal construction | The **literal kind** of a type (§4.5): *engine* (never built from a literal), *value* (built from it) or *instanced* (built as a subobject of its outer), and optionally a **factory** that builds an empty value of a concrete type given its outer (null where there is none: a value-kind literal outside any object). The kind of a type is the first answer of: the host's **literal-kind hook** (type → kind or no answer); the adapters (most specific first); otherwise *engine* for a type with an identity or liveness adapter and *value* for every other type. The host's older **literal-construction hook** (type → yes / no / no answer) then overrides: *no* makes the type *engine*, *yes* makes an *engine* type *value*. The factory is the host's (type, outer → value or no answer), then the adapters' (most specific first), then the type's default constructor. A host MAY also supply the **refusal advice** for engine objects per type (§4.5). Hosts mark value-like engine types (asset resources built fresh: Godot `Resource`, Unity assets that are values) *value* and owned inline subobjects (Unreal `EditInlineNew` / instanced objects) *instanced*; scene objects stay *engine*. |
 | Write-back | A member can be marked **copy-on-read** (its getter returns a copy, e.g. Unity's `Renderer.sharedMaterials`, `Gradient.colorKeys`): writes into its value are assigned back through the member's setter exactly like value types (§8), with the same writability rules and rollback. A value type can be marked **writes-through** (a handle to shared state, e.g. Unity's `ParticleSystem.MainModule`): writes to its copies are live, so no write-back to the owner happens, get-only owners are fine, virtual setters on it are allowed, and its values may be mutation targets. |
 | Exclusion | Hide members by predicate (e.g. every `[Obsolete]` member), and engine-wide exclude member **types** (a member is dropped when its type, element type or a generic argument matches), e.g. delegates, native pointers or assemblies that must never be touched. |
@@ -933,12 +1104,12 @@ format across engines):
 
 Writes through adapter members keep the all-or-nothing guarantee: old values are read through the member getter before
 any write and restored through its setter on failure — including the write whose setter threw, since a setter may change
-state before throwing. Adapters SHOULD make virtual setters round-trip their getter;
+state before throwing; write-only members are the exception (§8). Adapters SHOULD make virtual setters round-trip their getter;
 a lossy member (`set(get())` changes state, e.g. the fixture's case-folding `title`) restores only what its getter
 exposes. Validation runs while the mutation is planned, before any write, and rejects with a reason
 (→ `invalid-value`, naming the value as the query wrote it, e.g. `invalid value 99 for 'layer'`; a member validated while an
 object literal is constructed fails that construction with `coercion-failed`); a setter that throws at write time triggers the rollback. Virtual setters on value types are
-rejected at configuration (they would write to a copy).
+rejected at configuration (they would write to a copy); a wrapped member's setter gets the copy that is written back.
 
 **Host write hooks.** Hosts may observe mutations: a *before-write* hook receives every planned change (item, owner,
 member, old, new; for `call` the method) after planning and before any write, and may veto by failing
@@ -989,6 +1160,45 @@ from the target is `coercion-failed`, and so is a lookup that fails (its message
 eagerly (it then counts like a builder-registered type: `"$type"`, known names, schemas). .NET and TypeScript need no
 hook: .NET already sees every loaded type, and TypeScript registration (`TypeModel.register`, which `"$type"` and
 construction need) is public and callable at any time; it clears the subtype cache.
+
+**Serializer attributes** (.NET only; on unless the host switches them off: `RqlEngine.SerializerAttributes`). A type
+written for System.Text.Json means here what its author said. The rules concern **whole values**: literals, arguments and
+values shown in full. A path names the member itself: `select X`, `where X …` and `set X = …` read and write the member
+(not through its converter, whether it is ignored or not); only a value that the member's type refuses is given to its converter, so `set` takes what a result shows of it, too.
+
+* *Converters.* A class, struct, enum or interface with `[JsonConverter]` (also a derived attribute), and a member with
+  it, is read and written by that converter, wherever the value occurs: alone, nullable, in collections, as a map's key,
+  as a member or constructor parameter of another type. It is the **last adapter**: adapters that coerce (or the host's
+  text coercion), then adapters that encode, answer first, each for its own direction; types that literals never build (engine objects) and types with a
+  factory adapter are not read by it, and a type with an identity or liveness adapter is not written by it.
+  It gets a copy of the host's serializer options (`RqlEngine.JsonOptions`). It is used even where those have a converter for the type
+  (one for every enum, say), which System.Text.Json would prefer to a type's own; values nested in what it reads and writes are the serializer's.
+  * *Reading.* The value as JSON: numbers, text, booleans, lists, maps, object literals, enums (their names), text scalars, text
+    buffers, JSON values, values with a converter (what it writes). Any other object or struct is refused, never taken by its members. `null` is the converter's only for a struct; else it is null. A value that already is of the type bypasses it, except, for a member with a converter of its own,
+    text, booleans, doubles, lists and object literals (a live text cannot be told from a literal).
+    A converter that throws, makes a value of another type, cannot be created or cannot run on this runtime is `coercion-failed`
+    naming it; nothing is ever built member by member instead. `"$type"` naming a subtype with a converter passes the other keys to it.
+    Enums keep their entry names (§8): the converter is asked first, then the texts and numbers it writes its entries as (which keys and comparisons ask first), then the names.
+  * *Writing.* The converter of the runtime type, else of its nearest base class, else of its only interface that has one.
+    Lists in what it writes are bounded like any other. One that throws is `error(getter-threw)` (an enum's entry is then its name), and fails `Present` when it is the presented value itself.
+  * *Members.* All members of such a type are explicit-only, and only a member marked as identity or display (by attribute or
+    adapter) is one; `==` uses the type's own equality. Literals have no keys for it (`LiteralShapes` is empty), and `describe` shows as `literal` that
+    its converter decides. An enum's `values` are the texts its converter writes.
+  * *When it runs.* As often as a constructor would: once per value written, dry runs included, never while an overload is
+    only checked (§8: there any value that has a JSON form passes), and only after no overload took the value without it.
+* *Ignored members.* `[JsonIgnore]` (condition `Always`; the other conditions change nothing), Newtonsoft's `[JsonIgnore]` and
+  `[IgnoreDataMember]` make a member explicit-only, no key of a literal and no constructor parameter that can be named
+  (`coercion-failed`, "marked [JsonIgnore]"); it stays readable and settable by path. An `[RqlId]` / `[RqlDisplay]` mark on it
+  still holds. A `[NonSerialized]` field is no member.
+* *Names.* A literal's key may also be the `[JsonPropertyName]` (or Newtonsoft `[JsonProperty]` name) of a member, any case,
+  where no member (and no parameter of the constructor) has that name and only one has it as its JSON name. Results and `describe` show the member's own name.
+* *`[JsonInclude]`* on a public property whose setter is not public: a literal may set it, a path may not. On non-public
+  members: nothing. *`[JsonRequired]`*: nothing (a key left out is a zero, §4.5). *`[JsonExtensionData]`*: an ordinary map
+  member; unknown keys stay errors. *`[JsonConstructor]`*: §4.5.
+* *`[JsonDerivedType]`*: a discriminator (text or integer) of the target type is accepted as `"$type"`, and under the name
+  `[JsonPolymorphic]` gives it where that is no member's. Results do not show it.
+* Newtonsoft's `[JsonConverter]` on a type is **not run**; the host is told once per type (`RqlEngine.TypeWarning`) that it
+  needs an adapter. On an enum `StringEnumConverter` needs none.
 
 **Listing.** Engines list their registered adapters in registration order (.NET `RqlEngine.Adapters`, TypeScript
 `engine.adapters`, C++ `Engine::adapters()`). The members of adapters' target types, adapter-defined members included,

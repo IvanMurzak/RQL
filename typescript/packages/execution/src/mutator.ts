@@ -1,10 +1,10 @@
 /** Permissioned, all-or-nothing `set` / `call` (spec §8). Port of dotnet/Rql.Execution/Mutator.cs. */
-import { RqlError, formatNumber, segmentToString, terminalNotLast, type CallStage, type PathExpr, type QueryResult, type Segment, type SetStage } from '@rql/contracts';
-import { findMapKey, isMapLike, mapGet, type MapLike } from './collections.js';
+import { RqlError, formatNumber, segmentToString, terminalNotLast, type CallStage, type Expr, type PathExpr, type QueryPlan, type QueryResult, type Segment, type SetStage } from '@rql/contracts';
+import { findMapKey, isMapLike, listItems, mapGet, type MapLike } from './collections.js';
 import { describeValue, equal, type Compiler, type Eval } from './compiler.js';
 import type { Encoder } from './encoder.js';
 import { errorMessage, type Exec } from './exec.js';
-import type { MutationRecord, TextCoercion } from './engine.js';
+import type { MutationRecord, RefResolution, TextCoercion } from './engine.js';
 import type { Item } from './pipeline.js';
 import { adapterName, firstAnswer, type LiteralKind } from './adapters.js';
 import { closestParameter, memberHint, nestedMembers, typeNameHint } from './suggest.js';
@@ -42,13 +42,26 @@ interface PlannedWrite {
   new: unknown;
   /** The coerced value the query asked for (`new` becomes the read-back after the write). */
   planned: unknown;
+  /** What the last segment is a part of, as it was checked. */
+  containers: readonly object[];
+  /** What each segment names: a member, a key, an index. */
+  steps: readonly string[];
+  /** Refused when it was to be written: there is nothing to put back. */
+  refused: boolean;
+  /** The member is write-only: there is no old value (spec §8). */
+  writeOnly: boolean;
 }
 
 abstract class Slot {
+  /** What the segment names in its container, however it is written. */
+  abstract step(container: object): string;
   abstract readonly type: TypeRef;
   abstract get(container: object): unknown;
   abstract set(container: object, value: unknown): void;
   writable(_x: Exec): boolean {
+    return true;
+  }
+  get canRead(): boolean {
     return true;
   }
   /** Adapter validation of a coerced value before any write: rejection reason or undefined. */
@@ -61,6 +74,10 @@ abstract class Slot {
   get denyReason(): string {
     return '';
   }
+  /** The host says that what is read here is not changed, in part neither: not only a place that cannot be assigned. */
+  denied(_x: Exec): boolean {
+    return false;
+  }
 }
 
 class MemberSlot extends Slot {
@@ -70,6 +87,9 @@ class MemberSlot extends Slot {
     readonly m: MemberAccessor,
   ) {
     super();
+  }
+  step(): string {
+    return 'm' + this.m.name;
   }
   get type(): TypeRef {
     return this.m.type;
@@ -84,6 +104,9 @@ class MemberSlot extends Slot {
   override validate(container: object, value: unknown): string | undefined {
     return this.m.validate?.(container, value);
   }
+  override get canRead(): boolean {
+    return this.m.canRead;
+  }
   override writable(x: Exec): boolean {
     if (!this.m.canWrite) return false;
     const policy = x.engine.mutations.canWrite;
@@ -93,6 +116,11 @@ class MemberSlot extends Slot {
     }
     return true;
   }
+  override denied(x: Exec): boolean {
+    if (this.m.writeDenied) return true;
+    const policy = x.engine.mutations.canWrite;
+    return policy !== undefined && (this.policyDenied = !policy(this.declaring, this.m));
+  }
   override get denyCode(): 'readonly-member' | 'permission-denied' {
     return this.policyDenied ? 'permission-denied' : 'readonly-member';
   }
@@ -101,12 +129,68 @@ class MemberSlot extends Slot {
   }
 }
 
+/** The names by which a plan may read what its last stage gets, its source's own excepted; `any`: there may be any other. */
+function streamNames(plan: QueryPlan): { names: string[]; any: boolean } {
+  const names = new Set<string>();
+  let any = false;
+  const add = (e: Expr, skip = 0): void => {
+    switch (e.kind) {
+      case 'path':
+        for (const s of e.segments.slice(skip)) {
+          if (s.kind === 'member') names.add(s.name);
+          else if (s.kind === 'key' && typeof s.key === 'string') names.add(s.key);
+        }
+        if (e.on !== undefined) add(e.on);
+        break;
+      case 'op':
+        any ||= e.op === 'index';
+        e.args.forEach((a) => add(a));
+        break;
+      case 'call':
+        e.args.forEach((a) => add(a));
+        if (e.on !== undefined) add(e.on);
+        break;
+      case 'list':
+        e.items.forEach((i) => add(i));
+        break;
+      case 'object':
+        e.entries.forEach((i) => add(i.value));
+        break;
+    }
+  };
+  add(plan.source, plan.source.kind === 'path' && plan.source.on === undefined ? 1 : 0);
+  for (const s of plan.stages) {
+    switch (s.kind) {
+      case 'expr':
+        if (s.op === 'get' && s.expr !== undefined) add(s.expr);
+        break;
+      case 'select':
+        s.fields.forEach((f) => add(f.expr));
+        break;
+      case 'group-by':
+        s.keys.forEach((k) => add(k.expr));
+        break;
+      case 'recurse':
+        if (s.via === undefined) any = true;
+        else s.via.forEach((v) => add(v));
+        break;
+      case 'generic':
+        [...s.args, ...Object.values(s.named)].forEach((a) => add(a));
+        break;
+    }
+  }
+  return { names: [...names], any };
+}
+
 class ListSlot extends Slot {
   constructor(
     private readonly index: number,
     readonly type: TypeRef,
   ) {
     super();
+  }
+  step(container: object): string {
+    return 'i' + this.idx(container as unknown[]);
   }
   private idx(l: unknown[]): number {
     return this.index < 0 ? l.length + this.index : this.index;
@@ -128,6 +212,9 @@ class MapSlot extends Slot {
     readonly type: TypeRef,
   ) {
     super();
+  }
+  step(): string {
+    return 'k' + typeof this.key + String(this.key);
   }
   get(container: object): unknown {
     const m = container as MapLike;
@@ -439,7 +526,8 @@ export class Mutator {
           throw new RqlError(nv.code === 'stale-ref' ? 'stale-ref' : 'coercion-failed', `value for '${lbl}' on ${itemRef} failed: ${nv.detail ?? nv.code}`);
         }
         const resolved = this.resolve(root, segments);
-        const { slot, container } = resolved;
+        const { slot } = resolved;
+        const container = resolved.containers[resolved.containers.length - 1]!;
         const owner = holder !== undefined && resolved.owner === root ? holder : resolved.owner;
         if (!slot.writable(x)) throw new RqlError(slot.denyCode, `'${lbl}' on ${itemRef} is not writable${slot.denyReason}`);
         // The outer of an instanced literal is the owning object, never a map, list or struct (spec §4.5).
@@ -449,42 +537,82 @@ export class Mutator {
         // Validation runs while the mutation is planned, before any write (spec §13).
         const rejected = slot.validate(container, co.value);
         if (rejected !== undefined) throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: ${rejected}`);
-        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old: safeGet(slot, container, lbl), new: co.value, planned: co.value });
+        const old = slot.canRead ? safeGet(slot, container, lbl) : undefined;
+        // A wrapper reads null where there is no value (spec §13 "Members"): null could not be put back.
+        if ((old === null || old === undefined) && slot instanceof MemberSlot && slot.m.isNeverNull)
+          throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: the member has no value now, which a failed change could not restore`);
+        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, containers: resolved.containers, steps: resolved.steps, refused: false, writeOnly: !slot.canRead });
       }
     }
 
+    // A part of something that the same set assigns before it (write-only members are written last) would be written into another
+    // object than the one that was checked, and put back into it (spec §8). Parts of a struct are parts of the same owner.
+    const isStruct = (v: unknown): boolean => typeof v === 'object' && v !== null && x.types.infoOf(v).kind === 'struct';
+    const byItem = new Map<object, PlannedWrite[]>(); // only writes from one object can be parts of each other
+    for (const w of writes) byItem.get(w.item)?.push(w) ?? byItem.set(w.item, [w]);
+    for (const group of byItem.values()) {
+      group.forEach((w, i) => {
+        if (w.steps.length === 1) return;
+        for (const [k, o] of group.entries()) {
+          if (o.writeOnly || (!w.writeOnly && k >= i) || o.steps.length >= w.steps.length) continue;
+          if (!o.steps.every((s, n) => s === w.steps[n])) continue;
+          if (!w.writeOnly && isStruct(o.planned) && isStruct(w.containers[w.containers.length - 1]) && o.owner === w.owner) continue;
+          throw new RqlError(
+            'invalid-plan',
+            w.writeOnly
+              ? `'${w.label}' is write-only and written last, but '${o.label}' is assigned in the same set; nothing was changed`
+              : `'${w.label}' is a part of '${o.label}', which is assigned before it in the same set; nothing was changed`,
+            undefined,
+            'use two statements, in the order you mean',
+          );
+        }
+      });
+    }
+
     const toRecords = (): MutationRecord[] =>
-      writes.map((w): MutationRecord => ({ item: w.target, owner: w.owner, member: w.label, old: w.old, new: w.new, args: [] }));
+      writes.map((w): MutationRecord => ({ item: w.target, owner: w.owner, member: w.label, old: w.old, oldKnown: !w.writeOnly, new: w.new, args: [] }));
     let records = once(toRecords);
     this.validateBatch('set', records);
     this.runHook('beforeWrite', records);
     if (!x.options.dryRun) {
+      // Write-only members last: they cannot be restored, so everything that can fail before them does (spec §8).
+      const order = [...writes.filter((w) => !w.writeOnly), ...writes.filter((w) => w.writeOnly)];
       let applied = 0;
       try {
-        for (; applied < writes.length; applied++) this.assign(writes[applied]!.item, writes[applied]!.segments, writes[applied]!.new);
+        for (; applied < order.length; applied++) this.assign(order[applied]!.item, order[applied]!.segments, order[applied]!.new, order[applied]);
       } catch (e) {
-        const failed = writes[applied]!;
+        const failed = order[applied]!;
         // Restore the failing write too: an adapter setter may change state before it throws.
-        let selfRestored = true;
+        let selfRestored = !failed.writeOnly;
         try {
-          this.assign(failed.item, failed.segments, failed.old);
+          if (selfRestored && !failed.refused) this.assign(failed.item, failed.segments, failed.old);
         } catch {
           selfRestored = false;
         }
         let rollbackFailures = 0;
+        const lost: string[] = []; // write-only ones that were written
         for (let k = applied - 1; k >= 0; k--) {
+          if (order[k]!.writeOnly) {
+            lost.unshift(order[k]!.label);
+            continue;
+          }
           try {
-            this.assign(writes[k]!.item, writes[k]!.segments, writes[k]!.old);
+            this.assign(order[k]!.item, order[k]!.segments, order[k]!.old);
           } catch {
             rollbackFailures++;
           }
         }
+        const restorable = applied - lost.length;
         let rolled =
           rollbackFailures === 0
-            ? `${applied} earlier write(s) were rolled back`
-            : `rolling back ${applied} earlier write(s) FAILED for ${rollbackFailures} of them — state may be partially modified`;
-        if (!selfRestored) rolled += `; restoring '${failed.label}' itself also failed, so it may be partially modified`;
-        throw new RqlError('coercion-failed', `write '${writes[applied]!.label}' failed (${errorMessage(e)}); ${rolled}`);
+            ? `${restorable} earlier write(s) were rolled back`
+            : `rolling back ${restorable} earlier write(s) FAILED for ${rollbackFailures} of them — state may be partially modified`;
+        if (lost.length > 0) {
+          rolled += `; ${lost.length} earlier write(s) to write-only members (${[...new Set(lost)].join(', ')}) could NOT be restored: they have no readable old value`;
+        }
+        if (failed.writeOnly) rolled += `; '${failed.label}' is write-only, so what it changed before it failed could not be restored`;
+        else if (!selfRestored) rolled += `; restoring '${failed.label}' itself also failed, so it may be partially modified`;
+        throw new RqlError('coercion-failed', `write '${failed.label}' failed (${errorMessage(e)}); ${rolled}`);
       }
       // The receipt (and the committed hook) report what the host stored, which a setter may have clamped (spec §8).
       for (const w of writes) w.new = this.readBack(w);
@@ -494,8 +622,8 @@ export class Mutator {
     this.runHook('committed', records);
     // No-op assignments (the asked-for value and the stored one both equal the old one) are counted, not listed
     // (spec §8 receipt); a write the host refused or clamped back to the old value stays listed.
-    const changed = writes.filter((w) => !(equal(x, w.old, w.planned) === true && equal(x, w.old, w.new) === true));
-    const rows = changed.map((w) => [w.ref, w.label, w.old, w.new]);
+    const changed = writes.filter((w) => w.writeOnly || !(equal(x, w.old, w.planned) === true && equal(x, w.old, w.new) === true));
+    const rows = changed.map((w) => [w.ref, w.label, w.writeOnly ? '(write-only)' : w.old, w.new]);
     const r = this.enc.rows(['$ref', 'member', 'old', 'new'], rows, 'changes');
     if (x.options.dryRun) r.dryRun = true;
     if (changed.length < writes.length) r.unchanged = writes.length - changed.length;
@@ -509,6 +637,7 @@ export class Mutator {
       let declared: TypeRef = 'any';
       for (let i = 0; ; i++) {
         const slot = this.slotOf(cur, declared, w.segments[i]!, w.label);
+        if (!slot.canRead) return w.new;
         const v = slot.get(cur);
         if (i === w.segments.length - 1) return v;
         if (v === null || v === undefined || v === MISSING || typeof v !== 'object') return w.new;
@@ -567,7 +696,7 @@ export class Mutator {
     return new MemberSlot(info, m);
   }
 
-  private resolve(root: object, segs: readonly Segment[]): { slot: Slot; container: object; owner: object } {
+  private resolve(root: object, segs: readonly Segment[]): { slot: Slot; containers: object[]; steps: string[]; owner: object } {
     const lbl = segmentsLabel(segs);
     let cur: object = root;
     let declared: TypeRef = 'any';
@@ -575,18 +704,26 @@ export class Mutator {
     for (let i = 0; i < segs.length; i++) {
       const slot = this.slotOf(cur, declared, segs[i]!, lbl, i === 0);
       if (i === segs.length - 1) {
-        // Every copy on the way (struct or copy-on-read member) is written back into its parent: those
-        // parent slots must be writable and allowed too.
-        for (let j = chain.length - 1; j >= 0 && this.needsWriteBack(chain[j]!.slot, chain[j]!.value); j--) {
-          const c = chain[j]!;
-          if (!c.slot.writable(this.x)) {
-            throw new RqlError(
-              c.slot.denyCode,
-              `'${lbl}' on ${this.refOf(root)} is not writable: '${segmentToString(segs[j]!)}' is a copy (value type or copy-on-read member) that must be written back through a non-writable member${c.slot.denyReason}`,
-            );
-          }
+        const containers = [root, ...chain.map((c) => c.value)];
+        const no = this.refusing(chain.map((c) => c.slot), containers);
+        if (no !== undefined) {
+          const by = no.by;
+          const seg = no.at >= 0 ? segmentToString(segs[no.at]!) : (by as MemberSlot).m.name;
+          throw new RqlError(
+            by.denyCode,
+            `'${lbl}' on ${this.refOf(root)} is not writable: ${no.copy ? `'${seg}' is a copy (value type or copy-on-read member) that must be written back through a non-writable member` : `it is a part of '${seg}'`}${by.denyReason}`,
+          );
         }
-        return { slot, container: cur, owner: this.ownerOf(root, chain) };
+        const steps = [...chain.map((c) => c.slot), slot].map((sl, n) => sl.step(containers[n]!));
+        return { slot, containers, steps, owner: this.ownerOf(root, chain) };
+      }
+      if (!slot.canRead) {
+        throw new RqlError(
+          'writeonly-member',
+          `cannot set '${lbl}' on ${this.refOf(root)}: '${segmentToString(segs[i]!)}' is write-only, so its value cannot be changed in part`,
+          undefined,
+          `set the whole value: set ${segmentsLabel(segs.slice(0, i + 1))} = …`,
+        );
       }
       const next = this.x.live(safeGet(slot, cur, lbl)); // a destroyed container reads as null
       if (next === null || next === MISSING || typeof next !== 'object') {
@@ -600,7 +737,7 @@ export class Mutator {
   }
 
   /** Navigate fresh, write, then write back value-like (struct) containers up the chain. */
-  private assign(root: object, segs: readonly Segment[], value: unknown): void {
+  private assign(root: object, segs: readonly Segment[], value: unknown, planned?: PlannedWrite): void {
     const lbl = segmentsLabel(segs);
     const containers: object[] = [root];
     const slots: Slot[] = [];
@@ -614,12 +751,85 @@ export class Mutator {
       declared = slot.type;
       containers.push(cur);
     }
+    if (planned !== undefined) this.checkMoved(planned, slots, containers);
     slots[slots.length - 1]!.set(containers[containers.length - 1]!, value);
     for (let j = containers.length - 1; j >= 1; j--) {
       if (!this.needsWriteBack(slots[j - 1]!, containers[j]!)) break;
       // Writability was checked in resolve().
       slots[j - 1]!.set(containers[j - 1]!, containers[j]);
     }
+  }
+
+  /**
+   * Another object than the one that was checked (an earlier write changed what a getter returns): checked as that one was, and
+   * what it holds is what a failed change puts back.
+   */
+  private checkMoved(w: PlannedWrite, slots: readonly Slot[], containers: readonly object[]): void {
+    if (containers.every((c, i) => c === w.containers[i] || this.x.types.infoOf(c).kind === 'struct')) return;
+    const last = containers.length - 1;
+    w.refused = true;
+    const way = slots.slice(0, last);
+    const by = slots[last]!.writable(this.x) ? this.refusing(way, containers)?.by : slots[last];
+    if (by !== undefined) throw new RqlError(by.denyCode, `'${w.label}' is not writable${by.denyReason} on the object that an earlier write put there`);
+    const rejected = slots[last]!.validate(containers[last]!, w.new);
+    if (rejected !== undefined) throw new RqlError('invalid-value', rejected);
+    if (slots[last]!.canRead) w.old = safeGet(slots[last]!, containers[last]!, w.label);
+    w.refused = false;
+  }
+
+  /**
+   * The step of the way to what is written that refuses the write. Every copy (struct or copy-on-read member) is written back into
+   * its parent: that must be writable and allowed too. What a list, a map or a struct holds is a part of the member that holds it, up
+   * to the first object: a member that is denied (not only unassignable, like a getter-only collection) is not changed in part either.
+   * `containers`: what each step is read from, then what is written. `at` -1: a member that the stream itself was read through.
+   */
+  private refusing(way: readonly Slot[], containers: readonly object[]): { by: Slot; at: number; copy: boolean } | undefined {
+    let copied = true;
+    let part = true;
+    for (let j = way.length - 1; j >= 0 && (copied || part); j--) {
+      const value = containers[j + 1]!;
+      copied &&= this.needsWriteBack(way[j]!, value);
+      if (copied && !way[j]!.writable(this.x)) return { by: way[j]!, at: j, copy: true };
+      part &&= this.isPart(value);
+      if (part && !copied && way[j]!.denied(this.x)) return { by: way[j]!, at: j, copy: false };
+    }
+    if (!part || !this.isPart(containers[0]!)) return undefined;
+    const by = this.deniedInStream();
+    return by === undefined ? undefined : { by, at: -1, copy: false };
+  }
+
+  private streamDenial: { by: Slot | undefined } | undefined;
+
+  /**
+   * A stream of lists, maps, entries or structs does not say what holds them: a denied member that is named where the stream is read
+   * from (a source path, get, recurse, select, group-by), on any type met so far, is taken to. What can name any member (recurse
+   * without members, a computed index) names all of them.
+   */
+  private deniedInStream(): Slot | undefined {
+    if (this.streamDenial !== undefined) return this.streamDenial.by;
+    const { names, any } = streamNames(this.x.plan);
+    for (const info of this.x.types.known()) {
+      for (const m of any ? info.members : names.map((n) => info.find(n))) {
+        if (m === undefined || !this.mayHoldParts(m.type)) continue;
+        const slot = new MemberSlot(info, m);
+        if (slot.denied(this.x)) return (this.streamDenial = { by: slot }).by;
+      }
+    }
+    this.streamDenial = { by: undefined };
+    return undefined;
+  }
+
+  private mayHoldParts(type: TypeRef): boolean {
+    const t = unwrapNullable(type);
+    if (t === 'any') return true;
+    if (typeof t !== 'object' || t instanceof EnumType) return false;
+    return t.kind !== 'class' || this.x.types.infoForCtor(t.ctor)?.kind !== 'object';
+  }
+
+  /** A value without an identity of its own: it changes with the member that holds it. */
+  private isPart(value: object): boolean {
+    const info = this.x.types.infoOf(value);
+    return info.kind === 'list' || info.kind === 'map' || (info.kind === 'struct' && !info.writesThrough);
   }
 
   // ---------------------------------------------------------------- call
@@ -719,7 +929,7 @@ export class Mutator {
 
     const callRecords = once(() =>
       planned.map(
-        (p): MutationRecord => ({ item: p.item, owner: p.item, member: p.method.signature(x.types), old: undefined, new: undefined, method: p.method, args: p.args }),
+        (p): MutationRecord => ({ item: p.item, owner: p.item, member: p.method.signature(x.types), old: undefined, oldKnown: true, new: undefined, method: p.method, args: p.args }),
       ),
     );
     this.validateBatch('call', callRecords);
@@ -789,6 +999,17 @@ const hasDefault = (p: ParamSpec): boolean => p.optional === true || 'default' i
  * the best-matching candidate.
  */
 export function resolveOverload(
+  model: TypeModel,
+  rules: CoerceRules,
+  candidates: readonly MethodAccessor[],
+  given: readonly unknown[],
+): { method: MethodAccessor; args: unknown[] } | { why: string } | { denied: string } {
+  const strict = { skipped: false };
+  const r = resolveOnce(model, { ...rules, strict }, candidates, given);
+  return !('method' in r) && strict.skipped ? resolveOnce(model, rules, candidates, given) : r;
+}
+
+function resolveOnce(
   model: TypeModel,
   rules: CoerceRules,
   candidates: readonly MethodAccessor[],
@@ -1013,13 +1234,15 @@ function parseKey(key: unknown, keyType: TypeRef): unknown {
   const kt = unwrapNullable(keyType);
   if (kt === 'string') return typeof key === 'number' ? formatNumber(key) : key instanceof EnumValue ? key.name : key;
   if (kt === 'int' || kt === 'number') {
-    const n = typeof key === 'number' ? key : typeof key === 'string' && key.trim() !== '' ? Number(key) : NaN;
-    if (Number.isNaN(n) || (kt === 'int' && !Number.isInteger(n))) return undefined;
+    const n = typeof key === 'number' ? key : typeof key === 'string' && key.trim() !== '' && (kt === 'number' || /^\s*[+-]?\d+(\.0*)?(e\+?\d+)?\s*$/i.test(key)) ? Number(key) : NaN;
+    // An integer is a key by its own value (spec §8): one of 32 bits, as a value is.
+    if (Number.isNaN(n) || (kt === 'int' && (!Number.isInteger(n) || n < -2147483648 || n > 2147483647))) return undefined;
     return n;
   }
+  if (kt === 'bool') return key === true || key === 'true' ? true : key === false || key === 'false' ? false : undefined;
   if (kt instanceof EnumType) {
     const ev = key instanceof EnumValue ? key : typeof key === 'number' ? kt.wrap(key) : typeof key === 'string' ? kt.parse(key) : undefined;
-    return ev !== undefined && ev.type === kt ? ev.value : undefined;
+    return ev !== undefined && ev.type === kt && (kt.isDefined(ev) || kt.flags || (kt.numeric && Number.isSafeInteger(ev.value))) ? ev.value : undefined;
   }
   return key;
 }
@@ -1056,6 +1279,15 @@ export interface CoerceRules {
   /** The object that will own the value (spec §4.5): instanced literals are built for it. */
   outer?: object | undefined;
   probe?: boolean;
+  /** A destroyed object as null (spec §13), so one a host's function hands over arrives as it reads. */
+  live?: (v: unknown) => unknown;
+  /** What a reference names, and whether some type is called so (spec §7 "References as text"). */
+  refs?: { resolve: (reference: string) => RefResolution; knows: (type: string, target: TypeRef) => boolean; of: (o: object) => string };
+  /**
+   * Set while overloads are tried without the conversions added later (numbers as enum values without an entry), so a call that
+   * resolved before resolves the same way; `skipped` then says that a value needed one (spec §8).
+   */
+  strict?: { skipped: boolean } | undefined;
   /** Literal kinds already resolved for this stage: the hooks answer per class and cannot change within it. */
   kinds?: Map<Ctor, LiteralKind>;
 }
@@ -1071,6 +1303,19 @@ export function hostRules(x: Exec): CoerceRules {
     create: m.createForLiteral,
     refusalHint: m.literalRefusalHint,
     kinds: new Map(),
+    live: x.liveness ? (v) => x.live(v) : undefined,
+    refs: {
+      resolve: (reference) => x.engine.resolveRef(reference, x, false),
+      knows: (type, target) =>
+        x.types.registeredTypes.some((c) => {
+          const ti = x.types.infoForCtor(c);
+          if (ti?.kind === 'struct' || (c.name !== type && ti?.shortName !== type)) return false;
+          const set = x.types.adapterSetFor(c);
+          const of = typeof target === 'object' && !(target instanceof EnumType) && target.kind === 'class' ? target.ctor : undefined;
+          return set.stableId.length + set.isAlive.length > 0 || (of !== undefined && (c === of || c.prototype instanceof of));
+        }),
+      of: (o) => x.engine.refOf(o),
+    },
   };
 }
 
@@ -1094,11 +1339,31 @@ function isInstance(model: TypeModel, v: unknown, ctor: Ctor, ti: TypeInfo | und
  */
 export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: CoerceRules = {}): Coerced {
   if (isAbsent(v)) return { ok: false, why: 'value is ' + describeValue(v) };
+  if (rules.live !== undefined) v = rules.live(v);
   const t = unwrapNullable(target);
   if (v === null || v === undefined) {
     const reference = typeof t === 'object' && !(t instanceof EnumType) && (t.kind === 'list' || t.kind === 'map' || (t.kind === 'class' && model.infoForCtor(t.ctor)?.kind !== 'struct'));
     if (isNullable(target) || reference) return { ok: true, value: null };
+    // A type of its adapter may have a null; one that is not asked for null, or fails at it, has none.
+    if (typeof t === 'object' && !(t instanceof EnumType) && t.kind === 'class' && model.hasCapability('coerce')) {
+      if (!laterConversion(rules)) return { ok: false, why: 'null is not allowed for ' + friendlyName(target, model) };
+      try {
+        for (const ad of model.adapterSetFor(t.ctor).coerce) {
+          const r = ad.coerce!(null, t.ctor);
+          if (r === undefined) continue;
+          if (r.ok && r.value !== null && r.value !== undefined && isInstance(model, r.value, t.ctor, model.infoForCtor(t.ctor))) return { ok: true, value: r.value };
+          break;
+        }
+      } catch (e) {
+        if (e instanceof RqlError) throw e;
+      }
+    }
     return { ok: false, why: 'null is not allowed for ' + friendlyName(target, model) };
+  }
+  const given = referenced(model, v, t, rules);
+  if (given !== undefined) {
+    if (!given.ok) return given;
+    v = given.value;
   }
   if (t === 'any') return { ok: true, value: v };
   if (typeof t === 'object' && !(t instanceof EnumType) && t.kind === 'class') {
@@ -1140,12 +1405,13 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
       // Enum name resolution (spec §8): exact, qualified, case-insensitive, entry prefix; ambiguity refused.
       const r = t.resolve(v);
       if (!('value' in r)) return { ok: false, why: r.why };
-      return t.isDefined(r.value) || t.flags ? { ok: true, value: r.value } : fail;
+      return t.isDefined(r.value) || t.flags || (t.numeric && Number.isSafeInteger(r.value.value) && laterConversion(rules)) ? { ok: true, value: r.value } : fail;
     }
     const n = toNumber(v);
     if (n !== undefined && Math.floor(n) === n) {
       const ev = t.wrap(n);
-      if (t.isDefined(ev)) return { ok: true, value: ev };
+      // A number without an entry is a value as well, which results show as that number; text enums have none.
+      if (t.isDefined(ev) || (t.numeric && Number.isSafeInteger(n) && laterConversion(rules))) return { ok: true, value: ev };
     }
     return fail;
   }
@@ -1170,10 +1436,10 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
   if (typeof t !== 'object' || t instanceof EnumType) return { ok: false, why: `expected ${friendlyName(target, model)}` };
   switch (t.kind) {
     case 'list': {
-      if (typeof v !== 'object' || !model.infoOf(v).isList) return { ok: false, why: `expected ${friendlyName(target, model)}` };
+      if (typeof v !== 'object' || v === null || !model.infoOf(v).isList) return { ok: false, why: `expected ${friendlyName(target, model)}` };
       const items: unknown[] = [];
       let same = Array.isArray(v);
-      for (const el of v as Iterable<unknown>) {
+      for (const el of listItems(v)) {
         const co = coerce(model, el === undefined ? null : el, t.of, rules);
         if (!co.ok) return nested(co, 'element: ');
         const raw = rawValue(co.value, t.of);
@@ -1188,6 +1454,87 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
     default:
       return { ok: false, why: `expected ${friendlyName(target, model)}` };
   }
+}
+
+/** A reference (an id may hold anything), and one with the object's name in parentheses as results show it. */
+const REFERENCE = /^([A-Za-z_][\p{L}\p{N}_.]*(?:<[^#@]*>)?)(?:#|@(?=[0-9]))./u;
+const NAMED = /^([A-Za-z_][A-Za-z0-9_.]*(?:#[^\s(){}[\],;|"'`…]+|@[0-9]+))\(/;
+
+/** The forms of a reference that a text may be: itself, and the one before the name it ends with; nothing else is left out. */
+function referenceForms(text: string): { forms: string[]; named: boolean } {
+  const m = NAMED.exec(text);
+  if (m !== null && nameEnd(text, m[0].length) === text.length) return { forms: [text, m[1]!], named: true };
+  if (!text.endsWith(')')) return { forms: [text], named: false };
+  let depth = 0;
+  let i = text.length;
+  while (--i >= 0) {
+    if (text[i] === ')') depth++;
+    else if (text[i] === '(' && --depth === 0) break;
+  }
+  return { forms: i > text.search(/[#@]/) + 1 && !/\s/.test(text[i - 1]!) ? [text, text.slice(0, i)] : [text], named: false };
+}
+
+/** Where a name in parentheses ends: a quoted one, else at the one that closes the first and is followed by what may follow a value. */
+function nameEnd(text: string, from: number): number {
+  const quoted = /^"(?:[^"\\]|\\[^])*"\)/.exec(text.slice(from));
+  if (quoted !== null || text[from] === '"') return quoted === null ? -1 : from + quoted[0].length;
+  for (let depth = 0, i = from; i < text.length && text[i] !== '\n'; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')' && depth > 0) depth--;
+    else if (text[i] === ')' && /^\s*(?:$|[,}\])])/.test(text.slice(i + 1))) return i + 1;
+  }
+  return -1;
+}
+
+/**
+ * An object by what results show of it (spec §7 "References as text"): its `$ref` as text, with its name or not, or a literal with that
+ * `$ref`. undefined: the value is another one.
+ */
+function referenced(model: TypeModel, v: unknown, t: TypeRef, rules: CoerceRules): Coerced | undefined {
+  const literal = v instanceof ObjectValue ? v : undefined;
+  if (rules.refs === undefined || (literal === undefined && typeof v !== 'string')) return undefined;
+  if (t === 'any') {
+    if (literal === undefined) return undefined;
+  } else {
+    if (typeof t !== 'object' || t instanceof EnumType || t.kind !== 'class') return undefined;
+    const ti = model.infoForCtor(t.ctor);
+    const set = model.adapterSetFor(t.ctor);
+    if (ti?.kind === 'struct') return undefined;
+    if (literal !== undefined ? ti?.find('$ref') !== undefined : ti?.idMember === undefined && set.stableId.length + set.isAlive.length + set.coerce.length === 0) return undefined;
+  }
+  const given = literal !== undefined ? literal.get('$ref') : v;
+  if (typeof given !== 'string') return undefined;
+  const text = given.trim();
+  const m = REFERENCE.exec(text);
+  if (m === null) return undefined;
+  const { forms, named } = referenceForms(text);
+  let res: RefResolution = { ok: false, error: '' };
+  try {
+    for (const form of forms) if ((res = rules.refs.resolve(form)).ok) break;
+  } catch (e) {
+    if (e instanceof RqlError) throw e;
+    return { ok: false, why: `reading the reference failed: ${errorMessage(e)}` };
+  }
+  if (!res.ok) return (t !== 'any' && (literal !== undefined || named)) || rules.refs.knows(m[1]!, t) ? { ok: false, why: res.error } : undefined;
+  const found: object = res.value;
+  if (t !== 'any' && typeof t === 'object' && !(t instanceof EnumType) && t.kind === 'class' && model.adapterSetFor(t.ctor).coerce.length === 0) {
+    const ti = model.infoForCtor(t.ctor);
+    if (!isInstance(model, found, t.ctor, ti)) return { ok: false, why: `${rules.refs.of(found)} is no ${ti?.shortName ?? t.ctor.name}` };
+  }
+  if (literal !== undefined) {
+    for (const k of literal.keys()) {
+      if (k === '$ref' || k === 'name') continue; // the name only says which it is
+      return { ok: false, why: `a literal with $ref is that object and changes nothing of it: leave out '${k}' (set changes it)` };
+    }
+  }
+  return { ok: true, value: found };
+}
+
+/** Whether a later conversion (a number without an entry, an adapter's null) may be used; while overloads are tried strictly, it only notes the need. */
+function laterConversion(rules: CoerceRules): boolean {
+  if (rules.strict === undefined) return true;
+  rules.strict.skipped = true;
+  return false;
 }
 
 /** A map value (or object literal) built entry by entry: keys parsed to the key type, values coerced. */
@@ -1290,7 +1637,7 @@ function construct(model: TypeModel, literal: ObjectValue, ctor: Ctor, ti: TypeI
     if (key === '$type') continue;
     const m = ci.find(key, instance);
     if (m === undefined) return { ok: false, why: `no member '${key}' on ${ci.shortName}`, depth: 1 };
-    if (!m.canWrite || m.set === undefined) return { ok: false, why: `member '${m.name}' of ${ci.shortName} is read-only`, depth: 1 };
+    if (!m.inLiterals || m.set === undefined) return { ok: false, why: `member '${m.name}' of ${ci.shortName} is read-only`, depth: 1 };
     // Construction is a write: the host policy applies to every member assigned (spec §13).
     if (rules.policy !== undefined && !rules.policy(ci, m)) return { ok: false, why: `member '${m.name}' of ${ci.shortName} is denied by host policy`, code: 'permission-denied', depth: 1 };
     const co = coerce(model, value === undefined ? null : value, m.type, inner);

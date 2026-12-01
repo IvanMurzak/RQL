@@ -136,8 +136,8 @@ Spec: [§4.1](../spec/semantics.md#41-comparison), [§4.2](../spec/semantics.md#
 
 | Operator | Meaning |
 |---|---|
-| `==` `!=` | numbers numerically, strings case-sensitively, enums by name (see enum names below) or number, objects by identity, **lists by value** (in order), **structs of one type member by member** (recursively; type adapters may answer first, e.g. vectors within a tolerance) |
-| `<` `<=` `>` `>=` | numbers, strings (ordinal), enums (underlying value) |
+| `==` `!=` | numbers numerically, strings case-sensitively, enums by name (see enum names below) or number, dates / times / ids / URIs / versions with their text (`Born == "2020-01-02"`), objects by identity, **lists by value** (in order), **structs of one type member by member** (recursively; type adapters may answer first, e.g. vectors within a tolerance) |
+| `<` `<=` `>` `>=` | numbers, strings (ordinal), enums (underlying value), dates / times / versions (with each other or with their text) |
 | `contains` · `starts-with` · `ends-with` | case-insensitive on strings; `contains` on a list is membership |
 | `matches "regex"` | case-insensitive regex (portable subset: literals, `. * + ? ^ $ [] () \|`, `\d \w \s`) |
 | `in [a, b]` · `not in` | `==` against each element (`x in [[1, 2], [3, 4]]` works) |
@@ -221,7 +221,10 @@ per-group aggregates.
 An object literal behaves as a map when read; on a write it builds a value
 ([§4.5](../spec/semantics.md#45-object-literals)): a map entry by entry, or an object / struct whose named members are
 assigned (members left out keep the type's defaults; `$type` picks a concrete subtype, and a misspelt one is answered
-with the closest names: "no concrete type named 'BoxMsh' derives from Mesh (did you mean 'BoxMesh'?)"). Each type has a **literal
+with the closest names: "no concrete type named 'BoxMsh' derives from Mesh (did you mean 'BoxMesh'?)"). A literal with a `$ref` from a result
+(`{$ref: "Enemy#12"}`) is that object, and so is the text `"Enemy#12(Goblin)"` where an object is expected
+([§7](../spec/semantics.md#7-references-and-identity)). Values given to a host outside of a query, such as tool arguments, may also hold `Enemy#12(Goblin)` without quotes, and in
+.NET `{$type: "Game.Item", …}` (the full name) where any value is taken. Each type has a **literal
 kind**:
 
 - **value**: built from the literal (plain data, and value-like assets the host marks, such as Godot resources); in .NET a
@@ -254,7 +257,8 @@ app.Tables | get Rows | where Value.IsElite | set Value.Health = Value.Health * 
 - **Two switches.** Writes need the host's mutation switch **and** a mutation request; a mutation request must end in
   `set` or `call` (`invalid-plan` otherwise), and a read request with `set` / `call` is `permission-denied`.
 - **All-or-nothing `set`.** Every target and value is resolved, coerced and validated before the first write; if a
-  write fails midway, the written values are restored. Writes through structs (`set Position.y = 1`) are written back to
+  write fails midway, the written values are restored (write-only members, which have no readable old value, are written
+  last and named when they could not be). Writes through structs (`set Position.y = 1`) are written back to
   the owner.
 - **Validated `call`.** Every invocation is resolved, coerced and validated (per-method validators and the host's
   batch validator) before the first call, on dry runs too. A method that throws stops the stage with `call-threw`;
@@ -282,7 +286,8 @@ app.Tables | get Rows | where Value.IsElite | set Value.Health = Value.Health * 
   name or host alias, then the part after `Type::` / `Type.`, then case-insensitive, then without the entry prefix
   (`"Fill"` → `HAlign_Fill`); several candidates are refused as ambiguous. Lists from any list (a list literal, a
   computed list, another member's list or a host array: `set Weights = Ids` turns an `int[]` into a `List<double>`),
-  element by element; maps and objects from object literals, references from `ref(…)`.
+  element by element; maps and objects from object literals, references from `ref(…)`, the text results show
+  (`"Enemy#12(Goblin)"`) or `{$ref: "Enemy#12"}`; .NET: dates, times, ids, URIs and versions from the text they are shown as.
 - **A typo that empties a mutation is an error.** When no item reaches `set` / `call` because a member read missed on
   every item and no known type declares that name, the query fails with `unknown-member` instead of reporting zero
   changes. A real member that the matched items lack stays a warning.
@@ -319,7 +324,7 @@ Spec: [§10](../spec/semantics.md#10-budgets-and-errors), [§8 target limit](../
 | `maxListItems` | 20 per encoded list | `…+N` marker |
 | `maxDepth` (cap on `recurse max-depth`) | 16 | clamp + warning |
 | `timeoutMs` | 2 000 | `timeout` |
-| `maxOutputBytes` | 65 536 | rows cut + `output-truncated` |
+| `maxOutputBytes` | 65 536 | rows cut + `output-truncated`; one value has 32 768 unless a request gives this budget: the rest is counted (`…+N`) |
 | `maxMutationTargets` | the host's default (20 unless the host sets it) | `mutation-limit`, nothing changed |
 
 The **target limit** guards the breadth of a change (a filter wider than intended), not its correctness:
@@ -337,7 +342,7 @@ Diagnostics are `error|warning <code>: <message> - hint: <hint>`. The codes are 
 treat an unknown code as a generic error): `syntax-error`, `invalid-plan`, `version-unsupported`, `unknown-source`,
 `unknown-stage`, `unknown-function`, `unknown-member`, `unknown-meta`, `type-mismatch`, `arity`, `div-by-zero`,
 `getter-threw`, `call-threw`, `function-threw`, `hook-threw`, `invalid-regex`, `stale-ref`, `permission-denied`,
-`readonly-member`, `coercion-failed`, `invalid-value`, `mutation-limit`, `budget-exceeded`, `timeout`,
+`readonly-member`, `writeonly-member`, `coercion-failed`, `invalid-value`, `mutation-limit`, `budget-exceeded`, `timeout`,
 `output-truncated`, `unsupported`, `internal-error`, `no-match`.
 
 Hints are the agent's self-correction channel: "did you mean …?" for members (struct members two levels down
@@ -350,5 +355,5 @@ included), sources, stages, functions, types (an object literal's `$type` too) a
 
 Spec: [§11](../spec/semantics.md#11-lexical-conveniences-normative). The parser accepts and canonicalizes away:
 keywords and stage names in any case, `=` for `==`, `&&` `||` `!`, `limit N` for `first N`, `expr as name` in
-`select`, `cond ? a : b` for `if(…)`, `x is not null`, `x not in L`, `x is not T`. Expression nesting is capped at 100
-levels and 1000 operators; there are no comments.
+`select`, `cond ? a : b` for `if(…)`, `x is not null`, `x not in L`, `x is not T`. Expression nesting is capped at 30
+levels, 1000 operators and 100 operators or calls on one another; there are no comments.

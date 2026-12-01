@@ -759,15 +759,22 @@ namespace Rql.Tests
         }
 
         [Fact]
-        public void TableShowsDisplayNumbersAndRawUnicode()
+        public void TableShowsNumbersAsTheyAreAndRawUnicode()
         {
             var e = Engine(out var lights, out _);
             lights[0].Text = "Привет \"мир\" 🎮\nline2";
             var r = e.Execute("lights | where Label == \"Lamp\" | select x=(0.1 + 0.2) Text");
             Assert.True(r.Ok, r.ToJson(includeStats: false));
-            Assert.Equal("1 result\nx|Text\n0.3|\"Привет \\\"мир\\\" 🎮\\nline2\"", AgentFormat.Render(r, OutputFormat.Table));
-            Assert.Contains("0.30000000000000004", r.ToJson(includeStats: false)); // the JSON form stays exact
+            Assert.Equal("1 result\nx|Text\n0.30000000000000004|\"Привет \\\"мир\\\" 🎮\\nline2\"", AgentFormat.Render(r, OutputFormat.Table));
+            Assert.Contains("0.30000000000000004", r.ToJson(includeStats: false)); // as the JSON form
         }
+
+        // The table's numbers are the numbers (spec §6): 15 digits where those are it, all it has otherwise.
+        [Theory]
+        [InlineData("0.5", "0.5"), InlineData("1.50", "1.5"), InlineData("19.90", "19.9"), InlineData("5.00", "5"), InlineData("0.00", "0"), InlineData("-0.25", "-0.25"), InlineData("100.0", "100")]
+        [InlineData("0.30000000000000004", "0.30000000000000004"), InlineData("0.1234567890123456789012345678", "0.1234567890123456789012345678"), InlineData("12345678901234567890.5000", "12345678901234567890.5")]
+        [InlineData("1E+25", "1E+25"), InlineData("1.2345678901234567E+30", "1.2345678901234567E+30"), InlineData("1e-400", "1e-400"), InlineData("1e999", "1e999"), InlineData("0.000000000000000000000000012", "1.2E-26"), InlineData("3.0000000000000001", "3.0000000000000001"), InlineData("1234567890123456789", "1234567890123456789")]
+        public void TableNumbersAreExact(string json, string shown) => Assert.Equal(shown, AgentFormat.Cell(System.Text.Json.Nodes.JsonNode.Parse(json)));
 
         public sealed class Door
         {

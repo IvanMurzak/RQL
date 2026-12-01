@@ -39,6 +39,21 @@ namespace Rql
         public bool ReadOnly { get; set; }
     }
 
+    /// <summary>
+    /// How a type that implements <c>IEnumerable</c> is seen, overriding the rule of spec §1.1 "Enumerable objects" for it and its
+    /// subclasses: an object with members, or a list of its elements.
+    /// </summary>
+    [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct, Inherited = false)]
+    public sealed class RqlKindAttribute : Attribute
+    {
+        public RqlKindAttribute(RqlKind kind) { Kind = kind; }
+        public RqlKind Kind { get; }
+        internal bool IsObject => Kind == RqlKind.Object;
+    }
+
+    /// <summary>The kinds <see cref="RqlKindAttribute"/> chooses between.</summary>
+    public enum RqlKind { Object, List }
+
     /// <summary>Optional human description of a type or member, surfaced by schema/describe.</summary>
     [AttributeUsage(AttributeTargets.Class | AttributeTargets.Struct | AttributeTargets.Property | AttributeTargets.Field | AttributeTargets.Enum)]
     public sealed class RqlDescriptionAttribute : Attribute

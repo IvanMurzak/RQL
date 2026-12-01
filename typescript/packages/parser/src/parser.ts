@@ -17,6 +17,7 @@ import {
   type SelectField,
   type SortKey,
   type Stage,
+  MAX_EXPR_DEPTH,
   RQL_VERSION,
 } from '@rql/contracts';
 import { describeToken, isPunct, isWord, spanOf, tokenize, trimDotnet, type Token } from './lexer.js';
@@ -29,7 +30,7 @@ const COMPARE_OPS: ReadonlyMap<string, ExprOp> = new Map<string, ExprOp>([
 const WORD_OPS: ReadonlySet<string> = new Set(['contains', 'starts-with', 'ends-with', 'matches']);
 
 /** Maximum expression nesting (spec §11 reference value). */
-export const MAX_NESTING = 100;
+export const MAX_NESTING = 30;
 /** Maximum binary operators per query (spec §11 reference value). */
 export const MAX_OPERATORS = 1000;
 
@@ -87,9 +88,14 @@ export function tryParse(text: string): ParseOutcome {
   }
 }
 
-function at<T extends Expr>(node: T, start: number, end: number): T {
-  node.span = { start, end };
-  return node;
+/** Levels of what the parser made. */
+const depths = new WeakMap<Expr, number>();
+
+function depthOf(e: Expr): number {
+  const parts: readonly Expr[] = e.kind === 'list' ? e.items : e.kind === 'object' ? e.entries.map((en) => en.value) : e.kind === 'op' || e.kind === 'call' ? e.args : [];
+  let below = (e.kind === 'path' || e.kind === 'call') && e.on !== undefined ? (depths.get(e.on) ?? 1) : 0;
+  for (const part of parts) below = Math.max(below, depths.get(part) ?? 1);
+  return below + 1;
 }
 
 class Parser {
@@ -441,8 +447,17 @@ class Parser {
       }
       this.next();
       const otherwise = this.parseExpr();
-      return at({ kind: 'call', name: 'if', args: [cond, then, otherwise] }, start, this.prevEnd);
+      return this.at({ kind: 'call', name: 'if', args: [cond, then, otherwise] }, start, this.prevEnd);
     });
+  }
+
+  private at<T extends Expr>(node: T, start: number, end: number): T {
+    const depth = depthOf(node);
+    if (depth > MAX_EXPR_DEPTH)
+      throw this.error(`expression deeper than ${MAX_EXPR_DEPTH} levels`, this.peek(), 'use fewer operators or calls on one another, e.g. x in [a, b, …] for x == a or x == b …');
+    depths.set(node, depth);
+    node.span = { start, end };
+    return node;
   }
 
   /** Counts a binary operator: left-deep chains (a+a+a…) would otherwise build arbitrarily deep trees. */
@@ -471,7 +486,7 @@ class Parser {
       this.next();
       this.countOperator();
       const right = this.parseAnd();
-      left = at({ kind: 'op', op: 'or', args: [left, right] }, start, this.prevEnd);
+      left = this.at({ kind: 'op', op: 'or', args: [left, right] }, start, this.prevEnd);
     }
     return left;
   }
@@ -483,7 +498,7 @@ class Parser {
       this.next();
       this.countOperator();
       const right = this.parseNot();
-      left = at({ kind: 'op', op: 'and', args: [left, right] }, start, this.prevEnd);
+      left = this.at({ kind: 'op', op: 'and', args: [left, right] }, start, this.prevEnd);
     }
     return left;
   }
@@ -493,7 +508,7 @@ class Parser {
     if (isWord(this.peek(), 'not') || isPunct(this.peek(), '!')) {
       this.next();
       const inner = this.nested(() => this.parseNot());
-      return at({ kind: 'op', op: 'not', args: [inner] }, start, this.prevEnd);
+      return this.at({ kind: 'op', op: 'not', args: [inner] }, start, this.prevEnd);
     }
     return this.parseComparison();
   }
@@ -527,36 +542,36 @@ class Parser {
     if (cmp !== undefined) {
       this.next();
       const right = this.parseAdditive();
-      return at({ kind: 'op', op: cmp, args: [left, right] }, start, this.prevEnd);
+      return this.at({ kind: 'op', op: cmp, args: [left, right] }, start, this.prevEnd);
     }
     if (t.kind === 'ident' && WORD_OPS.has(t.text.toLowerCase())) {
       this.next();
       const right = this.parseAdditive();
-      return at({ kind: 'op', op: t.text.toLowerCase() as ExprOp, args: [left, right] }, start, this.prevEnd);
+      return this.at({ kind: 'op', op: t.text.toLowerCase() as ExprOp, args: [left, right] }, start, this.prevEnd);
     }
     if (isWord(t, 'is')) {
       this.next();
       const negate = this.acceptWord('not');
       const tt = this.peek();
       if (this.acceptWord('null')) {
-        const nul = at({ kind: 'lit', value: null }, tt.start, tt.end);
-        return at({ kind: 'op', op: negate ? '!=' : '==', args: [left, nul] }, start, this.prevEnd);
+        const nul = this.at({ kind: 'lit', value: null }, tt.start, tt.end);
+        return this.at({ kind: 'op', op: negate ? '!=' : '==', args: [left, nul] }, start, this.prevEnd);
       }
       let typeName: string;
       if (tt.kind === 'string') typeName = tt.value as string;
       else if (this.isName(tt)) typeName = tt.text;
       else throw this.error(`expected 'null' or a type name after 'is', found ${describeToken(tt)}`, tt);
       this.next();
-      const result = at<Expr>({ kind: 'op', op: 'is', args: [left, at({ kind: 'lit', value: typeName }, tt.start, tt.end)] }, start, this.prevEnd);
-      return negate ? at({ kind: 'op', op: 'not', args: [result] }, start, this.prevEnd) : result;
+      const result = this.at<Expr>({ kind: 'op', op: 'is', args: [left, this.at({ kind: 'lit', value: typeName }, tt.start, tt.end)] }, start, this.prevEnd);
+      return negate ? this.at({ kind: 'op', op: 'not', args: [result] }, start, this.prevEnd) : result;
     }
     if (isWord(t, 'in') || (isWord(t, 'not') && isWord(this.peek(1), 'in'))) {
       const negate = isWord(t, 'not');
       this.next();
       if (negate) this.next();
       const right = this.parseAdditive();
-      const result = at<Expr>({ kind: 'op', op: 'in', args: [left, right] }, start, this.prevEnd);
-      return negate ? at({ kind: 'op', op: 'not', args: [result] }, start, this.prevEnd) : result;
+      const result = this.at<Expr>({ kind: 'op', op: 'in', args: [left, right] }, start, this.prevEnd);
+      return negate ? this.at({ kind: 'op', op: 'not', args: [result] }, start, this.prevEnd) : result;
     }
     return left;
   }
@@ -568,7 +583,7 @@ class Parser {
       const o = this.next().text as ExprOp;
       this.countOperator();
       const right = this.parseMultiplicative();
-      left = at({ kind: 'op', op: o, args: [left, right] }, start, this.prevEnd);
+      left = this.at({ kind: 'op', op: o, args: [left, right] }, start, this.prevEnd);
     }
     return left;
   }
@@ -580,7 +595,7 @@ class Parser {
       const o = this.next().text as ExprOp;
       this.countOperator();
       const right = this.parseUnary();
-      left = at({ kind: 'op', op: o, args: [left, right] }, start, this.prevEnd);
+      left = this.at({ kind: 'op', op: o, args: [left, right] }, start, this.prevEnd);
     }
     return left;
   }
@@ -590,8 +605,8 @@ class Parser {
     if (isPunct(this.peek(), '-')) {
       this.next();
       const inner = this.nested(() => this.parseUnary());
-      if (inner.kind === 'lit' && typeof inner.value === 'number') return at({ kind: 'lit', value: -inner.value }, start, this.prevEnd);
-      return at({ kind: 'op', op: 'neg', args: [inner] }, start, this.prevEnd);
+      if (inner.kind === 'lit' && typeof inner.value === 'number') return this.at({ kind: 'lit', value: -inner.value }, start, this.prevEnd);
+      return this.at({ kind: 'op', op: 'neg', args: [inner] }, start, this.prevEnd);
     }
     return this.parsePostfix();
   }
@@ -611,7 +626,7 @@ class Parser {
           this.next();
           if (m.kind === 'ident' && isPunct(this.peek(), '(') && !this.peek().spaceBefore) {
             const args = this.parseArgs();
-            expr = at({ kind: 'call', name: m.text, args, on: expr }, start, this.prevEnd);
+            expr = this.at({ kind: 'call', name: m.text, args, on: expr }, start, this.prevEnd);
           } else {
             expr = this.extend(expr, { kind: 'member', name: m.text }, start);
           }
@@ -627,7 +642,7 @@ class Parser {
         } else if (inner.kind === 'lit' && typeof inner.value === 'string') {
           expr = this.extend(expr, { kind: 'key', key: inner.value }, start);
         } else {
-          expr = at({ kind: 'op', op: 'index', args: [expr, inner] }, start, this.prevEnd);
+          expr = this.at({ kind: 'op', op: 'index', args: [expr, inner] }, start, this.prevEnd);
         }
       } else {
         break;
@@ -638,10 +653,11 @@ class Parser {
 
   private extend(base: Expr, s: Segment, start: number): PathExpr {
     if (base.kind === 'path') {
+      if (base.segments.length >= MAX_OPERATORS) throw this.error(`more than ${MAX_OPERATORS} members in one path`, this.peek());
       const segments = [...base.segments, s];
-      return at(base.on !== undefined ? { kind: 'path', segments, on: base.on } : { kind: 'path', segments }, start, this.prevEnd);
+      return this.at(base.on !== undefined ? { kind: 'path', segments, on: base.on } : { kind: 'path', segments }, start, this.prevEnd);
     }
-    return at({ kind: 'path', segments: [s], on: base }, start, this.prevEnd);
+    return this.at({ kind: 'path', segments: [s], on: base }, start, this.prevEnd);
   }
 
   private parseArgs(): Expr[] {
@@ -660,28 +676,28 @@ class Parser {
     switch (t.kind) {
       case 'number':
         this.next();
-        return at({ kind: 'lit', value: t.value as number }, start, t.end);
+        return this.at({ kind: 'lit', value: t.value as number }, start, t.end);
       case 'string':
         this.next();
-        return at({ kind: 'lit', value: t.value as string }, start, t.end);
+        return this.at({ kind: 'lit', value: t.value as string }, start, t.end);
       case 'meta':
         this.next();
-        return at({ kind: 'path', segments: t.text.length === 0 ? [] : [{ kind: 'meta', name: t.text }] }, start, t.end);
+        return this.at({ kind: 'path', segments: t.text.length === 0 ? [] : [{ kind: 'meta', name: t.text }] }, start, t.end);
       case 'quoted':
         this.next();
-        return at({ kind: 'path', segments: [{ kind: 'member', name: t.text }] }, start, t.end);
+        return this.at({ kind: 'path', segments: [{ kind: 'member', name: t.text }] }, start, t.end);
       case 'ident': {
         if (isWord(t, 'true')) {
           this.next();
-          return at({ kind: 'lit', value: true }, start, t.end);
+          return this.at({ kind: 'lit', value: true }, start, t.end);
         }
         if (isWord(t, 'false')) {
           this.next();
-          return at({ kind: 'lit', value: false }, start, t.end);
+          return this.at({ kind: 'lit', value: false }, start, t.end);
         }
         if (isWord(t, 'null')) {
           this.next();
-          return at({ kind: 'lit', value: null }, start, t.end);
+          return this.at({ kind: 'lit', value: null }, start, t.end);
         }
         if (RESERVED.has(t.text.toLowerCase())) {
           throw this.error(`unexpected keyword '${t.text}'`, t, 'use backticks to address a member named like a keyword: `in`');
@@ -689,9 +705,9 @@ class Parser {
         this.next();
         if (isPunct(this.peek(), '(') && !this.peek().spaceBefore) {
           const args = this.parseArgs();
-          return at({ kind: 'call', name: t.text, args }, start, this.prevEnd);
+          return this.at({ kind: 'call', name: t.text, args }, start, this.prevEnd);
         }
-        return at({ kind: 'path', segments: [{ kind: 'member', name: t.text }] }, start, t.end);
+        return this.at({ kind: 'path', segments: [{ kind: 'member', name: t.text }] }, start, t.end);
       }
       case 'punct':
         if (isPunct(t, '(')) {
@@ -716,7 +732,7 @@ class Parser {
             while (this.accept(','));
             this.expect(']', 'to close list');
           }
-          return at({ kind: 'list', items }, start, this.prevEnd);
+          return this.at({ kind: 'list', items }, start, this.prevEnd);
         }
         if (isPunct(t, '{')) {
           this.next();
@@ -740,7 +756,7 @@ class Parser {
             } while (this.accept(','));
             this.expect('}', 'to close the object');
           }
-          return at({ kind: 'object', entries }, start, this.prevEnd);
+          return this.at({ kind: 'object', entries }, start, this.prevEnd);
         }
         break;
       default:

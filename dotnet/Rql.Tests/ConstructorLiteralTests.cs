@@ -339,6 +339,30 @@ namespace Rql.Tests
             Assert.Equal(1, Build<Loose>("{secret: 1}", deny("Kept")).Kept);
         }
 
+        public class Inner { public int A { get; set; } }
+        public class NeedsInner { public NeedsInner(Inner inner) { } public int N { get; set; } }
+        private sealed class NeedsInnerFactory : RqlTypeAdapter<NeedsInner>
+        {
+            public override object? CreateForLiteral(Type type, object? outer) => new NeedsInner(new Inner());
+        }
+
+        // The schema lists the parameter types of constructors that literals bind, not of any constructor there is.
+        [Fact]
+        public void SchemaListsParametersOfBoundConstructorsOnly()
+        {
+            bool Listed(Action<RqlEngine>? configure)
+            {
+                var e = Engine(configure: configure);
+                e.AddSource("n", () => new NeedsInner(new Inner()));
+                return e.DescribeTypes().Any(t => t["name"]!.GetValue<string>() == "Inner");
+            }
+            Assert.True(Listed(null));
+            Assert.False(Listed(e => e.Mutations.Enabled = false));
+            Assert.False(Listed(e => e.Mutations.CanConstructFromLiteral = t => t == typeof(NeedsInner) ? false : (bool?)null));
+            Assert.False(Listed(e => e.Mutations.LiteralKindOf = t => t == typeof(NeedsInner) ? LiteralKind.Instanced : (LiteralKind?)null));
+            Assert.False(Listed(e => e.AddAdapter(new NeedsInnerFactory())));
+        }
+
         [Fact]
         public void MemberValidatorsStillRun()
         {
@@ -353,7 +377,7 @@ namespace Rql.Tests
         {
             Assert.StartsWith("no parameter or member 'S'", Fails<Secretive>("{S: null}", e => e.ExcludeTypes(t => t == typeof(Stream))));
             Assert.Equal(1, Build<Secretive>("{N: 1}", e => e.ExcludeTypes(t => t == typeof(Stream))).N);
-            Assert.StartsWith("cannot construct Loose", Fails<Loose>("{secret: 1}", e => e.ExcludeTypes(t => t == typeof(Loose))));
+            Assert.StartsWith("Loose is excluded by the host", Fails<Loose>("{secret: 1}", e => e.ExcludeTypes(t => t == typeof(Loose))));
             Scene.Constructed = 0;
             Assert.Contains("is an engine object", Fails<Scene>("{x: 1}", e => e.AddAdapter(new SceneAdapter())));
             Assert.Contains("is an engine object", Fails<Loose>("{secret: 1}", e => e.Mutations.CanConstructFromLiteral = t => t == typeof(Loose) ? false : (bool?)null));
@@ -416,7 +440,7 @@ namespace Rql.Tests
         [Fact]
         public void DeepTiesStayCheap()
         {
-            var text = string.Concat(Enumerable.Repeat("{Next: ", 60)) + "null" + string.Concat(Enumerable.Repeat("}", 60));
+            var text = string.Concat(Enumerable.Repeat("{Next: ", 29)) + "null" + string.Concat(Enumerable.Repeat("}", 29));
             var sw = System.Diagnostics.Stopwatch.StartNew();
             Assert.Contains("equally well", Fails<TiedLink>(text));
             Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5));

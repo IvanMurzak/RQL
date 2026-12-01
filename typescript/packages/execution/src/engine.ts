@@ -2,11 +2,12 @@
  * Host-facing RQL runtime over live JS objects (port of dotnet/Rql.Execution/RqlEngine.cs):
  * sources, extension functions/stages, mutation policy, budgets, stable references.
  */
-import { diagnostic, failResult, formatNumber, type Budgets, type JsonObject, type QueryOptions, type QueryPlan, type QueryResult } from '@rql/contracts';
+import { diagnostic, failResult, formatNumber, isTooDeep, MAX_EXPR_DEPTH, RqlError, type Budgets, type JsonObject, type QueryOptions, type QueryPlan, type QueryResult } from '@rql/contracts';
 import { isIdentStart, splitStatements, tryParse } from '@rql/parser';
 import { reachableTypes, typeDescriptor } from './describe.js';
 import { firstAnswer, type ClassAdapter, type InterfaceAdapter, type LiteralKind, type TypeAdapter } from './adapters.js';
 import { Exec, now } from './exec.js';
+import { reading } from './guard.js';
 import { Pipeline } from './pipeline.js';
 import { runStatements } from './script.js';
 import { EnumValue, TypeModel, type Ctor, type MemberAccessor, type MethodAccessor, type TypeInfo, type TypeRef } from './types.js';
@@ -127,7 +128,13 @@ export interface MutationRecord {
   readonly owner: object;
   /** The written path (`set`) or the method signature (`call`). */
   readonly member: string;
+  /** The value before the change; undefined when `oldKnown` is false. */
   readonly old: unknown;
+  /**
+   * False when the written member is write-only (spec §3): there is no old value, so this change cannot be undone by writing
+   * it back.
+   */
+  readonly oldKnown: boolean;
   readonly new: unknown;
   /** The invoked method for `call`. */
   readonly method?: MethodAccessor;
@@ -142,6 +149,8 @@ export interface EngineDefaults {
   maxDepth: number;
   timeoutMs: number;
   maxOutputBytes: number;
+  /** The size of one value, an item or a cell (spec §6 "Size of a value"); a request's `budgets.maxOutputBytes` replaces it. */
+  maxValueBytes: number;
   defaultRecurseDepth: number;
   /** Hard caps applied after request budgets. */
   hardMaxVisited: number;
@@ -177,6 +186,7 @@ export class RqlEngine {
     maxDepth: 16,
     timeoutMs: 2_000,
     maxOutputBytes: 65_536,
+    maxValueBytes: 32_768,
     defaultRecurseDepth: 8,
     hardMaxVisited: 5_000_000,
     hardMaxRows: 10_000,
@@ -413,11 +423,12 @@ export class RqlEngine {
       plan = parsed.plan;
     } else {
       plan = query;
+      if (isTooDeep(plan)) return failResult([diagnostic('error', 'invalid-plan', `expression deeper than ${MAX_EXPR_DEPTH} levels`)]);
     }
     const x = new Exec(this, budgets, options, plan);
     let result: QueryResult;
     try {
-      result = new Pipeline(x).run();
+      result = reading(x, () => new Pipeline(x).run());
     } catch (e) {
       // Last line of defence: untrusted queries must never crash the host with a raw exception.
       const name = e instanceof Error ? e.name : typeof e;
@@ -439,14 +450,14 @@ export class RqlEngine {
 
   /**
    * Liveness (the one definition, spec §13): the first adapter verdict, else the host `isAlive` hook
-   * (asked about host objects only, not about engine values such as rows or map entries), else alive.
+   * (asked about host objects only, not about structs or engine values such as rows or map entries), else alive.
    */
   alive(o: object): boolean {
     const verdict = this.types.adapterAlive(o);
     if (verdict !== undefined) return verdict;
     if (this.isAlive === undefined) return true;
     const info = this.types.infoOf(o);
-    return info.ctor === undefined || (info.kind !== 'object' && info.kind !== 'struct') || this.isAlive(o);
+    return info.ctor === undefined || info.kind !== 'object' || this.isAlive(o);
   }
 
   private handleOf(o: object): number {
@@ -594,13 +605,13 @@ export class RqlEngine {
     return reachableTypes(this.types, roots).map((t) => typeDescriptor(this.types, t, this.mutations.enabled));
   }
 
-  /** Resolves a reference; tolerates copied display forms such as "Enemy#12(Goblin_0012)". */
-  resolveRef(reference: string, x?: Exec): RefResolution {
+  /** Resolves a reference; tolerates copied display forms such as "Enemy#12(Goblin_0012)" unless only its whole id counts. */
+  resolveRef(reference: string, x?: Exec, tolerant = true): RefResolution {
     // Ids may contain spaces / parentheses (asset paths): the exact text wins; copied display forms such as
     // "Enemy#12(Goblin_0012)" or "Enemy#12 Goblin" resolve through their trimmed prefix.
     const exact = reference.trim();
     const cut = exact.search(/[ (\t]/);
-    const forms = cut > 0 ? [exact, exact.slice(0, cut)] : [exact];
+    const forms = cut > 0 && tolerant ? [exact, exact.slice(0, cut)] : [exact];
     const parsed = forms.map(parseRef);
     const first = parsed[0];
     if (first === undefined) {
@@ -665,9 +676,17 @@ export class RqlEngine {
       visited.add(o);
       const info = this.types.infoOf(o);
       if (info.isList || info.isMap) {
-        for (const e of elements(o, info)) {
-          const ev = e instanceof MapEntry ? e.Value : e;
-          if (typeof ev === 'object' && ev !== null && !(ev instanceof EnumValue)) stack.push({ o: ev, depth });
+        const mark = stack.length;
+        try {
+          for (const e of elements(o, info)) {
+            const ev = e instanceof MapEntry ? e.Value : e;
+            if (typeof ev === 'object' && ev !== null && !(ev instanceof EnumValue)) stack.push({ o: ev, depth });
+          }
+        } catch (e) {
+          // Nobody named this collection: one that throws gives the elements before, an endless one none (they would use up
+          // the search), and the search goes on.
+          if (!(e instanceof RqlError) || (e.code !== 'getter-threw' && e.code !== 'budget-exceeded')) throw e;
+          if (e.code === 'budget-exceeded') stack.length = mark;
         }
         continue;
       }

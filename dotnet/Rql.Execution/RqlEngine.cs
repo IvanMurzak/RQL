@@ -34,11 +34,12 @@ namespace Rql.Execution
     public sealed class MutationRecord
     {
         internal MutationRecord(object item, object owner, string member, object? oldValue, object? newValue, CallableMethod? method,
-                                IReadOnlyList<object>? owners = null, IReadOnlyList<object?>? args = null)
+                                IReadOnlyList<object>? owners = null, IReadOnlyList<object?>? args = null, bool oldKnown = true)
         {
             Item = item; Owner = owner; Member = member; Old = oldValue; New = newValue; Method = method;
             Owners = owners ?? new[] { owner };
             Args = args ?? Array.Empty<object?>();
+            OldKnown = oldKnown;
         }
 
         /// <summary>The coerced arguments of a <c>call</c> (defaults filled in); empty for <c>set</c>.</summary>
@@ -60,7 +61,13 @@ namespace Rql.Execution
         public object Owner { get; }
         /// <summary>The written path (<c>set</c>) or the method signature (<c>call</c>).</summary>
         public string Member { get; }
+        /// <summary>The value before the change; null when <see cref="OldKnown"/> is false.</summary>
         public object? Old { get; }
+        /// <summary>
+        /// False when the written member is write-only (spec §3): there is no old value, so this change cannot be undone by
+        /// writing it back (hosts use their own undo).
+        /// </summary>
+        public bool OldKnown { get; }
         public object? New { get; }
         /// <summary>The invoked method for <c>call</c>; null for <c>set</c>.</summary>
         public CallableMethod? Method { get; }
@@ -165,6 +172,21 @@ namespace Rql.Execution
         public int MaxDepth { get; set; } = 16;
         public int TimeoutMs { get; set; } = 2_000;
         public int MaxOutputBytes { get; set; } = 65_536;
+
+        /// <summary>
+        /// The size of one value: a presented item, a query's item or cell (spec §6 "Size of a value"); what is longer is shortened,
+        /// with a warning. The default, about 8 000 tokens, is twice what a result shows whole (<see cref="MaxFullResultBytes"/>,
+        /// which a presented item may always have) and half of <see cref="MaxOutputBytes"/>, which bounds it too.
+        /// A request's <see cref="Budgets.MaxOutputBytes"/> replaces it.
+        /// </summary>
+        public int MaxValueBytes { get; set; } = 32_768;
+
+        /// <summary>
+        /// The text up to which <see cref="RqlEngine.Present"/> shows a result whole: every element and every level (spec §6
+        /// "Results"). A larger one has the limits of a query: 20 elements per nested list, three levels.
+        /// </summary>
+        public int MaxFullResultBytes { get; set; } = 16_384;
+
         public int DefaultRecurseDepth { get; set; } = 8;
         /// <summary>Hard caps applied after request budgets.</summary>
         public int HardMaxVisited { get; set; } = 5_000_000;
@@ -199,6 +221,9 @@ namespace Rql.Execution
 
         public TypeModel Types { get; private set; }
 
+        /// <summary>The engine's own model, which it configures: the shared one is nobody's.</summary>
+        private TypeModel OwnTypes() => ReferenceEquals(Types, TypeModel.Shared) ? Types = new TypeModel(Types.Mode) : Types;
+
         /// <summary>
         /// Never expose members whose type (or element / generic argument type) matches <paramref name="excluded"/>,
         /// e.g. <c>t => t.Assembly.GetName().Name == "Unity.TextMeshPro"</c> (spec §13). Configure before queries run.
@@ -206,8 +231,7 @@ namespace Rql.Execution
         public RqlEngine ExcludeTypes(Func<Type, bool> excluded)
         {
             if (excluded == null) throw new ArgumentNullException(nameof(excluded));
-            if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-            Types.ExcludeTypes(excluded);
+            OwnTypes().ExcludeTypes(excluded);
             InvalidateKnownMembers();
             return this;
         }
@@ -250,8 +274,7 @@ namespace Rql.Execution
         public RqlEngine AddAdapter(RqlTypeAdapter adapter)
         {
             if (adapter == null) throw new ArgumentNullException(nameof(adapter));
-            if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-            Types.AddAdapter(adapter);
+            OwnTypes().AddAdapter(adapter);
             Recording?.Adapters.Add(adapter);
             InvalidateKnownMembers();
             return this;
@@ -267,14 +290,54 @@ namespace Rql.Execution
         public MutationPolicy Mutations { get; } = new MutationPolicy();
         public string RuntimeName { get; set; } = "dotnet";
 
+        /// <summary>
+        /// The serializer options the [JsonConverter]s of types and members get (spec §13 "Serializer attributes"): the host's own,
+        /// e.g. <c>() => reflector.JsonSerializerOptions</c>. Asked for each conversion; null (or a null answer): the serializer's defaults.
+        /// </summary>
+        public Func<System.Text.Json.JsonSerializerOptions?>? JsonOptions
+        {
+            get => Types.JsonOptions;
+            set
+            {
+                OwnTypes().JsonOptions = value;
+            }
+        }
+
+        /// <summary>
+        /// Whether serializer attributes ([JsonConverter], [JsonIgnore], [JsonPropertyName], …, spec §13) apply; true by default.
+        /// Set it before queries run.
+        /// </summary>
+        public bool SerializerAttributes
+        {
+            get => Types.SerializerAttributes;
+            set
+            {
+                if (value == Types.SerializerAttributes) return;
+                OwnTypes().SerializerAttributes = value;
+                InvalidateKnownMembers();
+            }
+        }
+
+        /// <summary>
+        /// Told once per type, for the host's log, what RQL does not do with it (a Newtonsoft.Json converter, spec §13): the
+        /// type and the text. May be called from any thread that meets a type; what it throws is ignored.
+        /// </summary>
+        public Action<Type, string>? TypeWarning
+        {
+            get => Types.TypeWarning;
+            set
+            {
+                OwnTypes().TypeWarning = value;
+            }
+        }
+
         /// <summary>Liveness check for explicitly destroyed objects (Unity/Unreal style). Null = always alive.</summary>
         public Func<object, bool>? IsAlive
         {
             get => Types.HostAlive;
             set
             {
-                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-                Types.HostAlive = value;
+                OwnTypes().HostAlive = value;
             }
         }
 
@@ -289,8 +352,7 @@ namespace Rql.Execution
             get => Types.EnumAliases;
             set
             {
-                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-                Types.EnumAliases = value;
+                OwnTypes().EnumAliases = value;
             }
         }
 
@@ -305,8 +367,7 @@ namespace Rql.Execution
             get => Types.TypeDisplayName;
             set
             {
-                if (ReferenceEquals(Types, TypeModel.Shared)) Types = new TypeModel(Types.Mode);
-                Types.TypeDisplayName = value;
+                OwnTypes().TypeDisplayName = value;
                 InvalidateKnownMembers();
             }
         }
@@ -353,7 +414,8 @@ namespace Rql.Execution
             var type = typeof(T);
             var element = type.IsArray ? type.GetElementType()
                 : TypeModel.FindGeneric(type, typeof(IEnumerable<>))?.GetGenericArguments()[0];
-            var item = element ?? (typeof(System.Collections.IEnumerable).IsAssignableFrom(type) ? typeof(object) : type);
+            var info = TypeModel.Get(type);
+            var item = !info.IsList && !info.IsMap ? type : element ?? typeof(object);
             bool untyped = item == typeof(object) || item.IsInterface;
             return AddSource(name, () => getter(), description, untyped ? null : type);
         }
@@ -363,8 +425,8 @@ namespace Rql.Execution
         // Every type each source has produced so far (by source name). Known names come from these types, not from the
         // current values: a source that is null right now (no selection, no open prefab) keeps the types it had, and the
         // reachability walk reruns only when a source shows a new type (spec §8 known names).
-        private readonly Dictionary<string, HashSet<Type>> _sourceTypes = new Dictionary<string, HashSet<Type>>(StringComparer.Ordinal);
-        private int _knownVersion;
+        private readonly Dictionary<string, List<TypeRef>> _sourceTypes = new Dictionary<string, List<TypeRef>>(StringComparer.Ordinal);
+        private int _knownVersion, _knownGeneration;
 
         private void InvalidateKnownMembers()
         {
@@ -378,8 +440,11 @@ namespace Rql.Execution
             var t = value.GetType();
             lock (_sourceTypes)
             {
-                if (!_sourceTypes.TryGetValue(source, out var types)) _sourceTypes[source] = types = new HashSet<Type>();
-                if (types.Add(t)) InvalidateKnownMembers();
+                if (!_sourceTypes.TryGetValue(source, out var types)) _sourceTypes[source] = types = new List<TypeRef>();
+                if (types.Any(x => x.Type == t)) return;
+                types.RemoveAll(x => x.Type == null);
+                types.Add(new TypeRef(t));
+                InvalidateKnownMembers();
             }
         }
 
@@ -411,7 +476,7 @@ namespace Rql.Execution
                 {
                     if (s.DeclaredType != null) result.Add((s.Name, s.DeclaredType));
                     if (_sourceTypes.TryGetValue(s.Name, out var seen))
-                        foreach (var t in seen) if (t != s.DeclaredType) result.Add((s.Name, t));
+                        foreach (var t in seen.Select(x => x.Type)) if (t != null && t != s.DeclaredType) result.Add((s.Name, t));
                 }
             }
             return result;
@@ -421,8 +486,8 @@ namespace Rql.Execution
         private (HashSet<string> names, List<Type> types) Known()
         {
             lock (_sourceTypes)
-                if (_knownMembers != null && _knownTypes != null) return (_knownMembers, _knownTypes);
-            int version;
+                if (_knownMembers != null && _knownTypes != null && _knownGeneration == Types.Generation) return (_knownMembers, _knownTypes.Select(t => t.Type!).Where(t => t != null).ToList());
+            int version, generation = Types.Generation;
             lock (_sourceTypes) version = _knownVersion;
             var roots = SourceTypes().Select(st => st.type).Distinct().ToList();
             var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "key", "value", "count", "Count", "Length" };
@@ -438,12 +503,12 @@ namespace Rql.Execution
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { /* a type the model cannot describe adds no names */ }
             }
             lock (_sourceTypes)
-                if (version == _knownVersion) { _knownMembers = known; _knownTypes = reachable; } // changed meanwhile: walk again next time
+                if (version == _knownVersion) { _knownGeneration = generation; _knownMembers = known; _knownTypes = reachable.Select(t => new TypeRef(t)).ToList(); } // changed meanwhile: walk again next time
             return (known, reachable);
         }
 
         // The reachable types the cached names came from (set and cleared together with _knownMembers).
-        private List<Type>? _knownTypes;
+        private List<TypeRef>? _knownTypes;
 
         /// <summary>
         /// Names of the known object types (statically reachable from what the sources produced) that have a member of this name,
@@ -542,11 +607,13 @@ namespace Rql.Execution
 
         public QueryResult Execute(QueryPlan plan, Budgets? budgets = null, QueryOptions? options = null)
         {
+            var deep = PlanScan.AllExprs(plan).FirstOrDefault(e => e.Depth > Expr.MaxDepth);
+            if (deep != null) return QueryResult.Fail(new[] { Diagnostic.Error("invalid-plan", $"expression deeper than {Expr.MaxDepth} levels") });
             var x = new Exec(this, budgets ?? new Budgets(), options ?? new QueryOptions(), plan);
             QueryResult result;
             try
             {
-                result = new Pipeline(x).Run();
+                using (x.Run()) result = new Pipeline(x).Run();
             }
             catch (Exception ex) when (!(ex is OutOfMemoryException))
             {
@@ -573,6 +640,7 @@ namespace Rql.Execution
                 return Array.Empty<object?>();
             }
             var x = new Exec(this, budgets ?? new Budgets(), new QueryOptions(), plan);
+            using var running = x.Run();
             var items = new Pipeline(x).LiveItems(x.MaxRows, out var diags);
             diagnostics = diags;
             return items;
@@ -582,10 +650,14 @@ namespace Rql.Execution
         /// Host API: evaluate ONE value expression outside a query — a literal (<c>{name: "Lamp", at: [1, 2, 3]}</c>,
         /// <c>"(1, 2, 3)"</c>), <c>ref("GameObject#12")</c> or a host function such as <c>unity.find("Player")</c> — and
         /// coerce it to <paramref name="target"/> with the same rules as <c>set</c> (adapters, <c>$type</c>, enums).
-        /// A bare word (<c>Directional</c>) reads as text, so enum values need no quotes. Used for tool arguments.
+        /// A bare word (<c>Directional</c>, <c>$name</c>) reads as text, so enum values need no quotes. Used for tool arguments.
         /// </summary>
-        public bool TryEvaluateValue(string text, Type target, out object? value, out string? error)
+        public bool TryEvaluateValue(string text, Type target, out object? value, out string? error) => TryEvaluateValue(text, target, out value, out error, out _);
+
+        /// <param name="thrown">What the host's code threw while the value was coerced (<paramref name="error"/> tells it); null: it was refused.</param>
+        public bool TryEvaluateValue(string text, Type target, out object? value, out string? error, out Exception? thrown)
         {
+            thrown = null;
             value = null;
             error = null;
             Expr e;
@@ -593,13 +665,55 @@ namespace Rql.Execution
             catch (RqlException ex) { error = ex.Message; return false; }
             object? raw;
             e = BareWordsAsText(e);
-            var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(e, Array.Empty<Stage>()));
+            var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(e, Array.Empty<Stage>())) { RefusesDead = true };
+            using var running = x.Run();
             try { raw = new Compiler(x).Compile(e)(x); }
             catch (RqlException ex) { error = ex.Message; return false; }
-            catch (Exception ex) when (!(ex is OutOfMemoryException)) { error = ex.GetType().Name + ": " + ex.Message; return false; }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { error = ThrewText(ex); return false; }
             if (raw is RqlError err) { error = err.Detail ?? err.Code; return false; }
             if (raw is Missing || raw is Unknown) { error = "the value is missing"; return false; }
-            return Coerce.TryTo(x.Kernel, raw, target, out value, out error);
+            try
+            {
+                if (Coerce.TryTo(x.Kernel, raw, target, out value, out error)) return true;
+                value = null;
+                return false;
+            }
+            catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
+            catch (Exception ex) when (V.Host(ex)) { value = null; error = ThrewText(thrown = ex); return false; }
+        }
+
+        /// <summary>The end of the reason when <see cref="TryEvaluateValue"/> refuses a value that names a destroyed object: such a text is no other value.</summary>
+        public const string DestroyedValue = "was destroyed (a stale reference)";
+
+        /// <summary>
+        /// Host API: whether a text, given where <paramref name="target"/> is expected, is a reference as results show it (spec §7 "References as
+        /// text") and so never another text, such as a name: it has an object's name in parentheses, or a type of the host's objects is called so.
+        /// </summary>
+        public bool IsReference(string text, Type target) => Coerce.IsReference(new RqlKernel(Types, Mutations), text, target);
+
+        /// <summary>
+        /// Host API: as <see cref="TryEvaluateValue"/> for a value that needs no evaluation, coerced as it is; a
+        /// <see cref="System.Text.Json.JsonElement"/> reaches a type's converter, or a JSON value, with every digit it has.
+        /// </summary>
+        public bool TryConvertValue(object? raw, Type target, out object? value, out string? error) => TryConvertValue(raw, target, out value, out error, out _);
+
+        /// <param name="thrown">What the host's code threw (<paramref name="error"/> tells it); null: the value was refused.</param>
+        public bool TryConvertValue(object? raw, Type target, out object? value, out string? error, out Exception? thrown)
+        {
+            thrown = null;
+            value = null;
+            var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(new LitExpr(null), Array.Empty<Stage>()));
+            using var running = x.Run();
+            try { return Coerce.TryTo(x.Kernel, raw, target, out value, out error); }
+            catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
+            catch (Exception ex) when (V.Host(ex)) { value = null; error = ThrewText(thrown = ex); return false; }
+        }
+
+        // What the host's code threw, not how reflection reports it.
+        private static string ThrewText(Exception ex)
+        {
+            ex = ex.GetBaseException();
+            return ex.GetType().Name + ": " + ex.Message;
         }
 
         /// <summary>
@@ -607,29 +721,33 @@ namespace Rql.Execution
         /// agents: the sets of keys a literal may name together, besides <c>"$type"</c>. One set, the writable members, for a type
         /// built by assigning members; one per constructor that adds keys otherwise (the more specific sets only). Any subset of a
         /// set is accepted, except that a type which also has a parameterless constructor needs a read-only member's key to use
-        /// another one. Empty for types literals never build (engine objects, collections, scalars).
+        /// another one. Empty for types literals never build (engine objects, collections, scalars, types read by a converter).
         /// </summary>
         public IReadOnlyList<IReadOnlyList<LiteralKey>> LiteralShapes(Type type)
         {
             var info = Types.Info(Nullable.GetUnderlyingType(type) ?? type);
             bool constructors = BuiltByConstructor(info, out var kind);
-            return (info.IsObject || info.IsStruct) && kind != LiteralKind.Engine ? info.Construction.Shapes(info, constructors) : Array.Empty<IReadOnlyList<LiteralKey>>();
+            return (info.IsObject || info.IsStruct) && info.ReadConversion == null && !info.IsContent && kind != LiteralKind.Engine ? info.Construction.Shapes(info, constructors) : Array.Empty<IReadOnlyList<LiteralKey>>();
         }
 
         /// <summary>Whether literals of a type (or some of them) go through a constructor; one an adapter's factory builds does not.</summary>
         internal bool BuiltByConstructor(Rql.Execution.TypeInfo info, out LiteralKind kind)
         {
             kind = new RqlKernel(Types, Mutations).KindOf(info.Type);
-            return kind == LiteralKind.Value && (info.IsObject || info.IsStruct) && info.FactoryAdapters.Length == 0 && info.Construction.ByConstructor;
+            return kind == LiteralKind.Value && (info.IsObject || info.IsStruct) && info.ReadConversion == null && !info.IsContent && info.FactoryAdapters.Length == 0 && info.Construction.ByConstructor;
         }
 
-        // A standalone value has no current item, so a bare word (an enum value such as Low) can only mean its text.
+        // A standalone value has no current item, so a bare word (an enum value such as Low), $ and $name can only mean their text.
         private static Expr BareWordsAsText(Expr e)
         {
             switch (e)
             {
                 case PathExpr p when p.On == null && p.Segments.Count == 1 && p.Segments[0].Kind == SegmentKind.Member:
                     return new LitExpr(p.Segments[0].Name);
+                case PathExpr m when m.On == null && m.Segments.Count == 1 && m.Segments[0].Kind == SegmentKind.Meta:
+                    return new LitExpr("$" + m.Segments[0].Name);
+                case PathExpr i when i.On == null && i.Segments.Count == 0:
+                    return new LitExpr("$");
                 case ObjectExpr o:
                     return new ObjectExpr(o.Entries.Select(kv => new KeyValuePair<string, Expr>(kv.Key, BareWordsAsText(kv.Value))).ToList());
                 case ListExpr l:
@@ -640,29 +758,58 @@ namespace Rql.Execution
         }
 
         /// <summary>
-        /// Host API: <paramref name="value"/> encoded as a query result would be — one item per element of a list, one item
-        /// otherwise (scalars as a scalar result) — e.g. to show a tool's return value in the agent format. Nested lists and
-        /// plain objects are written out <paramref name="expand"/> levels deep (queries summarise them).
+        /// Host API: <paramref name="value"/> as a result (spec §6 "Results") — one item per element of a list, one item
+        /// otherwise (scalars as a scalar result) — e.g. to show a tool's return value in the agent format. A result up to
+        /// <see cref="EngineDefaults.MaxFullResultBytes"/> is written out whole, at most <paramref name="expand"/> levels deep; a larger
+        /// one within the limits of a query, three levels deep. The host's own objects with an identity member are references; one whose
+        /// identity only an adapter gives is a reference inside another value, and on its own or inside another host object shows its
+        /// <c>$ref</c> and its members. Nested objects that <c>ref()</c> gives back are references; every other object shows its members.
+        /// No item is longer than <see cref="EngineDefaults.MaxValueBytes"/>: what does not fit is counted in it (<c>"…+N"</c>) and reported
+        /// by an <c>output-truncated</c> warning that says where, which texts made of the items alone should carry too.
+        /// A sequence that is endless or too long to count within the default budgets is shown in part, without a <see cref="QueryResult.Total"/>.
         /// </summary>
-        public QueryResult Present(object? value, int expand = 3)
+        /// <param name="expand">0: the value as a query shows it (objects with an identity or a name are references).</param>
+        public QueryResult Present(object? value, int expand = MaxPresentLevels) => Present(value, null, expand);
+
+        /// <summary>
+        /// As <see cref="Present(object, int)"/> for a value of a place declared as <paramref name="declared"/>, such as what a method returns: a
+        /// value of another type shows its <c>"$type"</c> where that is data (spec §6 "Results"), as every member, element and entry does.
+        /// </summary>
+        public QueryResult Present(object? value, Type? declared, int expand = MaxPresentLevels)
         {
             var x = new Exec(this, new Budgets(), new QueryOptions(), new QueryPlan(new LitExpr(null), Array.Empty<Stage>()));
+            using var running = x.Run();
             var enc = new Encoder(x, expand);
+            value = Types.Live(value);
             var info = value == null ? null : Types.Info(value.GetType());
-            if (value == null || info!.Kind == TypeKind.Scalar || info.Kind == TypeKind.Enum)
-                return new QueryResult { Ok = true, Kind = ResultKind.Scalar, HasValue = true, Value = enc.Encode(value) };
-            if (info.Kind == TypeKind.List && value is System.Collections.IEnumerable list)
+            if (info != null && (info.IsContent || info.WriteConversion != null))
             {
-                var items = new List<object?>();
-                foreach (var it in list) items.Add(it);
-                var r = enc.Items(items);
-                r.Total ??= items.Count;
-                return r;
+                try { if (enc.Presented(value!, info) is QueryResult presented) return presented; }
+                catch (RqlException ex) { return QueryResult.Fail(new[] { ex.ToDiagnostic() }); }
+                catch (Exception ex) when (info.IsContent && V.Host(ex)) { return QueryResult.Fail(new[] { V.ReadFailed(value!, ex).ToDiagnostic() }); } // a disposed document
             }
-            return enc.Items(new List<object?> { value });
+            if (value == null || info!.Kind == TypeKind.Scalar || info.Kind == TypeKind.Enum)
+                return enc.Scalar(value);
+            var r = info.Kind == TypeKind.List ? enc.Sequence(value, declared) : enc.Items(new List<object?> { value }, declared);
+            r.CellErrors.AddRange(x.CellErrors);
+            return r;
         }
 
+        /// <summary>The levels <see cref="Present"/> writes out unless the caller says otherwise.</summary>
+        internal const int MaxPresentLevels = 32;
+
         // ------------------------------------------------------------ references
+
+        /// <summary>Whether <c>ref()</c> of the object's reference gives back this very object.</summary>
+        internal bool Resolves(object o, TypeInfo info, SourceWalk walk)
+        {
+            try
+            {
+                if (!(StableIdOf(o, info) is string id)) return false;
+                return walk.GivesBack(o, info, id);
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; } // a source or the host's lookup failed: the data says more
+        }
 
         /// <summary>Stable reference string for an object: "Type#id" or session handle "Type@n".</summary>
         public string RefOf(object o)
@@ -674,7 +821,7 @@ namespace Rql.Execution
         }
 
         /// <summary>The "#id" part of a stable reference: adapter identity first, then the id member; null = none.</summary>
-        private static string? StableIdOf(object o, TypeInfo info)
+        internal static string? StableIdOf(object o, TypeInfo info)
         {
             foreach (var a in info.IdentityAdapters)
             {
@@ -684,7 +831,7 @@ namespace Rql.Execution
             if (info.IdMember == null) return null;
             object? id;
             try { id = info.IdMember.Getter(o); } catch { id = null; }
-            return id == null ? null : Convert.ToString(id, CultureInfo.InvariantCulture);
+            return id == null ? null : V.ScalarText(id) ?? Convert.ToString(id, CultureInfo.InvariantCulture);
         }
 
         /// <summary>Liveness: the first adapter verdict, else the host <see cref="IsAlive"/> hook, else alive.</summary>
@@ -717,7 +864,7 @@ namespace Rql.Execution
                 try { v = s.Getter(); } catch { continue; }
                 if (v != null) roots.Add(v.GetType());
             }
-            return Describe.Reachable(Types, roots, parameters: Mutations.Enabled).Select(t => Describe.TypeDescriptor(this, t)).ToList();
+            return Describe.Reachable(Types, roots, byConstructor: Mutations.Enabled ? i => BuiltByConstructor(i, out _) : (Func<TypeInfo, bool>?)null).Select(t => Describe.TypeDescriptor(this, t)).ToList();
         }
 
         /// <summary>
@@ -807,11 +954,31 @@ namespace Rql.Execution
                 : $"the object may be gone or its $ref stale; re-query it ({find}) to get a fresh $ref";
         }
 
-        internal object? ResolveRef(string reference, out string? error, Exec? x = null)
+        internal object? ResolveRef(string reference, out string? error, Exec? x = null) => ResolveRef(reference, out error, x, tolerant: true);
+
+        /// <summary>As <see cref="ResolveRef(string, out string, Exec)"/> of nothing but the whole id (spec §7 "References as text").</summary>
+        internal object? ResolveExactRef(string reference, out string? error, Exec x) => ResolveRef(reference, out error, x, tolerant: false);
+
+        /// <summary>
+        /// The object of a text that may be no reference at all: without a lookup of the host one walk of the sources for all such texts, within a time of
+        /// its own, so that names cost nothing of the query.
+        /// </summary>
+        internal object? FindUnsure(string reference, Exec x)
+        {
+            reference = reference.Trim();
+            int i = reference.IndexOf('#');
+            if (ResolveStableRef != null || i <= 0 || reference.IndexOf('@') is >= 0 and var at && at < i) return ResolveExactRef(reference, out _, x);
+            object? found;
+            try { found = (x.TextRefs ??= new SourceWalk(x)).Find(reference.Substring(0, i), reference.Substring(i + 1)); }
+            catch (Exception ex) when (V.Host(ex)) { return null; } // a source that cannot be read: a name needs none
+            return found != null && Alive(found) ? found : null;
+        }
+
+        private object? ResolveRef(string reference, out string? error, Exec? x, bool tolerant)
         {
             error = null;
             reference = reference.Trim();
-            int i = reference.IndexOfAny(new[] { '#', '@' });
+            int i = reference.IndexOfAny(Parsing.ReferenceText.Marks);
             if (i <= 0 || i == reference.Length - 1)
             {
                 error = $"malformed reference '{reference}' (expected Type#id or Type@handle)";
@@ -822,7 +989,7 @@ namespace Rql.Execution
             // Ids may contain spaces / parentheses (asset paths), so the exact id is preferred; copied display forms such as
             // "Enemy#12(Goblin_0012)" or "Enemy#12 Goblin" still resolve through the id up to the first space / "(".
             int cut = id.IndexOfAny(new[] { ' ', '(', '\t' });
-            string? display = cut > 0 ? id.Substring(0, cut) : null;
+            string? display = cut > 0 && tolerant ? id.Substring(0, cut) : null;
             object? found = null;
             if (reference[i] == '@')
             {
@@ -862,7 +1029,7 @@ namespace Rql.Execution
         /// </summary>
         private object? SearchSources(string type, string id, string? display, Exec? x)
         {
-            var key = type + "#" + id;
+            var key = type + "#" + id + (display == null ? "" : "\n" + display);
             if (x != null && x.RefCache.TryGetValue(key, out var cached)) return cached;
             var found = SearchSourcesCore(type, id, display, x);
             if (x != null) x.RefCache[key] = found;
@@ -872,6 +1039,19 @@ namespace Rql.Execution
         private object? SearchSourcesCore(string type, string id, string? display, Exec? x)
         {
             object? displayMatch = null;
+            foreach (var (o, info) in ReachableFromSources(x))
+            {
+                if (!info.IsA(type)) continue;
+                var sid = StableIdOf(o, info);
+                if (sid == id) return o;
+                if (display != null && displayMatch == null && sid == display) displayMatch = o;
+            }
+            return displayMatch;
+        }
+
+        /// <summary>The objects ref() can find, in its order: one bounded walk over the owning members of all sources.</summary>
+        internal IEnumerable<(object o, TypeInfo info)> ReachableFromSources(Exec? x)
+        {
             var visited = new HashSet<object>(RefEq.Instance);
             var stack = new Stack<(object, int)>();
             foreach (var s in _sources.Values)
@@ -888,20 +1068,23 @@ namespace Rql.Execution
                 var info = Types.Info(o.GetType());
                 if (info.IsList || info.IsMap)
                 {
-                    foreach (var e in V.Enumerate(o))
+                    int mark = stack.Count;
+                    try
                     {
-                        var ev = e is MapEntry me ? me.Value : e;
-                        if (ev != null && !TypeModel.IsScalarType(ev.GetType())) stack.Push((ev, depth));
+                        foreach (var e in V.Enumerate(o))
+                        {
+                            var ev = e is MapEntry me ? me.Value : e;
+                            if (ev != null && !TypeModel.IsScalarType(ev.GetType())) stack.Push((ev, depth));
+                        }
                     }
+                    // Nobody named this collection: one that throws gives the elements before, an endless one none (they would use up
+                    // the search), and the search goes on.
+                    catch (RqlException ex) when (ex.Code == "getter-threw") { }
+                    catch (RqlException ex) when (ex.Code == "budget-exceeded") { while (stack.Count > mark) stack.Pop(); }
                     continue;
                 }
                 if (!info.IsObject) continue;
-                if (info.IsA(type))
-                {
-                    var sid = StableIdOf(o, info);
-                    if (sid == id) return o;
-                    if (display != null && displayMatch == null && sid == display) displayMatch = o;
-                }
+                yield return (o, info);
                 if (depth >= 32) continue;
                 foreach (var m in info.ImplicitMembers)
                 {
@@ -911,7 +1094,80 @@ namespace Rql.Execution
                     if (v != null && !v.GetType().IsValueType) stack.Push((v, depth + 1));
                 }
             }
-            return displayMatch;
+        }
+    }
+
+    /// <summary>
+    /// What ref() gives back for the references of one result (spec §6 "Results"): the host's lookup, or one walk of the sources, only as
+    /// far as a result asks and only once for it. Within a time of its own, a part of the result's: an object not answered by then counts as one
+    /// ref() does not give back, and its data is shown.
+    /// </summary>
+    internal sealed class SourceWalk
+    {
+        private readonly Exec _x, _own;
+        private readonly Dictionary<string, List<(object o, TypeInfo info)>> _found = new Dictionary<string, List<(object o, TypeInfo info)>>(StringComparer.Ordinal);
+        private IEnumerator<(object o, TypeInfo info)>? _rest;
+        private bool _ended;
+        private long _left;
+
+        public SourceWalk(Exec x)
+        {
+            _x = x;
+            _own = new Exec(x.Engine, new Budgets(), x.Options, x.Plan);
+            _left = Exec.Ticks(x.TimeoutMs) / 10;
+        }
+
+        public bool GivesBack(object o, TypeInfo info, string id)
+        {
+            if (_left <= 0) return false;
+            // What it takes is not taken from reading the result's own sequences.
+            long began = System.Diagnostics.Stopwatch.GetTimestamp();
+            _own.ReadUntil(began + _left);
+            using var running = _own.Run();
+            try
+            {
+                return _x.Engine.ResolveStableRef is Func<string, string, object?> lookup ? ReferenceEquals(lookup(info.ShortName, id), o) : ReferenceEquals(First(info.ShortName, id), o);
+            }
+            finally
+            {
+                long spent = System.Diagnostics.Stopwatch.GetTimestamp() - began;
+                _left -= spent;
+                _x.ReadLater(spent);
+            }
+        }
+
+        /// <summary>The object of the type with that id, which ref() finds too; null: none, or not found in time.</summary>
+        public object? Find(string type, string id)
+        {
+            if (_left <= 0) return null;
+            long began = System.Diagnostics.Stopwatch.GetTimestamp();
+            _own.ReadUntil(began + _left);
+            using var running = _own.Run();
+            try { return First(type, id); }
+            finally { _left -= System.Diagnostics.Stopwatch.GetTimestamp() - began; }
+        }
+
+        private object? First(string type, string id)
+        {
+            // The first object of the type with that id is the one ref() finds.
+            if (_found.TryGetValue(id, out var known))
+                foreach (var f in known)
+                    if (f.info.IsA(type)) return f.o;
+            if (_ended) return null;
+            _ended = true; // also when the walk throws or its time is up: what is not found by now never is
+            _rest ??= _x.Engine.ReachableFromSources(null).GetEnumerator();
+            for (int n = 0; (n & 15) != 0 || !_own.ReadTimeUp; n++)
+            {
+                if (!_rest.MoveNext()) return null;
+                var at = _rest.Current;
+                if (!(RqlEngine.StableIdOf(at.o, at.info) is string found)) continue;
+                if (!_found.TryGetValue(found, out var same)) _found[found] = same = new List<(object o, TypeInfo info)>();
+                same.Add(at);
+                if (found != id || !at.info.IsA(type)) continue;
+                _ended = false;
+                return at.o;
+            }
+            return null;
         }
     }
 
@@ -933,10 +1189,71 @@ namespace Rql.Execution
             MaxDepth = budgets.MaxDepth ?? d.MaxDepth;
             TimeoutMs = Math.Min(budgets.TimeoutMs ?? d.TimeoutMs, d.HardTimeoutMs);
             MaxOutputBytes = budgets.MaxOutputBytes ?? d.MaxOutputBytes;
+            MaxValueBytes = Math.Max(Fit.Least, budgets.MaxOutputBytes ?? Math.Min(d.MaxValueBytes, d.MaxOutputBytes));
+            _readDeadline = Deadline();
             // Requests may change the per-request limit, but never beyond the host's hard ceiling (an out-of-range request is
             // refused by the pipeline before anything runs, spec §8).
             RequestedMaxTargets = budgets.MaxMutationTargets;
             MaxMutationTargets = Math.Min(budgets.MaxMutationTargets ?? engine.Mutations.MaxTargets, engine.Mutations.HardMaxTargets);
+        }
+
+        /// <summary>
+        /// The execution running on this thread, whose limits bound every collection that is read (spec §10), also where no
+        /// execution is at hand (comparers, adapters' kernel calls). A host function may run a query of its own inside one.
+        /// </summary>
+        [ThreadStatic] internal static Exec? Running;
+
+        /// <summary>Makes this the running execution until disposed.</summary>
+        public Scope Run()
+        {
+            var scope = new Scope(Running);
+            Running = this;
+            return scope;
+        }
+
+        public readonly struct Scope : IDisposable
+        {
+            private readonly Exec? _outer;
+            public Scope(Exec? outer) { _outer = outer; }
+            public void Dispose() => Running = _outer;
+        }
+
+        /// <summary>The lists a member is read through, one in another.</summary>
+        internal int MapDepth;
+
+        private bool _outputBegan;
+        private long _readDeadline;
+
+        /// <summary>Output is not evaluation: what is read for it gets a time allowance of its own, once.</summary>
+        public void BeginOutput()
+        {
+            if (_outputBegan) return;
+            _outputBegan = true;
+            _readDeadline = Deadline();
+        }
+
+        // In the clock's own ticks: it is read every few elements.
+        private long Deadline() => Stopwatch.GetTimestamp() + Ticks(TimeoutMs);
+
+        internal static long Ticks(int ms) => (long)(ms * (Stopwatch.Frequency / 1000.0));
+
+        internal void ReadUntil(long deadline) => _readDeadline = deadline;
+
+        /// <summary>Time spent on something else does not count.</summary>
+        internal void ReadLater(long ticks) => _readDeadline += ticks;
+
+        /// <summary>Whether the time for reading collections is up (the query's, or the output's once it began).</summary>
+        public bool ReadTimeUp => Stopwatch.GetTimestamp() > _readDeadline;
+
+        private long _reads;
+
+        /// <summary>
+        /// One element read: the clock is looked at often (a slow enumerator spends the time, not the count) and across all
+        /// collections (nested small ones multiply).
+        /// </summary>
+        public void ReadTick()
+        {
+            if ((++_reads & 15) == 0 && ReadTimeUp) throw TimedOut();
         }
 
         /// <summary>The request's own target limit, when it set one.</summary>
@@ -974,6 +1291,19 @@ namespace Rql.Execution
         public int MaxDepth { get; }
         public int TimeoutMs { get; }
         public int MaxOutputBytes { get; }
+        public int MaxValueBytes { get; }
+
+        /// <summary>A destroyed object that is given is refused; else it converts as null.</summary>
+        public bool RefusesDead { get; set; }
+
+        public string DeadText(object v) => $"the {Types.Info(v.GetType()).ShortName} given {RqlEngine.DestroyedValue}";
+
+        /// <summary>The search for texts that may be references.</summary>
+        public SourceWalk? TextRefs;
+
+        private Encoder? _keys;
+        /// <summary>The encoder of map keys that are structs.</summary>
+        public Encoder Keys => _keys ??= Encoder.ForKeys(this);
         public int MaxMutationTargets { get; }
         public bool TrackPaths { get; set; }
 
@@ -1042,23 +1372,32 @@ namespace Rql.Execution
 
         public void CheckTime()
         {
-            if (_sw.ElapsedMilliseconds > TimeoutMs)
-                throw new RqlException("timeout", $"query exceeded {TimeoutMs} ms", null,
-                    "narrow the query" + (BudgetsAdjustable ? " or raise budgets.timeoutMs" : ""));
+            if (_sw.ElapsedMilliseconds > TimeoutMs) throw TimedOut();
         }
+
+        internal RqlException TimedOut() => new RqlException("timeout", $"query exceeded {TimeoutMs} ms", null,
+            "narrow the query" + (BudgetsAdjustable ? " or raise budgets.timeoutMs" : ""));
 
         public void GetterThrew(string member, Exception ex)
         {
             if (GetterErrors++ == 0) FirstGetterError = $"getter '{member}' threw {ex.GetType().Name}: {ex.Message}";
         }
 
+        /// <summary>A collection that was read without being named failed: counted like a getter that threw.</summary>
+        public void ReadThrew(RqlException ex)
+        {
+            if (GetterErrors++ == 0) FirstGetterError = ex.Message;
+        }
+
         private HashSet<string>? _warned;
 
         /// <summary>Adds a warning once per <paramref name="key"/> (default: code + message), however often it recurs.</summary>
-        public void WarnOnce(string code, string message, string? key = null)
+        public void WarnOnce(string code, string message, string? key = null) => WarnOnce(code, message, null, key);
+
+        public void WarnOnce(string code, string message, TextSpan? at, string? key = null)
         {
             _warned ??= new HashSet<string>(StringComparer.Ordinal);
-            if (_warned.Add(key ?? code + "\n" + message)) Diagnostics.Add(Diagnostic.Warning(code, message));
+            if (_warned.Add(key ?? code + "\n" + message)) Diagnostics.Add(new Diagnostic(DiagnosticSeverity.Warning, code, message, at));
         }
     }
 
@@ -1082,7 +1421,12 @@ namespace Rql.Execution
 
         public PathNode Member(string name) => new PathNode(this, "." + name);
         public PathNode At(long i) => new PathNode(this, "[" + i.ToString(CultureInfo.InvariantCulture) + "]");
-        public PathNode Key(object? key) => new PathNode(this, "[" + (key is string s ? "\"" + s.Replace("\"", "\\\"") + "\"" : Convert.ToString(key, CultureInfo.InvariantCulture)) + "]");
+        public PathNode Key(object? key)
+        {
+            var text = key as string ?? V.ScalarText(key);
+            if (text == null && key != null && !TypeModel.IsScalarType(key.GetType()) && Exec.Running is Exec x) text = Encoder.KeyOf(x.Types, key);
+            return new PathNode(this, "[" + (text != null ? "\"" + text.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : Convert.ToString(key, CultureInfo.InvariantCulture)) + "]");
+        }
 
         public override string ToString()
         {
@@ -1107,9 +1451,12 @@ namespace Rql.Execution
         public bool GroupRows;
         /// <summary>First segment of a relative bare path (eligible for the static never-evaluated check).</summary>
         public bool Bare;
+        /// <summary>The error of a write-only member that was named (spec §3).</summary>
+        public RqlError? Refused;
         /// <summary>Read inside has(): a miss is the guard's answer, never the cause of an empty mutation (spec §8).</summary>
         public bool Guarded;
         public Type? CachedType;
+        public TypeInfo? CachedInfo;
         public MemberAccessor? CachedMember;
     }
 }

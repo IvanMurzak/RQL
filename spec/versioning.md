@@ -162,3 +162,56 @@
   structs, get-only members), by binding keys to the parameters of a public constructor (§4.5); parameters not named take their
   default, else the zero value. Such a literal was `coercion-failed` before; calls that resolved without constructors resolve the
   same way (§8). Type descriptors gain `constructors`.
+* Every value bounded, ADR-0016 (protocol stays `0.1`; one new error code, `writeonly-member`; no plan change): every
+  collection that is read is bounded, with `"…+?"` / `"+?"` / `[?]` where the number of elements is not known and no `total` for
+  a presented sequence without a reached end (§6, §10) — **behaviour change**: an endless sequence hung, and an enumerator that
+  threw was `internal-error`. Set-only properties are write-only members (§3, §8; they were unknown members); `describe` gains
+  `writeOnly`. Enumerable types with writable members and no sign of a collection are objects (§1.1; .NET) — **behaviour
+  change**: they were lists; `[RqlKind]` / `TypeModel.TreatAsList` restore that. Members: the most derived declaration of a
+  hidden name, an override of one accessor keeps the other, by-reference members are gone, base-library getters with effects
+  and reflection objects are explicit-only (§3, §6). Multi-dimensional arrays are lists of rows, dates / time spans / ids / URIs
+  are written as the text they are shown as, integers beyond 2^53 are exact (§1.1, §8, §12; .NET) — **behaviour change**: the
+  last were rounded to a double without a word. Text scalars gain `DateOnly`, `TimeOnly` and `Version` — **behaviour change**: these had
+  members, which are gone, and read as objects — and one text everywhere (map keys and concatenation used the culture's
+  date form); scalar types describe as kind `scalar` (was `object`), with their literal in .NET.
+* Serializer attributes, ADR-0017 (.NET; protocol stays `0.1`; no new error code, no plan change): types and members with
+  `[JsonConverter]` are read and written by their converter (§13 "Serializer attributes") — **behaviour change**: they were
+  built and shown member by member, and their members are now explicit-only. `[JsonIgnore]` / `[IgnoreDataMember]` members are explicit-only and no
+  keys of literals, `[NonSerialized]` fields are no members — **behaviour change**: they were shown and could be set. Keys may be
+  JSON names; `[JsonInclude]` setters are open to literals; discriminators of `[JsonDerivedType]` are accepted as `"$type"`.
+  JSON values, `StringBuilder` and memory encode as their content (§6; they showed their members) and are written from
+  literals (§8). Text scalars compare with their text (§4.1; also TypeScript dates) — **behaviour change**: that was unknown,
+  so `!=` and `not` kept no item. `RqlEngine.SerializerAttributes = false` restores the attribute part.
+* Results show data and what they show is taken, ADR-0018 (protocol stays `0.1`; no new error code, no plan change): a presented result
+  is bounded by its size (§6 "Results"; .NET `Present`) — **behaviour change**: results up to `MaxFullResultBytes` show every element and
+  level, and plain objects with an identity member show their members (they were references). A map's key has one text (§8 "Map
+  keys") — **behaviour change**: keys of structs and of objects showed their `ToString`. Numbers without an entry are values of an enum
+  (§8) — **behaviour change**: they were `coercion-failed` (flags: numbers, not text). Literals keep every digit (§12; .NET).
+  Structs may have liveness (§13), destroyed values convert as null (§8) — **behaviour change**: they were passed on. `init` members are
+  read-only to `set` (§8; .NET) — **behaviour change** — and the identity member may be set by a literal (§7) — **behaviour change**: it was
+  `coercion-failed`. Inline arrays are lists (§1.1; .NET). A fraction is no key of an integer (§8) — **behaviour change**: it was rounded.
+* A value has a size, ADR-0019 (protocol stays `0.1`; no new error code, no plan change): an item, cell or scalar longer than
+  `maxValueBytes` (32 768, a host setting) is shortened with markers and an `output-truncated` warning (§6 "Size of a value") —
+  **behaviour change**: such values were returned whole. Display numbers are exact (§6) — **behaviour change**: text showed 15 digits.
+  Exact numbers compare with every digit of a literal however it is written (§12) and objects in map keys are references (§8; .NET). Adapters may wrap members (§13).
+* For engine bindings (protocol stays `0.1`; no new error code, no plan change): adapters show the members of inline objects (§6; only their
+  values elsewhere) — **behaviour change**: such members showed their own members; an adapter may make a struct of null (§8); configuring a member that another
+  adapter removed changes nothing (§13; it was `internal-error`); `"$type"` names constructed generic types (§4.5; .NET); RQL keeps no
+  collectible assembly context alive (ADR-0020; .NET).
+* What results show is taken, ADR-0021 (protocol stays `0.1`; no new error code, no plan change): the agent text quotes a text inside a value exactly when it
+  would not read back (§6 "Agent text") — **behaviour change**: ids, dates and paths had no quotes there, and other alphabets. Values take references as they are
+  shown, object literals with a `$ref` are that object (§7 "References as text") — **behaviour change**: they were `coercion-failed`, or maps where any value is taken; a text that names no live
+  object is no longer handed to adapters as a name. Results show `"$type"` where the place declares another type, and any value takes it (§4.5, §6; .NET) — **behaviour change**.
+  Objects whose identity only an adapter gives are references inside values and show their `$ref` (§6; .NET) — **behaviour change**: they showed their members. Delegates are one text
+  (§6; .NET) — **behaviour change**: they showed `Method` and `Target`, which are now explicit-only. `set` takes what only a member's own converter reads (§13; .NET; it was `coercion-failed`). A string on the left orders with an enum (§4.1). `TryEvaluateValue` refuses a destroyed
+  value — **behaviour change**: it was passed on — and reads a bare `$name` as its text — **behaviour change**: it was null.
+* From the review of the whole batch (protocol stays `0.1`; no new error code, no plan change): a `set` of a part of what it assigned before is `invalid-plan` (§8) —
+  **behaviour change**: it was written into the new object without the new object's policy. One member or map key named twice in a literal is refused (§4.5; .NET) — **behaviour
+  change**: the last won. A decimal fraction is no integer (.NET), nor a fraction or a number out of range a key of an integer or enum in C++ and TypeScript (§8) — **behaviour change**: they were
+  rounded or cut. Excluded types are built by no literal (§4.5; .NET) — **behaviour change**; `"$type"` names no generic type over the runtime's own objects. Members of text buffers are not set
+  (§13; .NET) — **behaviour change**. Integer texts past 2 000 digits are no integers (.NET). An adapter that fails to encode a value shows `error(getter-threw)` (it failed the query),
+  destroyed keys show as `null`, records used as keys show their `$ref` or members, not the compiler's text (it listed ignored members) — **behaviour change** (.NET). `TryEvaluateValue` / `TryConvertValue`
+  give what a host's code throws as the error (it escaped; a denial by `CanWrite` still does). Enums order by their exact numbers (.NET). Expressions nest at most 30 levels (it was 100) and are at most 100 levels deep (a chain of 1 000 `or`s, or of calls on one another without any limit, overflowed
+  small stacks) — **behaviour change**: deeper ones are `syntax-error` / `invalid-plan` (§11).
+* Denied members (protocol stays `0.1`; no new error code, no plan change): what the lists, maps and structs of a member hold that the host denies is
+  denied with it (§8) — **behaviour change**: `set L[0]` and `set M["k"]` wrote through `[RqlReadOnly]`, `readOnly` and the per-member policy. The per-member policy is asked about members without a setter, too, when what they hold is written. An attribute whose assembly is missing costs only itself (.NET; the type was unusable).

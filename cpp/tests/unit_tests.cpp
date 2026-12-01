@@ -13,6 +13,9 @@
 #include <string>
 #include <unordered_map>
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 #include "conformance_graph.hpp"
 
 using rql::Json;
@@ -156,6 +159,15 @@ struct Frame {
     conformance::Vec2 Origin;
 };
 
+struct Denied {
+    std::vector<int> List{1, 2}, Open{1, 2};
+    std::vector<std::vector<int>> Lists{{1}};
+    std::unordered_map<std::string, int> Map{{"k", 1}};
+    std::map<std::string, std::vector<int>> Deep{{"k", {1}}};
+    std::vector<conformance::Vec2> Points{{1, 2}};
+    std::vector<std::shared_ptr<Counter>> Counters;
+};
+
 struct Holder {
     std::unordered_map<std::string, int> Scores;
     std::vector<std::shared_ptr<Counter>> Counters;
@@ -250,6 +262,37 @@ void engine_tests() {
         fe.mutations().enabled = true;
         auto fr = run(fe, R"({"rql":"0.1","source":{"path":["f"]},"stages":[{"op":"set","assign":[{"target":{"path":["Origin","x"]},"value":{"lit":1}}]}]})", true);
         check(!fr.ok && first_code(fr) == "readonly-member" && frame.Origin.x == 0, "set through read-only struct parent → readonly-member");
+    }
+
+    // A denied member is not changed in part either; an object it names is.
+    {
+        auto c = reg.object<Denied>("Denied");
+        c.member("List", &Denied::List).readonly().member("Map", &Denied::Map).readonly().member("Deep", &Denied::Deep).readonly();
+        c.member("Points", &Denied::Points).readonly().member("Counters", &Denied::Counters).readonly();
+        c.member("Lists", &Denied::Lists).readonly();
+        c.member("Open", &Denied::Open);
+        Denied d;
+        d.Counters.push_back(std::make_shared<Counter>());
+        rql::Engine de(reg);
+        de.add_object_source("d", &d);
+        de.mutations().enabled = true;
+        auto set = [&](const std::string& path) {
+            return run(de, R"({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"set","assign":[{"target":{"path":[)" + path + R"(]},"value":{"lit":5}}]}]})", true);
+        };
+        for (const char* path : {R"("List",{"index":0})", R"("Map",{"key":"k"})", R"("Map",{"key":"new"})", R"("Map","k")", R"("Deep",{"key":"k"},{"index":0})", R"("Points",{"index":0},"x")"})
+            check(first_code(set(path)) == "readonly-member", std::string("a part of a denied member: ") + path);
+        auto entry = run(de, R"({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"get","expr":{"path":["Map"]}},{"op":"set","assign":[{"target":{"path":["Value"]},"value":{"lit":5}}]}]})", true);
+        check(first_code(entry) == "readonly-member", "an entry of a denied map");
+        entry = run(de, R"({"rql":"0.1","source":{"path":["d","Map"]},"stages":[{"op":"set","assign":[{"target":{"path":["Value"]},"value":{"lit":5}}]}]})", true);
+        check(first_code(entry) == "readonly-member", "an entry of a denied map as the source");
+        entry = run(de, R"({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"get","expr":{"path":["Lists"]}},{"op":"set","assign":[{"target":{"path":[{"index":0}]},"value":{"lit":5}}]}]})", true);
+        check(!entry.ok && d.Lists[0][0] == 1, "a list of a denied list");
+        check(d.List[0] == 1 && d.Map.size() == 1 && d.Map["k"] == 1 && d.Deep["k"][0] == 1 && d.Points[0].x == 1, "a denied member is unchanged");
+        check(set(R"("Counters",{"index":0},"Count")").ok && d.Counters[0]->Count == 5, "an object a denied member names");
+        de.mutations().can_write = [](const rql::TypeDescriptor&, const rql::MemberDescriptor& m) { return m.name != "Open"; };
+        check(first_code(set(R"("Open",{"index":0})")) == "permission-denied" && d.Open[0] == 1, "a part of a member the host denies");
+        de.mutations().can_write = nullptr;
+        check(set(R"("Open",{"index":0})").ok && d.Open[0] == 5, "a part of a member nobody denies");
     }
 
     rql::Engine e(reg);
@@ -1612,6 +1655,10 @@ void wave3_tests() {
           "enum name resolution: ambiguous names are refused with the candidates");
     check(first_code(set("\"Bottom\"")) == "coercion-failed", "enum name resolution: unknown name");
     check(count("\"EAlign::Left\"") == 1 && count("\"Fill\"") == 0, "enum comparisons use the same resolution");
+    for (const char* bad : {"1.5", "1e300", "300000000000"}) {
+        auto r = arun(e, std::string(R"J({"rql":"0.1","source":{"path":["w"]},"stages":[{"op":"set","assign":[{"target":{"path":["Weights",{"key":)J") + bad + R"J(}]},"value":{"lit":1}}]}]})J", true);
+        check(!r.ok && w.Weights.size() == 1, std::string("enum map key ") + bad + " is refused");
+    }
     auto key = arun(e, R"J({"rql":"0.1","source":{"path":["w"]},"stages":[{"op":"select","fields":[{"name":"v","expr":{"path":["Weights",{"key":"Top"}]}}]}]})J");
     check(key.ok && (*key.rows)[0][0].as_number() == 1, "enum map keys use the same resolution");
     // Host aliases (EnumBuilder::alias / TypeDescriptor::enum_aliases) resolve like entry names, before the prefix step.
@@ -3006,6 +3053,400 @@ void call_read_tests() {
     check(first_code(typo) == "unknown-member" && hill.raises == 7, "call read: a plan ending with the call keeps the typo rule");
 }
 
+// ------------------------------------------------------------------ write-only members and failing lists (ADR-0016)
+
+struct Door {
+    int Id = 7;
+    int Level = 1;
+    int opened = 0;
+    std::string code;
+};
+struct Gate : Door {};
+
+/// Two elements, then it throws.
+class FailingList final : public rql::IListAdapter {
+public:
+    explicit FailingList(size_t after) : after_(after) {}
+    size_t size() const override { return 5; }
+    rql::Value at(size_t i) const override {
+        if (i >= after_) throw std::runtime_error("boom");
+        return rql::Value::number(static_cast<double>(i));
+    }
+    const rql::TypeDescriptor* type() const override { return nullptr; }
+
+private:
+    size_t after_;
+};
+
+/// Twenty fresh lists of twenty fresh lists of …
+class NestedList final : public rql::IListAdapter {
+public:
+    size_t size() const override { return 20; }
+    rql::Value at(size_t) const override { return rql::Value::list(std::make_shared<NestedList>()); }
+    const rql::TypeDescriptor* type() const override { return nullptr; }
+};
+
+void write_only_tests() {
+    rql::TypeRegistry reg;
+    reg.object<Door>("Door")
+        .member("Id", &Door::Id)
+        .member("Level", &Door::Level)
+        .write_only<std::string>("Code",
+                                 [](Door& d, std::string v) {
+                                     d.code = v;
+                                     if (v == "broken") throw std::runtime_error("lock is broken");
+                                     ++d.opened;
+                                 })
+        .write_only<std::string>("Hidden", [](Door&, std::string) {});
+    reg.object<Gate>("Gate").base<Door>();
+    Gate gate;
+    rql::Engine e(reg);
+    e.add_object_source("d", &gate);
+    e.mutations().enabled = true;
+    std::vector<rql::MutationRecord> seen;
+    e.mutations().committed = [&](const std::vector<rql::MutationRecord>& records) { seen = records; };
+    auto set = [&](const std::string& assigns) { return run(e, R"J({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"set","assign":[)J" + assigns + "]}]}", true); };
+    const std::string code = R"J({"target":{"path":["Code"]},"value":{"lit":"1234"}})J";
+    for (int i = 1; i <= 2; ++i) {
+        auto r = set(code);
+        check(r.ok && r.rows && r.rows->size() == 1 && (*r.rows)[0][2].as_string() == "(write-only)" && (*r.rows)[0][3].as_string() == "1234" && gate.opened == i,
+              "write-only: set (an inherited one), listed every time");
+    }
+    check(seen.size() == 1 && !seen[0].old_known && seen[0].old_value.is_null(), "write-only: records know that there is no old value");
+    auto read = run(e, R"J({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"select","fields":[{"name":"c","expr":{"path":["Code"]}},{"name":"h","expr":{"call":"has","args":[{"path":["Code"]}]}}]}]})J");
+    check(read.ok && read.rows && (*read.rows)[0][0].contains("$error") && (*read.rows)[0][1].as_bool() && read.diagnostics.size() == 1 &&
+              read.diagnostics[0].message == "member 'Code' of Gate is write-only: it can be set, never read",
+          "write-only: naming it is an error value and a warning");
+    auto failed = set(R"J({"target":{"path":["Hidden"]},"value":{"lit":"x"}},{"target":{"path":["Code"]},"value":{"lit":"broken"}},{"target":{"path":["Level"]},"value":{"lit":9}})J");
+    check(first_code(failed) == "coercion-failed" && gate.Level == 1 && gate.code == "broken" &&
+              failed.diagnostics[0].message ==
+                  "write 'Code' failed (lock is broken); 1 earlier write(s) were rolled back; 1 earlier write(s) to write-only members (Hidden) could NOT be restored: "
+                  "they have no readable old value; 'Code' is write-only, so what it changed before it failed could not be restored",
+          "write-only: written last, what cannot be restored is said");
+    auto described = run(e, R"J({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"describe"}]})J", false);
+    check(described.ok && described.types && described.types->dump().find(R"J({"name":"Code","type":"string","writable":true,"writeOnly":true})J") != std::string::npos, "write-only: describe");
+
+    // An override stays in its base's place and keeps its own setter and modifiers.
+    {
+        rql::TypeRegistry r2;
+        r2.object<Door>("Door").write_only<std::string>("Code", [](Door&, std::string) {}).member("Level", &Door::Level);
+        r2.object<Gate>("Gate").base<Door>().property("Code", [](Gate& g) { return g.code; }, [](Gate& g, std::string v) { g.code = v; }).describe("text");
+        Gate g2;
+        rql::Engine e2(r2);
+        e2.add_object_source("d", &g2);
+        e2.mutations().enabled = true;
+        auto r = run(e2, R"J({"rql":"0.1","source":{"path":["d"]},"stages":[{"op":"set","assign":[{"target":{"path":["Level"]},"value":{"lit":9}},{"target":{"path":["Code"]},"value":{"lit":"c"}}]}]})J", true);
+        check(r.ok && g2.Level == 9 && g2.code == "c", "override: the setter belongs to the overridden member");
+        check(r2.descriptor<Gate>()->find("Code")->description == "text", "override: modifiers too");
+    }
+    auto scalars = run(e, R"J({"rql":"0.1","source":{"list":[{"lit":1},{"lit":"x"}]},"stages":[{"op":"describe"}]})J");
+    const std::string dump = scalars.types ? scalars.types->dump() : "";
+    check(scalars.ok && dump.find(R"J("kind":"scalar")J") != std::string::npos && dump.find(R"J("kind":"object")J") == std::string::npos, "describe: scalars");
+    // Fresh lists in fresh lists: one cell is bounded.
+    {
+        e.add_function("t.nest", [](const std::vector<rql::Value>&) { return rql::Value::list(std::make_shared<NestedList>()); });
+        auto shown = run(e, R"J({"rql":"0.1","source":{"list":[{"lit":1}]},"stages":[{"op":"select","fields":[{"name":"v","expr":{"call":"t.nest","args":[]}}]}]})J");
+        check(shown.ok && shown.rows && (*shown.rows)[0][0].dump().size() < 5000000, "nested fresh lists: bounded");
+    }
+    for (size_t after : {size_t(0), size_t(2)}) {
+        rql::Value list = rql::Value::list(std::make_shared<FailingList>(after));
+        e.add_function("t.failing", [list](const std::vector<rql::Value>&) { return list; });
+        auto shown = run(e, R"J({"rql":"0.1","source":{"list":[{"lit":1}]},"stages":[{"op":"select","fields":[{"name":"v","expr":{"call":"t.failing","args":[]}}]}]})J");
+        const rql::Json* cell = shown.ok && shown.rows ? &(*shown.rows)[0][0] : nullptr;
+        check(cell && (after == 0 ? cell->contains("$error") : cell->is_array() && cell->size() == 3 && cell->at(2).contains("$error")),
+              "failing list: shown up to the error");
+    }
+}
+
+/// Values given (spec §8, §13): numbers of enums, destroyed objects and handles a host's function hands over.
+enum class ArgMode : uint8_t { X = 1, Y = 2 };
+enum ArgOpen { ArgOpenA = 1 };
+struct ArgNode {
+    bool gone = false;
+};
+struct ArgHandle {
+    int value = 0;
+};
+struct ArgDto {
+    int Id = 0, N = 0;
+};
+struct ArgOwner {
+    ArgDto* D = nullptr;
+    ArgMode Mode = ArgMode::X;
+    ArgOpen Open = ArgOpenA;
+    ArgHandle H;
+    std::string got;
+    void Take(ArgNode* n) { got = n ? "node" : "null"; }
+    void TakeHandle(ArgHandle h) { got = "handle " + std::to_string(h.value); }
+    void Over(ArgMode) { got = "enum"; }
+    void Over(double) { got = "number"; }
+};
+
+void argument_tests() {
+    rql::TypeRegistry reg;
+    reg.enumeration<ArgMode>("ArgMode").value("X", ArgMode::X).value("Y", ArgMode::Y);
+    reg.enumeration<ArgOpen>("ArgOpen").value("A", ArgOpenA);
+    reg.object<ArgNode>("ArgNode").member("gone", &ArgNode::gone);
+    reg.structure<ArgHandle>("ArgHandle").member("value", &ArgHandle::value);
+    reg.object<ArgDto>("ArgDto").constructible().member("Id", &ArgDto::Id).member("N", &ArgDto::N);
+    reg.object<ArgOwner>("ArgOwner")
+        .member("D", &ArgOwner::D)
+        .member("Mode", &ArgOwner::Mode)
+        .member("Open", &ArgOwner::Open)
+        .member("H", &ArgOwner::H)
+        .method("Take", &ArgOwner::Take, {"n"})
+        .method("TakeHandle", &ArgOwner::TakeHandle, {"h"})
+        .method("Over", static_cast<void (ArgOwner::*)(ArgMode)>(&ArgOwner::Over), {"m"})
+        .method("Over", static_cast<void (ArgOwner::*)(double)>(&ArgOwner::Over), {"n"});
+    ArgOwner o;
+    ArgNode gone, node;
+    gone.gone = true;
+    rql::Engine e(reg);
+    e.add_object_source("o", &o);
+    rql::TypeAdapter nodes;
+    nodes.target = reg.descriptor<ArgNode>();
+    nodes.is_alive = [](const rql::Value& v) -> std::optional<bool> { return !static_cast<ArgNode*>(v.ptr())->gone; };
+    e.add_adapter(nodes);
+    rql::TypeAdapter handles;
+    handles.target = reg.descriptor<ArgHandle>();
+    handles.is_alive = [](const rql::Value& v) -> std::optional<bool> { return static_cast<ArgHandle*>(v.ptr())->value != 0; };
+    e.add_adapter(handles);
+    e.add_function("t.gone", [&](const std::vector<rql::Value>&) { return reg.wrap(&gone); });
+    e.add_function("t.node", [&](const std::vector<rql::Value>&) { return reg.wrap(&node); });
+    e.mutations().enabled = true;
+    auto set = [&](const std::string& member, const std::string& literal) {
+        return run(e, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"set","assign":[{"target":{"path":[")J" + member + R"J("]},"value":{"lit":)J" + literal + "}}]}]}", true);
+    };
+    auto call = [&](const std::string& method, const std::string& arg) {
+        return run(e, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"call","method":")J" + method + R"J(","args":[)J" + arg + "]}]}", true);
+    };
+    const std::pair<const char*, int> taken[] = {{"9", 9}, {"0", 0}, {"255", 255}, {"\"9\"", 9}, {"2", 2}};
+    for (auto& c : taken) check(set("Mode", c.first).ok && static_cast<int>(o.Mode) == c.second, std::string("enum number: ") + c.first);
+    for (auto* refused : {"256", "-1", "1.5", "1e300", "\"Z\"", "\"256\""}) check(first_code(set("Mode", refused)) == "coercion-failed" && o.Mode == ArgMode::Y, std::string("enum number refused: ") + refused);
+    check(first_code(set("Open", "9")) == "coercion-failed" && set("Open", "1").ok, "enum number: an unscoped enum has its entries only");
+    const std::pair<const char*, const char*> over[] = {{R"J({"lit":1})J", "enum"}, {R"J({"lit":9})J", "number"}, {R"J({"lit":"9"})J", "enum"}};
+    for (auto& c : over) check(call("Over", c.first).ok && o.got == c.second, std::string("enum number and overloads: ") + c.first);
+
+    auto dto = [&]() { return run(e, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"set","assign":[{"target":{"path":["D"]},"value":{"object":[{"key":"Id","value":{"lit":7}},{"key":"N","value":{"lit":1}}]}}]}]})J", true); };
+    check(dto().ok && o.D && o.D->Id == 7 && o.D->N == 1, "identity: a literal sets that of a new object");
+    check(first_code(run(e, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"set","assign":[{"target":{"path":["D","Id"]},"value":{"lit":8}}]}]})J", true)) == "readonly-member", "identity: a path never does");
+    {
+        rql::Engine own(reg);
+        own.add_object_source("o", &o);
+        own.mutations().enabled = true;
+        rql::TypeAdapter chosen;
+        chosen.target = reg.descriptor<ArgDto>();
+        chosen.configure_members = [](rql::MemberTable& m) { m.identity("Id"); };
+        own.add_adapter(chosen);
+        auto r = run(own, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"set","assign":[{"target":{"path":["D"]},"value":{"object":[{"key":"Id","value":{"lit":7}}]}}]}]})J", true);
+        check(!r.ok && r.diagnostics[0].message.find("member 'Id' of ArgDto is read-only") != std::string::npos, "identity: the host's own is not set");
+    }
+
+    auto cell = [&]() {
+        auto r = run(e, R"J({"rql":"0.1","source":{"path":["o"]},"stages":[{"op":"select","fields":[{"name":"H","expr":{"path":["H"]}},{"name":"n","expr":{"op":"==","args":[{"path":["H"]},{"lit":null}]}}]}]})J");
+        return r.ok && r.rows ? (*r.rows)[0][0].dump() + " " + (*r.rows)[0][1].dump() : first_code(r);
+    };
+    check(cell() == "null true", "struct liveness: a dead handle reads as null: " + cell());
+    o.H.value = 5;
+    check(cell() == "{\"value\":5} false", "struct liveness: a live one: " + cell());
+    check(call("TakeHandle", R"J({"path":["H"]})J").ok && o.got == "handle 5", "struct liveness: a live argument");
+    o.H.value = 0;
+    check(first_code(call("TakeHandle", R"J({"path":["H"]})J")) == "coercion-failed" && o.got == "handle 5", "struct liveness: a dead argument is refused");
+    check(call("Take", R"J({"call":"t.node","args":[]})J").ok && o.got == "node", "destroyed argument: a live one");
+    check(call("Take", R"J({"call":"t.gone","args":[]})J").ok && o.got == "null", "destroyed argument: arrives as null");
+}
+
+// ------------------------------------------------------------------ wrapped members, the size of a value
+
+struct WrapPoint {
+    double X = 0, Y = 1;
+};
+struct WrapBase {
+    virtual ~WrapBase() = default;
+    bool Gone = false;
+    double Mass = 1;
+    double Kind = 3;
+};
+struct WrapPad {
+    virtual ~WrapPad() = default;
+    double Pad = 0;
+};
+struct WrapBody : WrapPad, WrapBase {  // the base is not at the start: callbacks and own accessors see different pointers
+    double Loud = 5;
+    WrapPoint At;
+    std::string Text = std::string(50000, 'x');
+};
+
+void wrap_tests() {
+    rql::TypeRegistry reg;
+    reg.structure<WrapPoint>("WrapPoint").member("X", &WrapPoint::X).member("Y", &WrapPoint::Y);
+    reg.object<WrapBase>("WrapBase").member("Gone", &WrapBase::Gone).member("Mass", &WrapBase::Mass).member("Kind", &WrapBase::Kind);
+    reg.object<WrapBody>("WrapBody").base<WrapBase>().member("Loud", &WrapBody::Loud).member("At", &WrapBody::At).member("Text", &WrapBody::Text);
+    WrapBody body;
+    rql::Engine e(reg);
+    e.add_object_source("b", &body);
+    e.mutations().enabled = true;
+    int reads = 0, writes = 0;
+    rql::TypeAdapter guard;
+    guard.target = reg.descriptor<WrapBase>();
+    guard.configure_members = [&](rql::MemberTable& t) {
+        t.read_only({"Kind"});
+        t.wrap("Mass", {}, {}, [](void*, const rql::Value& v) { return std::string(v.as_number() < 0 ? "own" : ""); });
+        for (const char* name : {"Mass", "Kind"})
+            t.wrap(
+                name,
+                [&](void* self, const std::function<rql::Value()>& own) {
+                    ++reads;
+                    return static_cast<WrapBase*>(self)->Gone ? rql::Value() : own();
+                },
+                [&](void*, const rql::Value& v, const std::function<void(const rql::Value&)>& own) {
+                    ++writes;
+                    own(v);
+                },
+                [](void* self, const rql::Value&) { return std::string(static_cast<WrapBase*>(self)->Gone ? "gone" : ""); });
+    };
+    e.add_adapter(std::move(guard));
+    rql::TypeAdapter point;
+    point.target = reg.descriptor<WrapPoint>();
+    point.configure_members = [](rql::MemberTable& t) {
+        t.wrap("X", {}, [](void*, const rql::Value& v, const std::function<void(const rql::Value&)>& own) { own(rql::Value::number(v.as_number() * 2)); },
+               [](void*, const rql::Value& v) { return std::string(v.as_number() > 9 ? "too far" : ""); });
+    };
+    e.add_adapter(std::move(point));
+    auto set = [&](const std::string& path, const std::string& value) {
+        auto r = arun(e, (R"J({"rql":"0.1","source":{"path":["b"]},"stages":[{"op":"set","assign":[{"target":{"path":)J" + path + R"J(},"value":{"lit":)J" + value + "}}]}]}").c_str(), true);
+        return r.ok ? std::string() : first_code(r) + " " + r.diagnostics[0].message;
+    };
+    check(set("[\"Mass\"]", "7").empty() && body.Mass == 7 && writes == 1 && reads > 0, "wrap: read and written through the wrapper");
+    check(set("[\"Kind\"]", "1").rfind("readonly-member", 0) == 0 && body.Kind == 3, "wrap: a read-only member stays read-only");
+    check(set("[\"Mass\"]", "-1").find("own") != std::string::npos, "wrap: the member's own validation holds");
+    check(set("[\"At\",\"X\"]", "3").empty() && body.At.X == 6 && body.At.Y == 1, "wrap: a plain struct's setter, written back");
+    check(set("[\"At\",\"X\"]", "10").find("too far") != std::string::npos, "wrap: a struct's validation");
+    body.Gone = true;
+    check(set("[\"Mass\"]", "-1").find("gone") != std::string::npos, "wrap: the wrapper's validation comes first");
+    body.Gone = false;
+    rql::TypeAdapter nulls;
+    nulls.target = reg.descriptor<WrapBody>();
+    nulls.configure_members = [](rql::MemberTable& t) { t.wrap("Loud", [](void*, const std::function<rql::Value()>&) { return rql::Value(); }); };
+    e.add_adapter(std::move(nulls));
+    check(set("[\"Loud\"]", "8").find("no value now") != std::string::npos && body.Loud == 5, "wrap: a value that reads as null is not set");
+    body.Gone = true;
+    auto r = arun(e, R"J({"rql":"0.1","source":{"path":["b"]},"stages":[{"op":"select","fields":[{"name":"m","expr":{"path":["Mass"]}}]}]})J");
+    check(r.ok && (*r.rows)[0][0].is_null(), "wrap: the wrapper's null");
+
+    r = arun(e, R"J({"rql":"0.1","source":{"path":["b"]},"stages":[{"op":"select","fields":[{"name":"t","expr":{"path":["Text"]}}]}]})J");
+    check(r.ok && (*r.rows)[0][0].dump().size() <= 32768 && (*r.rows)[0][0].as_string().find("\xE2\x80\xA6+17254") != std::string::npos && r.diagnostics.size() == 1 &&
+              r.diagnostics[0].code == "output-truncated" && r.diagnostics[0].message.find("32768 bytes") != std::string::npos,
+          "size: a cell is limited, what is left out is counted: " + (*r.rows)[0][0].dump().substr(32700) + (r.diagnostics.empty() ? "" : r.diagnostics[0].message));
+    e.defaults().max_value_bytes = 5000;
+    r = arun(e, R"J({"rql":"0.1","source":{"path":["b"]},"stages":[{"op":"max","expr":{"path":["Text"]}}]})J");
+    check(r.ok && r.value.dump().size() <= 5000 && r.diagnostics.size() == 1, "size: the host's limit");
+}
+
+struct HostPath {
+    std::string Text = "/root";
+};
+struct HostVariant {
+    std::string Text;
+};
+struct HostScript {
+    HostPath Path;
+    HostPath* Ptr = nullptr;
+    HostVariant One;
+    int Speed = 4;
+};
+
+void host_tests() {
+    rql::TypeRegistry reg;
+    reg.object<HostPath>("HostPath").member("Text", &HostPath::Text);
+    reg.structure<HostVariant>("HostVariant").member("Text", &HostVariant::Text);
+    reg.object<HostScript>("HostScript").member("Ptr", &HostScript::Ptr).member("One", &HostScript::One).member("Speed", &HostScript::Speed);
+    HostScript script;
+    script.Ptr = &script.Path;
+    rql::Engine e(reg);
+    e.add_object_source("s", &script);
+    e.mutations().enabled = true;
+    rql::TypeRegistry* rp = &reg;
+    rql::TypeAdapter path;
+    path.target = reg.descriptor<HostPath>();
+    path.encode = [rp](const rql::Value& v, const rql::EncodeContext&) -> std::optional<Json> { return Json(rql::value_as<HostPath>(*rp, v)->Text); };
+    e.add_adapter(std::move(path));
+    rql::TypeAdapter variant;
+    variant.target = reg.descriptor<HostVariant>();
+    variant.coerce = [rp](const rql::Value& v, const rql::TypeDescriptor&, rql::Value& out, std::string&) {
+        if (!v.is_null()) return rql::AdapterOutcome::NotHandled;
+        HostVariant nil{"nil"};
+        out = rql::Traits<HostVariant>::get(*rp, nil);
+        return rql::AdapterOutcome::Ok;
+    };
+    e.add_adapter(std::move(variant));
+    rql::TypeAdapter hides;
+    hides.target = reg.descriptor<HostScript>();
+    hides.configure_members = [](rql::MemberTable& t) { t.hide({"Speed"}); };
+    e.add_adapter(std::move(hides));
+    rql::TypeAdapter again;
+    again.target = reg.descriptor<HostScript>();
+    again.configure_members = [](rql::MemberTable& t) { t.hide({"Speed"}).read_only({"Speed"}).explicit_only({"Speed"}).reference({"Speed"}); };
+    e.add_adapter(std::move(again));
+    auto r = arun(e, R"J({"rql":"0.1","source":{"path":["s"]},"stages":[]})J");
+    check(r.ok && (*r.items)[0].find("Ptr") && (*r.items)[0].find("Ptr")->is_string() && (*r.items)[0].find("Ptr")->as_string() == "/root" && !(*r.items)[0].find("Speed"),
+          "host: adapters show members of objects, a removed member is configured: " + (r.ok ? (*r.items)[0].dump() : r.diagnostics[0].message));
+    r = arun(e, R"J({"rql":"0.1","source":{"path":["s"]},"stages":[{"op":"set","assign":[{"target":{"path":["One"]},"value":{"lit":null}}]}]})J", true);
+    check(r.ok && script.One.Text == "nil", "host: an adapter may take null for its struct: " + (r.ok ? script.One.Text : r.diagnostics[0].message));
+}
+
+/// Nothing nested may overflow the stack (spec §11): plans and values of every depth on the 256 KB of an engine's worker thread.
+void depth_run() {
+    auto repeat = [](const std::string& s, int n) { std::string out; for (int i = 0; i < n; ++i) out += s; return out; };
+    const std::pair<const char*, const char*> shapes[] = {
+        {R"({"op":"not","args":[)", "]}"}, {R"({"op":"neg","args":[)", "]}"}, {R"({"call":"len","args":[)", "]}"}, {R"({"call":"b","args":[],"on":)", "}"},
+        {R"({"path":["a"],"on":)", "}"}, {R"({"list":[)", "]}"}, {R"({"object":[{"key":"a","value":)", "}]}"}, {R"({"op":"or","args":[{"lit":true},)", "]}"},
+        {R"({"op":"+","args":[{"lit":1},)", "]}"}, {R"({"call":"if","args":[{"lit":true},{"lit":1},)", "]}"}, {R"({"op":"==","args":[{"lit":1},)", "]}"}, {"[", "]"}, {R"({"on":)", "}"}, {"[", ""},
+    };
+    conformance::Graph g;
+    rql::TypeRegistry reg;
+    conformance::register_types(reg);
+    rql::Engine e(reg);
+    e.mutations().enabled = true;
+    e.add_object_source("g", &g);
+    e.add_function("f.deep", [](const std::vector<rql::Value>&) {
+        rql::Value v = rql::Value::number(1);
+        for (int i = 0; i < 300; ++i) v = rql::Value::list_of({v});
+        return v;
+    });
+    for (auto& [open, close] : shapes)
+        for (int n : {1, 60, 99, 100, 101, 200, 1000, 20000}) {
+            const std::string expr = repeat(open, n) + R"({"lit":1})" + repeat(close, n);
+            for (const std::string& stage : {R"({"op":"where","pred":)" + expr + "}", R"({"op":"select","fields":[{"name":"v","expr":)" + expr + "}]}", R"({"op":"set","assign":[{"target":{"path":["Name"]},"value":)" + expr + "}]}"}) {
+                auto r = arun(e, R"({"rql":"0.1","source":{"path":["g"]},"stages":[)" + stage + "]}", true);
+                r.to_json();
+                if (n >= 200) check(!r.ok, "depth: refused");
+            }
+        }
+    for (const char* stage : {R"({"op":"select","fields":[{"name":"v","expr":{"call":"f.deep","args":[]}}]})", R"({"op":"select","fields":[{"name":"v","expr":{"path":["X"],"on":{"call":"f.deep","args":[]}}}]})",
+                              R"({"op":"distinct","expr":{"call":"f.deep","args":[]}})", R"({"op":"where","pred":{"op":"==","args":[{"call":"f.deep","args":[]},{"call":"f.deep","args":[]}]}})",
+                              R"({"op":"set","assign":[{"target":{"path":["Name"]},"value":{"call":"f.deep","args":[]}}]})"})
+        arun(e, std::string(R"({"rql":"0.1","source":{"path":["g"]},"stages":[)") + stage + "]}", true).to_json();
+}
+
+void depth_tests() {
+#if defined(__unix__) || defined(__APPLE__)
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+#if defined(__SANITIZE_ADDRESS__)
+    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);  // its frames are many times larger
+#else
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+#endif
+    pthread_t thread;
+    if (pthread_create(&thread, &attr, [](void*) -> void* { depth_run(); return nullptr; }, nullptr) == 0) pthread_join(thread, nullptr);
+    else check(false, "depth: no thread");
+    pthread_attr_destroy(&attr);
+#else
+    depth_run();
+#endif
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) repo_root = argv[1];
     try {
@@ -3026,6 +3467,11 @@ int main(int argc, char** argv) {
         hint_tests();
         dynamic_subtype_tests();
         call_read_tests();
+        write_only_tests();
+        argument_tests();
+        wrap_tests();
+        host_tests();
+        depth_tests();
     } catch (const std::exception& ex) {
         std::cout << "FATAL " << ex.what() << "\n";
         return 2;

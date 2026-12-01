@@ -97,7 +97,7 @@ namespace Rql.Execution
             HashSet<string>? known = null;
             foreach (var site in _x.Sites)
             {
-                if (!site.Bare || site.Hits > 0 || site.Misses > 0 || reported.Contains(site.Name)) continue;
+                if (!site.Bare || site.Hits > 0 || site.Misses > 0 || site.Refused != null || reported.Contains(site.Name)) continue;
                 // Another read of the name found it (e.g. `where X > n | set X = X + 1` on an emptied stream).
                 if (_x.Sites.Any(o => o.Hits > 0 && string.Equals(o.Name, site.Name, StringComparison.OrdinalIgnoreCase))) continue;
                 known ??= KnownNames();
@@ -111,7 +111,9 @@ namespace Rql.Execution
             }
             foreach (var site in _x.Sites)
             {
-                if (site.Hits > 0 || site.Misses == 0 || !reported.Add(site.Name)) continue;
+                if (site.Refused != null && site.Hits == 0 && !site.Guarded && _writeOnlyReads.All(d => d.Message != site.Refused.Detail))
+                    _writeOnlyReads.Add(new Diagnostic(DiagnosticSeverity.Warning, site.Refused.Code, site.Refused.Detail!, site.Span));
+                if (site.Hits > 0 || site.Misses == 0 || site.Refused != null || !reported.Add(site.Name)) continue;
                 if (site.RowColumns != null && site.MissTypes.Count == 0)
                 {
                     result.Diagnostics.Add(new Diagnostic(DiagnosticSeverity.Warning, "unknown-member",
@@ -158,6 +160,9 @@ namespace Rql.Execution
         /// </summary>
         private readonly List<(string Name, Diagnostic Warning)> _unknownMembers = new List<(string, Diagnostic)>();
 
+        /// <summary>The warnings of write-only members whose every read was refused: they empty a mutation like a typo.</summary>
+        private readonly List<Diagnostic> _writeOnlyReads = new List<Diagnostic>();
+
         private bool HostKnows(string name)
         {
             var hook = _x.Engine.IsKnownMember;
@@ -175,11 +180,12 @@ namespace Rql.Execution
         {
             var plan = _x.Plan;
             // Only a receipt: read stages after a call may empty a stream the call did reach.
-            if (_unknownMembers.Count == 0 || !_x.Options.AllowMutation || plan.Stages.Count == 0 || !plan.Stages[plan.Stages.Count - 1].IsMutation
+            if (_unknownMembers.Count + _writeOnlyReads.Count == 0 || !_x.Options.AllowMutation || plan.Stages.Count == 0 || !plan.Stages[plan.Stages.Count - 1].IsMutation
                 || (result.Rows?.Count ?? 0) > 0 || result.Unchanged > 0) return null;
             var known = KnownNames();
             foreach (var s in _x.Sites) if (s.Hits > 0) known.Add(s.Name); // another read found it
             var typos = _unknownMembers.Where(u => !known.Contains(u.Name) && !HostKnows(u.Name)).Select(u => u.Warning).ToList();
+            typos.AddRange(_writeOnlyReads);
             if (typos.Count == 0) return null;
             var op = plan.Stages[plan.Stages.Count - 1].Op;
             return QueryResult.Fail(typos.Select(d => new Diagnostic(DiagnosticSeverity.Error, d.Code,
@@ -231,7 +237,7 @@ namespace Rql.Execution
                 var info = _x.Types.Info(t);
                 foreach (var m in info.Members)
                 {
-                    if (m.DeclaringType != t) continue;
+                    if (m.DeclaringType != t || !m.CanRead) continue;
                     if (Holds(m.Type)) result.Add(info.ShortName + "." + m.Name);
                 }
             }
@@ -322,8 +328,7 @@ namespace Rql.Execution
                     var sel = _c.Compile(e.Expr!);
                     var values = Values(stream, sel);
                     var r = Compiler.Reduce(_x, values, e.Op);
-                    var res = new QueryResult { Ok = true, Kind = ResultKind.Scalar, HasValue = true, Value = encoder.Encode(r) };
-                    return res;
+                    return encoder.Scalar(r);
                 }
                 case SetStage s:
                     return new Mutator(_x, _c, encoder).Set(stream, s);
@@ -543,7 +548,7 @@ namespace Rql.Execution
             var info = _x.Types.Info(v.GetType());
             if (info.IsList || info.IsMap)
                 throw new RqlException("invalid-plan",
-                    $"call target {label} is a {(info.IsList ? "list" : "map")} of {V.Count(v) ?? 0} item(s), not one object; nothing was called", on.Span,
+                    $"call target {label} is a {(info.IsList ? "list" : "map")} of {Encoder.CountText(v)} item(s), not one object; nothing was called", on.Span,
                     $"to call {s.Method} on each of them: {label} | call {s.Method}(…); {perItem}");
             if (v is RowValue || (v.GetType().IsValueType && !info.WritesThrough) || TypeModel.IsScalarType(v.GetType()))
                 throw new RqlException("invalid-plan", $"call target {label} is a {info.ShortName} value, not an object with identity; nothing was called", on.Span, perItem);
@@ -564,20 +569,27 @@ namespace Rql.Execution
             var info = _x.Types.Info(value.GetType());
             if (info.IsList)
             {
-                if (value is IList list)
+                if (value is IList list && !(value is Array a && !V.IsPlain(a)))
                 {
-                    // Index loop: avoids boxing the collection enumerator per list.
-                    for (int i = 0; i < list.Count; i++)
+                    // Index loop: avoids boxing the collection enumerator per list, and lets it grow while it is streamed.
+                    for (int i = 0; ; i++)
                     {
+                        object? raw;
+                        try
+                        {
+                            if (i >= list.Count) break;
+                            raw = list[i];
+                        }
+                        catch (Exception ex) when (V.Host(ex)) { throw V.ReadFailed(value, ex); }
                         if (countVisit) _x.Visit();
-                        var el = _x.Types.Live(list[i]);
+                        var el = _x.Types.Live(raw);
                         if (el == null) continue;
                         yield return new Item(el, path?.At(i));
                     }
                     yield break;
                 }
                 long j = 0;
-                foreach (var raw in (IEnumerable)value)
+                foreach (var raw in V.Iterate(value))
                 {
                     if (countVisit) _x.Visit();
                     var p = path != null ? path.At(j) : null;
@@ -932,7 +944,7 @@ namespace Rql.Execution
             var info = _x.Types.Info(v.GetType());
             if (info.IsList || info.IsMap)
             {
-                AppendExpanded(v, path, into, objectsOnly: true);
+                AppendUnnamed(v, path, into);
                 return;
             }
             if (!info.IsObject) return;
@@ -947,8 +959,18 @@ namespace Rql.Execution
                 var p = _x.TrackPaths ? path?.Member(m.Name) : null;
                 var ci = _x.Types.Info(cv.GetType());
                 if (ci.IsObject) { _x.Visit(); into.Add((cv, p)); }
-                else if (ci.IsList || ci.IsMap) AppendExpanded(cv, p, into, objectsOnly: true);
+                else if (ci.IsList || ci.IsMap) AppendUnnamed(cv, p, into);
             }
+        }
+
+        /// <summary>
+        /// The objects of a collection that generic recurse found by itself: one whose enumerator throws gives the elements before
+        /// and the getter-threw warning, like a getter that throws (spec §10 "Reading collections").
+        /// </summary>
+        private void AppendUnnamed(object collection, PathNode? path, List<(object?, PathNode?)> into)
+        {
+            try { AppendExpanded(collection, path, into, objectsOnly: true); }
+            catch (RqlException ex) when (ex.Code == "getter-threw") { _x.ReadThrew(ex); }
         }
 
         /// <summary>Non-iterator equivalent of <see cref="Expand"/> used by recurse (no iterator allocation).</summary>
@@ -960,16 +982,22 @@ namespace Rql.Execution
             if (info.IsList)
             {
                 int i = 0;
-                foreach (var raw in V.Iterate(value))
-                {
-                    _x.Visit();
-                    int idx = i++;
-                    var el = _x.Types.Live(raw);
-                    if (el == null || (objectsOnly && !_x.Types.Info(el.GetType()).IsObject)) continue;
-                    into.Add((el, _x.TrackPaths ? path?.At(idx) : null));
-                }
+                // Stored lists by index: no enumerator per list.
+                if (info.IsStored && value is IList list)
+                    for (; i < list.Count; i++) Append(list[i], i);
+                else
+                    foreach (var raw in V.Iterate(value)) Append(raw, i++);
                 return;
             }
+
+            void Append(object? raw, int idx)
+            {
+                _x.Visit();
+                var el = _x.Types.Live(raw);
+                if (el == null || (objectsOnly && !_x.Types.Info(el.GetType()).IsObject)) return;
+                into.Add((el, _x.TrackPaths ? path?.At(idx) : null));
+            }
+
             foreach (var c in Expand(value, path, true))
             {
                 var cv = objectsOnly && c.Value is MapEntry me ? me.Value : c.Value;
@@ -1134,6 +1162,9 @@ namespace Rql.Execution
         private int CompareOne(object? a, object? b, bool desc)
         {
             int ra = Rank(a), rb = Rank(b);
+            // JSON by its content (spec §6).
+            if (ra == 3 && Content.TryPlain(a, out var pa)) ra = Rank(a = pa);
+            if (rb == 3 && Content.TryPlain(b, out var pb)) rb = Rank(b = pb);
             if (ra == 9 || rb == 9) return ra.CompareTo(rb); // nulls last in both directions
             if (ra != rb) return desc ? rb.CompareTo(ra) : ra.CompareTo(rb);
             int c;
@@ -1158,11 +1189,12 @@ namespace Rql.Execution
 
         private bool Equals(object? a, object? b, int depth)
         {
-            if (a == null || b == null) return a == null && b == null;
-            if (V.TryNumber(a, out var da) && V.TryNumber(b, out var db)) return da.Equals(db); // NaN groups with NaN
+            if (a == null || b == null) return (a == null && b == null) || JsonEquals(a, b, depth);
+            if (V.TryNumber(a, out var da) && V.TryNumber(b, out var db)) return da.Equals(db) && V.ExactOrder(a, b, da) == 0; // NaN groups with NaN
             if (a is Enum && b is Enum) return a.Equals(b);
             if (V.IsString(a) && V.IsString(b)) return V.AsString(a) == V.AsString(b);
             if (a is bool ba && b is bool bb) return ba == bb;
+            if (Content.IsJsonValue(a) || Content.IsJsonValue(b)) return JsonEquals(a, b, depth);
             if (a is RowValue ra && b is RowValue rb)
             {
                 if (ra.Values.Length != rb.Values.Length) return false;
@@ -1176,19 +1208,25 @@ namespace Rql.Execution
                 // fall back to identity.
                 if (ReferenceEquals(a, b)) return true;
                 if (depth >= Compiler.MaxCompareDepth) return false;
-                var ea = V.Iterate(a).ToList();
-                var eb = V.Iterate(b).ToList();
-                if (ea.Count != eb.Count) return false;
-                for (int i = 0; i < ea.Count; i++)
-                    if (!Equals(_model.Live(ea[i]), _model.Live(eb[i]), depth + 1)) return false;
+                foreach (var (ea, eb, pair) in V.Zip(a, b))
+                    if (!pair || !Equals(_model.Live(ea), _model.Live(eb), depth + 1)) return false;
                 return true;
             }
             if (a.GetType().IsValueType && a.GetType() == b.GetType())
             {
                 var info = _model.Info(a.GetType());
-                return info.IsStruct ? StructEquals(info, a, b, depth) : a.Equals(b);
+                return info.IsStruct ? StructEquals(info, a, b, depth) : V.OwnEquals(a, b);
             }
-            return ReferenceEquals(a, b);
+            if (ReferenceEquals(a, b)) return true;
+            if (a.GetType() != b.GetType()) return false;
+            return TypeModel.IsScalarType(a.GetType()) ? V.ScalarEquals(a, b) : _model.Info(a.GetType()).WriteConversion != null && V.OwnEquals(a, b); // Uri, Version
+        }
+
+        private bool JsonEquals(object? a, object? b, int depth)
+        {
+            bool pa = Content.TryPlain(a, out var x), pb = Content.TryPlain(b, out var y);
+            if (pa || pb) return Equals(pa ? x : a, pb ? y : b, depth);
+            return Content.IsJsonValue(a) && Content.IsJsonValue(b) && Content.Same(a!, b!) == true;
         }
 
         /// <summary>Struct levels a key looks into: the struct and two nested levels (spec §5 "Struct keys"), like encoding.</summary>
@@ -1202,7 +1240,7 @@ namespace Rql.Execution
         /// </summary>
         private bool StructEquals(TypeInfo info, object a, object b, int depth)
         {
-            if (info.ImplicitMembers.Count == 0) return a.Equals(b);
+            if (info.ImplicitMembers.Count == 0) return V.OwnEquals(a, b);
             if (_structDepth >= MaxStructKeyDepth) return true;
             _structDepth++;
             try
@@ -1249,6 +1287,8 @@ namespace Rql.Execution
             if (o == null) return 0;
             if (V.TryNumber(o, out var d)) return d.GetHashCode();
             if (V.IsString(o)) return V.AsString(o).GetHashCode();
+            if (o is Enum) return o.GetHashCode();
+            if (Content.IsJsonValue(o)) return Content.TryPlain(o, out var plain) ? Hash(plain, depth) : Content.Hash(o);
             if (o is RowValue row)
             {
                 int h = row.Values.Length;
@@ -1259,13 +1299,18 @@ namespace Rql.Execution
             {
                 int h = 17;
                 if (depth >= Compiler.MaxCompareDepth) return h;
-                foreach (var e in V.Iterate(o)) h = unchecked(h * 31 + Hash(_model.Live(e), depth + 1));
+                var x = Exec.Running;
+                foreach (var e in V.Iterate(o))
+                {
+                    x?.ReadTick(); // nested small lists multiply without any of them being long
+                    h = unchecked(h * 31 + Hash(_model.Live(e), depth + 1));
+                }
                 return h;
             }
             if (o.GetType().IsValueType)
             {
                 var info = _model.Info(o.GetType());
-                if (!info.IsStruct || info.ImplicitMembers.Count == 0) return o.GetHashCode();
+                if (!info.IsStruct || info.ImplicitMembers.Count == 0) return V.OwnHash(o);
                 int h = o.GetType().GetHashCode();
                 if (_structDepth >= MaxStructKeyDepth) return h;
                 _structDepth++;
@@ -1281,7 +1326,8 @@ namespace Rql.Execution
                 finally { _structDepth--; }
                 return h;
             }
-            return System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
+            return TypeModel.IsScalarType(o.GetType()) ? V.ScalarHash(o)
+                : _model.Info(o.GetType()).WriteConversion != null ? V.OwnHash(o) : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(o);
         }
     }
 

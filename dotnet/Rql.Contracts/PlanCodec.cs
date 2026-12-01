@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Numerics;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 
@@ -25,6 +27,9 @@ namespace Rql
     /// <summary>Canonical JSON codec for <see cref="QueryPlan"/> (fixed key order, defaults omitted).</summary>
     public static class PlanCodec
     {
+        /// <summary>The largest integer up to which every integer has a double of its own (2^53).</summary>
+        internal const double MaxExactInteger = 9007199254740992;
+
         private static readonly JsonWriterOptions WriterOptions = new JsonWriterOptions
         {
             Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
@@ -60,7 +65,7 @@ namespace Rql
 
         public static void WriteNumber(Utf8JsonWriter w, double d)
         {
-            if (Math.Abs(d) < 9007199254740992d && Math.Floor(d) == d && !(d == 0 && double.IsNegative(d)))
+            if (Math.Abs(d) < MaxExactInteger && Math.Floor(d) == d && !(d == 0 && double.IsNegative(d)))
                 w.WriteNumberValue((long)d);
             else
                 w.WriteNumberValue(d);
@@ -73,7 +78,10 @@ namespace Rql
                 case null: w.WriteNullValue(); break;
                 case bool b: w.WriteBooleanValue(b); break;
                 case string s: w.WriteStringValue(s); break;
+                case double _ when DigitsOf(v) is string digits: w.WriteRawValue(digits); break;
                 case double d: WriteNumber(w, d); break;
+                case long l: w.WriteNumberValue(l); break;
+                case ulong u: w.WriteNumberValue(u); break;
                 default: throw new ArgumentException("Unsupported literal type " + v.GetType());
             }
         }
@@ -234,7 +242,9 @@ namespace Rql
         public static string FormatKey(object? key) => key switch
         {
             string s => JsonSerializer.Serialize(s),
-            double d => d.ToString("R", CultureInfo.InvariantCulture),
+            double d => DigitsOf(key) ?? d.ToString("R", CultureInfo.InvariantCulture),
+            long l => l.ToString(CultureInfo.InvariantCulture),
+            ulong u => u.ToString(CultureInfo.InvariantCulture),
             _ => "null",
         };
 
@@ -243,7 +253,7 @@ namespace Rql
         public static QueryPlan Deserialize(string json)
         {
             JsonDocument doc;
-            try { doc = JsonDocument.Parse(json); }
+            try { doc = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 4 * Expr.MaxDepth }); } // an object literal takes three of its levels
             catch (JsonException ex) { throw Invalid("plan is not valid JSON: " + ex.Message); }
             using (doc) return ReadPlan(doc.RootElement);
         }
@@ -317,6 +327,59 @@ namespace Rql
             }
         }
 
+        /// <summary>
+        /// The value of a number literal (spec §12): a double, which keeps its digits (<see cref="DigitsOf"/>) when it was written with
+        /// more than a double is sure to hold; an integer beyond 2^53 that no double holds and 64 bits do: that integer.
+        /// </summary>
+        internal static object NumberLiteral(string digits, double d)
+        {
+            object value = d;
+            if (Significant(digits) <= 15) return value;
+            if (Math.Abs(d) >= MaxExactInteger && BigInteger.TryParse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var n) && n != new BigInteger(d))
+            {
+                if (n >= long.MinValue && n <= long.MaxValue) return (long)n;
+                if (n > long.MaxValue && n <= ulong.MaxValue) return (ulong)n;
+            }
+            Written.Add(value, Plain(digits));
+            return value;
+        }
+
+        // "-00.5" as JSON writes it: "-0.5".
+        private static string Plain(string digits)
+        {
+            int start = digits[0] == '-' ? 1 : 0, zeros = 0;
+            while (start + zeros + 1 < digits.Length && digits[start + zeros] == '0' && char.IsDigit(digits[start + zeros + 1])) zeros++;
+            return zeros == 0 ? digits : digits.Remove(start, zeros);
+        }
+
+        // By the boxed literal itself: wherever it is handed on, to a list, an argument or a member, it is the same object.
+        private static readonly ConditionalWeakTable<object, string> Written = new ConditionalWeakTable<object, string>();
+
+        /// <summary>The digits a literal was written with, where its double may not hold them; null: the value says all.</summary>
+        internal static string? DigitsOf(object? literal) => literal is double && Written.TryGetValue(literal, out var digits) ? digits : null;
+
+        /// <summary>The negative of a number literal; null for other values.</summary>
+        internal static object? Negate(object? literal) => literal switch
+        {
+            double d when DigitsOf(literal) is string digits => NumberLiteral(digits[0] == '-' ? digits.Substring(1) : "-" + digits, -d),
+            double d => -d,
+            long l => -l,
+            ulong u => NumberLiteral("-" + u.ToString(CultureInfo.InvariantCulture), -(double)u),
+            _ => null,
+        };
+
+        /// <summary>The significant digits of a number's text (leading zeros not counted).</summary>
+        private static int Significant(string text)
+        {
+            int count = 0;
+            foreach (var c in text)
+            {
+                if (c == 'e' || c == 'E') break;
+                if (c >= '0' && c <= '9' && (count > 0 || c != '0')) count++;
+            }
+            return count;
+        }
+
         private static object? ReadLiteral(JsonElement v, string ctx)
         {
             switch (v.ValueKind)
@@ -328,7 +391,7 @@ namespace Rql
                 {
                     var d = v.GetDouble();
                     if (double.IsInfinity(d) || double.IsNaN(d)) throw Invalid($"{ctx} number is out of range");
-                    return d;
+                    return NumberLiteral(v.GetRawText(), d);
                 }
                 case JsonValueKind.String: return v.GetString();
                 default: throw Invalid($"{ctx} must be a scalar literal");
@@ -336,6 +399,13 @@ namespace Rql
         }
 
         public static Expr ReadExpr(JsonElement e)
+        {
+            if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack()) throw Invalid("the expression is nested too deep for the stack of this thread");
+            var read = ReadExprNode(e);
+            return read.Depth <= Expr.MaxDepth ? read : throw Invalid($"expression deeper than {Expr.MaxDepth} levels");
+        }
+
+        private static Expr ReadExprNode(JsonElement e)
         {
             if (e.ValueKind != JsonValueKind.Object) throw Invalid("expression must be an object");
             if (e.TryGetProperty("lit", out var lit))
@@ -416,7 +486,7 @@ namespace Rql
                     {
                         AllowOnly(s, "key segment", "key");
                         var k = ReadLiteral(key, "key");
-                        if (!(k is string) && !(k is double)) throw Invalid("key must be a string or number");
+                        if (k == null || k is bool) throw Invalid("key must be a string or number");
                         segs.Add(Segment.ForKey(k));
                     }
                     else if (s.TryGetProperty("meta", out var meta))
@@ -455,7 +525,7 @@ namespace Rql
             value = 0;
             if (v.TryGetInt64(out value)) return true;
             var d = v.GetDouble();
-            if (Math.Floor(d) != d || Math.Abs(d) > 9007199254740992d) return false;
+            if (Math.Floor(d) != d || Math.Abs(d) > MaxExactInteger) return false;
             value = (long)d;
             return true;
         }
