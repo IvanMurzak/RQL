@@ -81,7 +81,7 @@ namespace Rql.Execution
         private static bool Same(JsonElement a, JsonElement b) => a.ValueKind == b.ValueKind && a.ValueKind switch
         {
             JsonValueKind.String => a.GetString() == b.GetString(),
-            JsonValueKind.Number => Exact(a.GetRawText()) == Exact(b.GetRawText()),
+            JsonValueKind.Number => a.GetRawText() is var x && b.GetRawText() is var y && (x == y || Exact(x) == Exact(y)),
             _ => true,
         };
 
@@ -131,7 +131,7 @@ namespace Rql.Execution
         private static int Leaf(JsonElement e) => e.ValueKind switch
         {
             JsonValueKind.String => e.GetString()!.GetHashCode(),
-            JsonValueKind.Number => e.TryGetDouble(out var d) ? (d == 0 ? 0 : d.GetHashCode()) : 7,
+            JsonValueKind.Number => Exact(e.GetRawText()).GetHashCode(), // a double of it depends on how it is written
             _ => (int)e.ValueKind,
         };
 
