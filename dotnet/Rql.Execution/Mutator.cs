@@ -1919,7 +1919,12 @@ namespace Rql.Execution
         /// </summary>
         internal static bool TryKey(RqlKernel kernel, object? key, Type? keyType, out object? result, bool probe = false, bool convert = true, object? outer = null)
         {
-            if (Compiler.TryCoerceKey(key, keyType, out result, kernel.Types, convert)) return result == null || ReferenceEquals(result, key) || !kernel.Types.Info(keyType!).IsExcluded;
+            if (Compiler.TryCoerceKey(key, keyType, out result, kernel.Types, convert)) 
+            {
+                if (result == null || ReferenceEquals(result, key) || !kernel.Types.Info(keyType!).IsExcluded) return true;
+                result = null; // only the host's own code makes one, also of a scalar
+                return key is string own && Convert(kernel, own, Nullable.GetUnderlyingType(keyType!) ?? keyType!, probe, outer, out result, out _, out _);
+            }
             result = null;
             if (!(key is string text) || TypeModel.IsScalarType(keyType!)) return false;
             var type = Nullable.GetUnderlyingType(keyType!) ?? keyType!;

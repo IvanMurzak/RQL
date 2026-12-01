@@ -37,10 +37,10 @@ namespace Rql.Execution
                 catch (Exception ex) when (!(ex is OutOfMemoryException))
                 {
                     // In the order of Enum.GetNames.
-                    var fields = type.GetFields(BindingFlags.Public | BindingFlags.Static)
-                        .Select(f => (name: f.Name, value: Enum.ToObject(type, f.GetRawConstantValue()!))).OrderBy(f => ToBits(f.value)).ToArray();
-                    Names = fields.Select(f => f.name).ToArray();
-                    Values = fields.Select(f => f.value).ToArray();
+                    var fields = type.GetFields(BindingFlags.Public | BindingFlags.Static);
+                    Array.Sort(fields.Select(f => ToBits(Enum.ToObject(type, f.GetRawConstantValue()!))).ToArray(), fields);
+                    Names = fields.Select(f => f.Name).ToArray();
+                    Values = fields.Select(f => Enum.ToObject(type, f.GetRawConstantValue()!)).ToArray();
                     _anyFromFields = FromFields = true;
                 }
                 // Where nothing tells (netstandard2.1 on CoreCLR) its entries may be combined.

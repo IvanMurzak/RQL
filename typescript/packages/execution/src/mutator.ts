@@ -1453,8 +1453,16 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
       // Natural JS semantics (spec §12): an array that needs no coercion is assigned as is (alias).
       return { ok: true, value: same ? v : items };
     }
-    case 'map':
-      return isMapLike(v) ? coerceMap(model, v, t.key, t.of, target, rules) : { ok: false, why: `expected ${friendlyName(target, model)}` };
+    case 'map': {
+      if (!isMapLike(v)) return { ok: false, why: `expected ${friendlyName(target, model)}` };
+      const co = coerceMap(model, v, t.key, t.of, target, rules);
+      const no = co.ok ? excluded(model, t, rules) : undefined;
+      if (!co.ok || no === undefined) return co;
+      // Of an excluded type the map itself, where nothing in it is converted.
+      const made = [...(co.value as Map<unknown, unknown>)];
+      const same = v instanceof Map && v.size === made.length && made.every(([k, el]) => v.has(k) && v.get(k) === el);
+      return same ? { ok: true, value: v } : no;
+    }
     default:
       return { ok: false, why: `expected ${friendlyName(target, model)}` };
   }

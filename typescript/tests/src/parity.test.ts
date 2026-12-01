@@ -284,14 +284,15 @@ test('an excluded type is built from no literal (spec §4.5)', () => {
   class Host {
     Id = 1;
     numbers = new Map([['k', 1]]);
+    modes = new Map([['On', 1]]);
   }
   const param = (name: string, type: TypeRef) => ({ name, params: [{ name: 'v', type }, { name: 'n', type: t.int }], invoke: () => 1 });
   const types = new TypeModel()
     .register(Plain, { members: [{ name: 'Id', type: t.int }] })
     .register(Secret, { members: [] })
     .register(Host, {
-      members: [{ name: 'Id', type: t.int }, { name: 'numbers', type: t.any }],
-      methods: [param('secret', t.of(Secret)), param('plain', t.of(Plain)), param('list', t.list(t.of(Secret))), param('map', t.map(t.string, t.number)), param('mode', Mode)],
+      members: [{ name: 'Id', type: t.int }, { name: 'numbers', type: t.any }, { name: 'modes', type: t.any }],
+      methods: [param('secret', t.of(Secret)), param('plain', t.of(Plain)), param('list', t.list(t.of(Secret))), param('map', t.map(t.string, t.number)), param('mode', Mode), param('modeMap', t.map(Mode, t.number))],
     });
   const e = new RqlEngine({ types }).addSource('h', () => new Host());
   e.mutations.enabled = true;
@@ -306,6 +307,7 @@ test('an excluded type is built from no literal (spec §4.5)', () => {
   for (const q of ['plain({Id: 1}, 1)', 'secret(null, 1)']) assert.equal(why(q), '', q);
   // An existing map and a list that needs no conversion are taken (feature matrix).
   assert.equal(why('map(numbers, 1)'), '');
+  assert.ok(why('modeMap(modes, 1)').includes('is excluded by the host'));
   assert.equal(why('list([], 1)'), '');
   // The host's own code still makes one.
   e.addAdapter({ target: Secret, coerce: (v) => (typeof v === 'object' ? { ok: true, value: new Secret() } : undefined) });

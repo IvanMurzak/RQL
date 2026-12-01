@@ -17,6 +17,7 @@ namespace Rql.Tests
         public class OwnMap : Dictionary<string, int> { }
         public class OwnList : List<int> { }
         public class ModeMap : Dictionary<Mode, int> { }
+        public class GuidMap : Dictionary<Guid, int> { }
         public class KeyMap : Dictionary<Key, int> { }
         public enum Mode { Off, On }
 
@@ -106,6 +107,34 @@ namespace Rql.Tests
             Assert.True(e.TryEvaluateValue("{x: 1}", typeof(KeyMap), out var made, out _));
             Assert.Equal("adapter x", Assert.Single((KeyMap)made!).Key.Text);
             Assert.Equal(reads, Reads);
+        }
+
+        private sealed class ModeAdapter : RqlTypeAdapter<Mode>
+        {
+            public override AdapterOutcome TryCoerce(object? value, Type target, RqlKernel kernel, out object? result, out string? reason)
+            {
+                (result, reason) = (Mode.On, null);
+                return value is string ? AdapterOutcome.Ok : AdapterOutcome.NotHandled;
+            }
+        }
+
+        [Fact]
+        public void TheHostsOwnCodeMakesAScalarKey()
+        {
+            var e = Engine(typeof(Guid));
+            var id = Guid.NewGuid();
+            Assert.False(e.TryEvaluateValue($"{{\"{id}\": 1}}", typeof(GuidMap), out _, out _));
+            e.Mutations.CoerceText = (t, s) => t == typeof(Guid) ? Guid.Parse(s) : (object?)null;
+            Assert.True(e.TryEvaluateValue($"{{\"{id}\": 1}}", typeof(GuidMap), out var ids, out _));
+            Assert.Equal(id, Assert.Single((GuidMap)ids!).Key);
+            e.AddAdapter(new ModeAdapter());
+            Assert.True(e.TryEvaluateValue("{On: 1}", typeof(ModeMap), out var made, out _));
+            Assert.Equal(Mode.On, Assert.Single((ModeMap)made!).Key);
+            var modes = new ModeMap();
+            e.Mutations.Enabled = true;
+            e.AddSource("h", () => new MapHolder { Modes = modes });
+            Assert.True(e.Mutate("h | set Modes[\"On\"] = 2").Ok);
+            Assert.Equal(2, modes[Mode.On]);
         }
 
         public class MapHolder { public ModeMap Modes { get; set; } = new ModeMap(); }
