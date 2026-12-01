@@ -159,8 +159,7 @@ namespace Rql.Execution
         }
 
         /// <summary>The advice ending the engine-object refusal (spec §4.5): the host's for the type, else "pass an existing one".</summary>
-        internal string RefusalAdvice(Type type) =>
-            RefusalHint(type) ?? "pass an existing one (e.g. ref(\"…\"))";
+        internal string RefusalAdvice(Type type) => RefusalHint(type) ?? "pass an existing one (e.g. ref(\"…\"))";
 
         /// <summary>The host's advice for a type that no literal builds; null: none.</summary>
         internal string? RefusalHint(Type type) => _mutations?.LiteralRefusalHint?.Invoke(type) is string hint && hint.Length > 0 ? hint : null;
