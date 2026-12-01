@@ -1184,7 +1184,8 @@ export class TypeModel {
     return this;
   }
 
-  private isExcludedType(r: TypeRef): boolean {
+  /** Such types are never built from literals either (spec §4.5). */
+  isExcludedType(r: TypeRef): boolean {
     if (this.excluded === undefined) return false;
     if (this.excluded(r)) return true;
     if (typeof r !== 'object' || r instanceof EnumType) return false;

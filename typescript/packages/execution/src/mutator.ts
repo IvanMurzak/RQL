@@ -1401,6 +1401,8 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
   if (t instanceof EnumType) {
     const fail: Coerced = { ok: false, why: t.expected() };
     if (v instanceof EnumValue) return v.type === t ? { ok: true, value: v } : fail;
+    const no = excluded(model, t, rules);
+    if (no !== undefined) return no;
     if (typeof v === 'string') {
       // Enum name resolution (spec §8): exact, qualified, case-insensitive, entry prefix; ambiguity refused.
       const r = t.resolve(v);
@@ -1446,11 +1448,21 @@ export function coerce(model: TypeModel, v: unknown, target: TypeRef, rules: Coe
         if (raw !== el) same = false;
         items.push(raw);
       }
+      const no = same ? undefined : excluded(model, t, rules);
+      if (no !== undefined) return no;
       // Natural JS semantics (spec §12): an array that needs no coercion is assigned as is (alias).
       return { ok: true, value: same ? v : items };
     }
-    case 'map':
-      return isMapLike(v) ? coerceMap(model, v, t.key, t.of, target, rules) : { ok: false, why: `expected ${friendlyName(target, model)}` };
+    case 'map': {
+      if (!isMapLike(v)) return { ok: false, why: `expected ${friendlyName(target, model)}` };
+      const co = coerceMap(model, v, t.key, t.of, target, rules);
+      const no = co.ok ? excluded(model, t, rules) : undefined;
+      if (!co.ok || no === undefined) return co;
+      // Of an excluded type the map itself, where nothing in it is converted.
+      const made = [...(co.value as Map<unknown, unknown>)];
+      const same = v instanceof Map && v.size === made.length && made.every(([k, el]) => v.has(k) && v.get(k) === el);
+      return same ? { ok: true, value: v } : no;
+    }
     default:
       return { ok: false, why: `expected ${friendlyName(target, model)}` };
   }
@@ -1550,10 +1562,17 @@ function coerceMap(model: TypeModel, v: MapLike, keyType: TypeRef, valueType: Ty
   return { ok: true, value: out };
 }
 
+/** The refusal of a literal for an excluded type (spec §4.5); undefined: it is not excluded. */
+function excluded(model: TypeModel, t: TypeRef, rules: CoerceRules): Coerced | undefined {
+  if (!model.isExcludedType(t)) return undefined;
+  const hint = typeof t === 'object' && !(t instanceof EnumType) && t.kind === 'class' ? rules.refusalHint?.(t.ctor) : undefined;
+  return { ok: false, why: `${friendlyName(t, model)} is excluded by the host${hint ? '; ' + hint : ''}` };
+}
+
 /** Object literal → map or constructed object (spec §4.5); anything else cannot be built from one. */
 function fromLiteral(model: TypeModel, literal: ObjectValue, t: TypeRef, target: TypeRef, rules: CoerceRules): Coerced {
   if (typeof t === 'object' && !(t instanceof EnumType)) {
-    if (t.kind === 'map') return coerceMap(model, literal, t.key, t.of, target, rules);
+    if (t.kind === 'map') return excluded(model, t, rules) ?? coerceMap(model, literal, t.key, t.of, target, rules);
     if (t.kind === 'class') return construct(model, literal, t.ctor, model.infoForCtor(t.ctor), rules);
   }
   return { ok: false, why: `an object literal cannot become ${friendlyName(target, model)}` };
@@ -1596,11 +1615,14 @@ function construct(model: TypeModel, literal: ObjectValue, ctor: Ctor, ti: TypeI
   if (literal.has('$type')) {
     const tn = literal.get('$type');
     if (typeof tn !== 'string') return { ok: false, why: '"$type" must be a type name string' };
-    const hits = model.subtypesNamed(ctor, tn);
+    let hits = model.subtypesNamed(ctor, tn);
+    if (hits.length === 0 && (tn === ctor.name || tn === ti?.shortName) && model.isExcludedType({ kind: 'class', ctor })) hits = [ctor]; // refused below
     if (hits.length === 0) return { ok: false, why: `no registered type named '${tn}' derives from ${ti?.shortName ?? ctor.name}${typeNameHint(tn, model.subtypeNames(ctor))}` };
     if (hits.length > 1) return { ok: false, why: `'${tn}' is ambiguous: ${hits.map((c) => c.name).join(', ')}` };
     concrete = hits[0]!;
   }
+  const no = excluded(model, { kind: 'class', ctor: concrete }, rules);
+  if (no !== undefined) return no;
   // Engine objects are never built from literals (spec §4.5): only existing ones can be passed.
   const kind = literalKindOf(model, concrete, rules);
   const name = model.infoForCtor(concrete)?.shortName ?? concrete.name;

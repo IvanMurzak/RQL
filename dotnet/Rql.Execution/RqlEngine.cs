@@ -227,7 +227,8 @@ namespace Rql.Execution
 
         /// <summary>
         /// Never expose members whose type (or element / generic argument type) matches <paramref name="excluded"/>,
-        /// e.g. <c>t => t.Assembly.GetName().Name == "Unity.TextMeshPro"</c> (spec §13). Configure before queries run.
+        /// e.g. <c>t => t.Assembly.GetName().Name == "Unity.TextMeshPro"</c> (spec §13), nor make such a
+        /// type from what a query gives (§4.5). Configure before queries run.
         /// </summary>
         public RqlEngine ExcludeTypes(Func<Type, bool> excluded)
         {
@@ -832,7 +833,7 @@ namespace Rql.Execution
             if (info.IdMember == null) return null;
             object? id;
             try { id = info.IdMember.Getter(o); } catch { id = null; }
-            return id == null ? null : V.ScalarText(id) ?? Convert.ToString(id, CultureInfo.InvariantCulture);
+            return id == null ? null : V.ScalarText(id) ?? (id is Enum e ? EnumNames.Text(e) : Convert.ToString(id, CultureInfo.InvariantCulture));
         }
 
         /// <summary>Liveness: the first adapter verdict, else the host <see cref="IsAlive"/> hook, else alive.</summary>
@@ -1426,7 +1427,7 @@ namespace Rql.Execution
         {
             var text = key as string ?? V.ScalarText(key);
             if (text == null && key != null && !TypeModel.IsScalarType(key.GetType()) && Exec.Running is Exec x) text = Encoder.KeyOf(x.Types, key);
-            return new PathNode(this, "[" + (text != null ? "\"" + text.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : Convert.ToString(key, CultureInfo.InvariantCulture)) + "]");
+            return new PathNode(this, "[" + (text != null ? "\"" + text.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"" : key is Enum e ? EnumNames.Text(e) : Convert.ToString(key, CultureInfo.InvariantCulture)) + "]");
         }
 
         public override string ToString()

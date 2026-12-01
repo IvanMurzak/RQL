@@ -106,6 +106,7 @@ export interface MutationPolicy {
   /**
    * The advice that ends the engine-object refusal for a class (spec §4.5), replacing `pass an existing one (e.g.
    * ref("…"))`, e.g. "use unity.find(…) or an asset path"; undefined/null/empty keeps the default.
+   * The refusal of an excluded class ends with it as well.
    */
   literalRefusalHint?: (ctor: Ctor) => string | null | undefined;
   /**

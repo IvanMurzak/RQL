@@ -2866,6 +2866,11 @@ void dynamic_subtype_tests() {
                 return rql::Value::null();
             };
             d->methods.push_back(std::move(add));
+            rql::MethodDescriptor many;
+            many.name = "AddTriggers";
+            many.params.push_back(rql::ParamDescriptor{"triggers", reg.list_type(describe(&trigger_cls), false), false, false, rql::Value()});
+            many.invoke = [](void*, const std::vector<rql::Value>&) { return rql::Value::null(); };
+            d->methods.push_back(std::move(many));
         }
         return d;
     };
@@ -2959,6 +2964,25 @@ void dynamic_subtype_tests() {
         check(first_code(r) == "coercion-failed", "dynamic subtypes: an excluded type is never built from $type");
         r = hidden->execute_json(set_triggers("InputTriggerTp", "TapReleaseTimeThreshold"), {}, mutate);
         check(first_code(r) == "coercion-failed" && !has(why(r), "did you mean"), "dynamic subtypes: an excluded type is never suggested");
+        hidden->mutations().resolve_subtype = [tap_t](const rql::TypeDescriptor&, const std::string&) { return tap_t; };
+        r = hidden->execute_json(set_triggers("InputTriggerTap", "TapReleaseTimeThreshold"), {}, mutate);
+        check(first_code(r) == "coercion-failed" && has(why(r), "InputTriggerTap is excluded by the host"), "excluded types: the host's subtype lookup builds none");
+    }
+    {
+        auto hidden = engine();
+        hidden->exclude_types([trigger_t](const rql::TypeDescriptor& t) { return &t == trigger_t; });
+        hidden->mutations().literal_refusal_hint = [](const rql::TypeDescriptor&) { return std::string("ask the host"); };
+        auto call = [&](const std::string& method, const std::string& arg) {
+            return hidden->execute_json(R"J({"rql":"0.1","source":{"path":["action"]},"stages":[{"op":"call","method":")J" + method + R"J(","args":[)J" + arg + "]}]}", {}, mutate);
+        };
+        const std::string refusal = "InputTrigger is excluded by the host; ask the host";
+        const size_t count = built.size();
+        check(has(why(call("AddTrigger", R"J({"object":[{"key":"ActuationThreshold","value":{"lit":1}}]})J")), refusal), "excluded types: no literal builds one");
+        check(has(why(call("AddTrigger", R"J({"object":[{"key":"$type","value":{"lit":"InputTrigger"}}]})J")), refusal), "excluded types: its own $type is refused as excluded");
+        check(has(why(call("AddTriggers", R"J({"list":[{"object":[]}]})J")), refusal), "excluded types: none is built inside a list");
+        check(built.size() == count, "excluded types: nothing was constructed");
+        check(call("AddTrigger", R"J({"object":[{"key":"$type","value":{"lit":"InputTriggerTap"}}]})J").ok, "excluded types: $type may name a subtype that is not excluded");
+        action.triggers.pop_back();
     }
     check(throws([&] { reg.register_descriptor(nullptr); }), "dynamic subtypes: register_descriptor(nullptr) throws");
     check(throws([&] { reg.register_descriptor(const_cast<rql::TypeDescriptor*>(reg.list_type(trigger_t, false))); }),

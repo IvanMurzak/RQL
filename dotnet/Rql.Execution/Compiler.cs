@@ -431,7 +431,7 @@ namespace Rql.Execution
                     try { result = V.IsHalf(keyType) ? V.ToHalf(dv) : Convert.ChangeType(dv, keyType, CultureInfo.InvariantCulture); return true; } catch { return false; }
                 }
                 // The text a converter writes the key as.
-                if (convert && model.Info(keyType).ReadConversion is JsonConversion c) return c.TryRead(model, s, keyType, nullable: false, out result, out _) && result != null;
+                if (convert && model.Info(keyType).ReadConversion is JsonConversion c && !model.Info(keyType).IsExcluded) return c.TryRead(model, s, keyType, nullable: false, out result, out _) && result != null;
             }
             return false;
         }
@@ -517,7 +517,7 @@ namespace Rql.Execution
             string what, example;
             if (V.IsString(v)) { what = "the string \"" + V.AsString(v) + "\""; example = (text ?? "Name") + " != \"\""; }
             else if (V.TryNumber(v, out var d)) { what = "the number " + V.FormatNumber(d); example = (text ?? "Count") + " != 0"; }
-            else if (v is Enum) { what = $"the {info.ShortName} value {v}"; example = (text ?? "Kind") + $" == \"{v}\""; }
+            else if (v is Enum entry) { var name = EnumNames.Text(entry); what = $"the {info.ShortName} value {name}"; example = (text ?? "Kind") + $" == \"{name}\""; }
             else if (info.IsList || info.IsMap) { what = info.IsList ? "a list" : "a map"; example = $"len({text ?? "Items"}) > 0"; }
             else { what = "a " + info.ShortName; example = (text ?? "Target") + " != null"; }
             var exists = text != null && !V.IsString(v) && !V.IsNumber(v) && !(v is Enum) ? $", or has({text}) to test that the member exists" : "";
@@ -1196,6 +1196,7 @@ namespace Rql.Execution
             _ when V.Exact(v) is BigInteger exact => exact.ToString(CultureInfo.InvariantCulture),
             decimal m when V.TryNumber(v, out var d) && !IsDouble(m, d) => m.ToString("G29", CultureInfo.InvariantCulture),
             _ when V.TryNumber(v, out var d) => V.FormatNumber(d),
+            Enum e => EnumNames.Text(e),
             _ when V.ScalarText(v) is string text => text,
             _ => Convert.ToString(v, CultureInfo.InvariantCulture) ?? "",
         };

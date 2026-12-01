@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Reflection;
 
 namespace Rql.Execution
 {
@@ -28,10 +29,31 @@ namespace Rql.Execution
         {
             public Entries(Type type)
             {
-                Names = Enum.GetNames(type);
-                Values = Names.Select(n => Enum.Parse(type, n)).ToArray();
+                try
+                {
+                    Names = Enum.GetNames(type);
+                    Values = Names.Select(n => Enum.Parse(type, n)).ToArray();
+                }
+                catch (Exception ex) when (!(ex is OutOfMemoryException))
+                {
+                    // In the order of Enum.GetNames.
+                    var fields = type.GetFields(BindingFlags.Public | BindingFlags.Static);
+                    Array.Sort(fields.Select(f => ToBits(Enum.ToObject(type, f.GetRawConstantValue()!))).ToArray(), fields);
+                    Names = fields.Select(f => f.Name).ToArray();
+                    Values = fields.Select(f => Enum.ToObject(type, f.GetRawConstantValue()!)).ToArray();
+                    _anyFromFields = FromFields = true;
+                }
+                // Where nothing tells (netstandard2.1 on CoreCLR) its entries may be combined.
+                Flags = LoadedAttributes.Has<FlagsAttribute>(type, inherit: false, unknown: FromFields);
                 Unprefixed = Names.Select(WithoutPrefix).ToArray();
             }
+
+            /// <summary>
+            /// The functions of <see cref="Enum"/> throw for the type: they ask it for its FlagsAttribute, which CoreCLR refuses beside an
+            /// attribute whose assembly is missing (<see cref="LoadedAttributes"/>). Its fields answer.
+            /// </summary>
+            public bool FromFields { get; }
+            public bool Flags { get; }
 
             public ConcurrentDictionary<string, Result> Memo { get; } = new ConcurrentDictionary<string, Result>();
             public string[] Names { get; }
@@ -40,6 +62,51 @@ namespace Rql.Execution
         }
 
         private static readonly TypeCache<Entries> EntriesOf = new TypeCache<Entries>();
+        private static volatile bool _anyFromFields;
+
+        private static Entries Of(Type type) => EntriesOf.GetOrAdd(type, t => new Entries(t));
+
+        internal static IReadOnlyList<string> Names(Type type) => Of(type).Names;
+
+        /// <summary>The values of <see cref="Names"/>.</summary>
+        internal static IReadOnlyList<object> Values(Type type) => Of(type).Values;
+
+        /// <summary>Whether no function of <see cref="Enum"/>, and so no converter that uses one, works for the type.</summary>
+        internal static bool IsFromFields(Type type) => Of(type).FromFields;
+
+        internal static bool IsFlags(Type type) => Of(type).Flags;
+
+        internal static bool IsDefined(Type type, object value) => Of(type) is { FromFields: true } entries ? Array.IndexOf(entries.Values, value) >= 0 : Enum.IsDefined(type, value);
+
+        /// <summary>What ToString gives.</summary>
+        internal static string Text(Enum value)
+        {
+            if (!_anyFromFields)
+            {
+                try { return value.ToString(); }
+                catch (Exception ex) when (!(ex is OutOfMemoryException)) { }
+            }
+            var entries = Of(value.GetType());
+            return entries.FromFields ? Text(entries, value) : value.ToString();
+        }
+
+        private static string Text(Entries entries, Enum value)
+        {
+            // Of several names of a value the first, in a flags enum the last.
+            ulong rest = ToBits(value);
+            int i = entries.Flags && rest != 0 ? Array.LastIndexOf(entries.Values, value) : Array.IndexOf(entries.Values, value);
+            if (i >= 0) return entries.Names[i];
+            var names = new List<string>();
+            for (i = entries.Names.Length - 1; entries.Flags && i >= 0; i--)
+            {
+                ulong bits = ToBits(entries.Values[i]);
+                if (bits == 0 || (rest & bits) != bits) continue;
+                rest &= ~bits;
+                names.Insert(0, entries.Names[i]);
+            }
+            return names.Count > 0 && rest == 0 ? string.Join(", ", names)
+                : Convert.ToString(Convert.ChangeType(value, Enum.GetUnderlyingType(value.GetType()), CultureInfo.InvariantCulture), CultureInfo.InvariantCulture)!;
+        }
 
         // The same literal is resolved once per item: memoized per type and text, bounded. Not what a host's aliases decide: they would be
         // kept, and engines memoize comparisons themselves (TypeModel.EnumText).
@@ -51,7 +118,7 @@ namespace Rql.Execution
         /// </summary>
         internal static Outcome Resolve(Type type, string text, IReadOnlyDictionary<string, string>? aliases, out object? value, out string? why)
         {
-            var memo = aliases == null ? EntriesOf.GetOrAdd(type, t => new Entries(t)).Memo : null;
+            var memo = aliases == null ? Of(type).Memo : null;
             Result r;
             if (memo == null || !memo.TryGetValue(text, out r))
             {
@@ -65,15 +132,15 @@ namespace Rql.Execution
         }
 
         /// <summary>The "expected one of …" reason listing the entry names.</summary>
-        internal static string Expected(Type type) => "expected one of " + string.Join(", ", EntriesOf.GetOrAdd(type, t => new Entries(t)).Names);
+        internal static string Expected(Type type) => "expected one of " + string.Join(", ", Of(type).Names);
 
         private static Result Compute(Type type, string text, IReadOnlyDictionary<string, string>? aliases)
         {
             var s = text.Trim();
             if (TryInteger(type, s, out var number, out bool isInteger)) return new Result(Outcome.Found, number, null);
             if (isInteger) return new Result(Outcome.NotFound, null, Expected(type)); // out of the underlying type's range
-            var entries = EntriesOf.GetOrAdd(type, t => new Entries(t));
-            if (s.IndexOf(',') >= 0 && type.IsDefined(typeof(FlagsAttribute), false))
+            var entries = Of(type);
+            if (s.IndexOf(',') >= 0 && entries.Flags)
             {
                 ulong acc = 0;
                 foreach (var part in s.Split(','))

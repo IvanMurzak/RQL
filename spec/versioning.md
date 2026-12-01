@@ -217,3 +217,5 @@
   denied with it (§8) — **behaviour change**: `set L[0]` and `set M["k"]` wrote through `[RqlReadOnly]`, `readOnly` and the per-member policy. The per-member policy is asked about members without a setter, too, when what they hold is written. An attribute whose assembly is missing costs only itself (.NET; the type was unusable).
 * JSON values are compared by content on every System.Text.Json (.NET; §4.1): before version 9 numbers inside lists and objects were compared as text
   (`1` and `1.0` were two groups) and `{"a":null}` equalled `{"b":null}`. The refusal of an excluded type ends with the host's advice (§4.5; .NET).
+* Excluded types are made from no value but by the host's own code (§4.5) — **behaviour change**: maps, lists, enums, text scalars, JSON values and types with a converter
+  were built (.NET), and so was any excluded target that `"$type"` did not name (TypeScript, C++). An enum with an attribute whose assembly is missing works (.NET; every query of it failed).

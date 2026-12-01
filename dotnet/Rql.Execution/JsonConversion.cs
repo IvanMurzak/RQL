@@ -319,8 +319,8 @@ namespace Rql.Execution
                 }
             }
             var info = model.Info(v.GetType());
-            if (info.WriteConversion != null) return probe ? null : JsonNode.Parse(info.WriteConversion.Write(model, v).GetRawText());
-            if (v is Enum) return JsonValue.Create(v.ToString());
+            if (info.WriteConversion != null && !(v is Enum && EnumNames.IsFromFields(v.GetType()))) return probe ? null : JsonNode.Parse(info.WriteConversion.Write(model, v).GetRawText());
+            if (v is Enum named) return JsonValue.Create(EnumNames.Text(named));
             if (PlanCodec.DigitsOf(v) is string digits) return JsonNode.Parse(digits);
             if (Encoder.NumberNode(v) is JsonNode number) return number;
             if (V.ScalarText(v) is string text) return JsonValue.Create(text);
