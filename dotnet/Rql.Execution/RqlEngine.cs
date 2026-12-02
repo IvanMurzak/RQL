@@ -656,7 +656,7 @@ namespace Rql.Execution
         /// </summary>
         public bool TryEvaluateValue(string text, Type target, out object? value, out string? error) => TryEvaluateValue(text, target, out value, out error, out _);
 
-        /// <param name="thrown">What the host's code threw while the value was coerced (<paramref name="error"/> tells it); null: it was refused.</param>
+        /// <param name="thrown">What the host's code threw while the value was evaluated or coerced (<paramref name="error"/> tells it); null: it was refused.</param>
         public bool TryEvaluateValue(string text, Type target, out object? value, out string? error, out Exception? thrown)
         {
             thrown = null;
@@ -671,8 +671,8 @@ namespace Rql.Execution
             using var running = x.Run();
             try { raw = new Compiler(x).Compile(e)(x); }
             catch (RqlException ex) { error = ex.Message; return false; }
-            catch (Exception ex) when (!(ex is OutOfMemoryException)) { error = ThrewText(ex); return false; }
-            if (raw is RqlError err) { error = err.Detail ?? err.Code; return false; }
+            catch (Exception ex) when (V.Host(ex)) { error = ThrewText(thrown = ex); return false; }
+            if (raw is RqlError err) { thrown = err.Thrown; error = err.Detail ?? err.Code; return false; }
             if (raw is Missing || raw is Unknown) { error = "the value is missing"; return false; }
             try
             {

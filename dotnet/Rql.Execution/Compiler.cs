@@ -1243,7 +1243,7 @@ namespace Rql.Execution
                 {
                     var detail = $"{name}() threw {ex.GetType().Name}: {ex.Message}";
                     x.WarnOnce("function-threw", detail, "function-threw:" + name);
-                    return new RqlError("function-threw", detail);
+                    return new RqlError("function-threw", detail) { Thrown = ex };
                 }
             };
         }

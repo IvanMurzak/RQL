@@ -528,7 +528,22 @@ namespace Rql.Tests
             Assert.False(e.TryEvaluateValue("\"x\"", typeof(Bad), out _, out error, out var thrown));
             Assert.Equal("InvalidOperationException: why", error);
             Assert.Equal("why", thrown!.GetBaseException().Message);
+            Assert.False(e.TryConvertValue("x", typeof(Bad), out _, out error, out thrown));
+            Assert.Equal("why", thrown!.GetBaseException().Message);
             Assert.False(e.TryConvertValue(5, typeof(DateTime), out _, out error, out thrown));
+            Assert.Null(thrown);
+        }
+
+        // DEV-357: what a host function throws while the value is evaluated is told as thrown too, not as a refusal.
+        [Fact]
+        public void WhatTheHostThrowsWhileEvaluatingIsThrown()
+        {
+            var e = new RqlEngine();
+            e.AddFunction("t.throws", _ => throw new InvalidOperationException("host"));
+            Assert.False(e.TryEvaluateValue("t.throws()", typeof(object), out _, out var error, out var thrown));
+            Assert.Equal("t.throws() threw InvalidOperationException: host", error);
+            Assert.Equal("host", thrown!.GetBaseException().Message);
+            Assert.False(e.TryEvaluateValue("t.missing()", typeof(object), out _, out _, out thrown));
             Assert.Null(thrown);
         }
 
