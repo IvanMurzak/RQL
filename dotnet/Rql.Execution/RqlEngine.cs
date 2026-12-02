@@ -656,7 +656,7 @@ namespace Rql.Execution
         /// </summary>
         public bool TryEvaluateValue(string text, Type target, out object? value, out string? error) => TryEvaluateValue(text, target, out value, out error, out _);
 
-        /// <param name="thrown">What the host's code threw while the value was coerced (<paramref name="error"/> tells it); null: it was refused.</param>
+        /// <param name="thrown">What the host's code threw while the value was evaluated or coerced (<paramref name="error"/> tells it); null: it was refused.</param>
         public bool TryEvaluateValue(string text, Type target, out object? value, out string? error, out Exception? thrown)
         {
             thrown = null;
@@ -671,13 +671,14 @@ namespace Rql.Execution
             using var running = x.Run();
             try { raw = new Compiler(x).Compile(e)(x); }
             catch (RqlException ex) { error = ex.Message; return false; }
-            catch (Exception ex) when (!(ex is OutOfMemoryException)) { error = ThrewText(ex); return false; }
-            if (raw is RqlError err) { error = err.Detail ?? err.Code; return false; }
+            catch (Exception ex) when (V.Host(ex)) { error = ThrewText(thrown = ex); return false; }
+            if (raw is RqlError err) { thrown = err.Thrown; error = err.Detail ?? err.Code; return false; }
             if (raw is Missing || raw is Unknown) { error = "the value is missing"; return false; }
             try
             {
                 if (Coerce.TryTo(x.Kernel, raw, target, out value, out error)) return true;
                 value = null;
+                thrown = ThrownIn(raw);
                 return false;
             }
             catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
@@ -709,6 +710,21 @@ namespace Rql.Execution
             try { return Coerce.TryTo(x.Kernel, raw, target, out value, out error); }
             catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
             catch (Exception ex) when (V.Host(ex)) { value = null; error = ThrewText(thrown = ex); return false; }
+        }
+
+        // What the host's code threw for an error a literal holds as a part ({X: f()}, [f()]): the literal is refused for it.
+        private static Exception? ThrownIn(object? raw)
+        {
+            var parts = new Stack<object?>();
+            parts.Push(raw);
+            while (parts.Count > 0)
+                switch (parts.Pop())
+                {
+                    case RqlError { Thrown: { } ex }: return ex;
+                    case ObjectValue o: foreach (var v in o.Values) parts.Push(v); break;
+                    case List<object?> l: foreach (var v in l) parts.Push(v); break;
+                }
+            return null;
         }
 
         // What the host's code threw, not how reflection reports it.

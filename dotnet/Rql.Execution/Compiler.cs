@@ -343,7 +343,7 @@ namespace Rql.Execution
             catch (Exception ex)
             {
                 x.GetterThrew(m!.Name, ex);
-                return new RqlError("getter-threw", ex.Message);
+                return new RqlError("getter-threw", ex.Message) { Thrown = V.Host(ex) ? ex : null };
             }
         }
 
@@ -1243,7 +1243,7 @@ namespace Rql.Execution
                 {
                     var detail = $"{name}() threw {ex.GetType().Name}: {ex.Message}";
                     x.WarnOnce("function-threw", detail, "function-threw:" + name);
-                    return new RqlError("function-threw", detail);
+                    return new RqlError("function-threw", detail) { Thrown = ex };
                 }
             };
         }

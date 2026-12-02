@@ -30,6 +30,8 @@ namespace Rql.Execution
         public RqlError(string code, string? detail = null) { Code = code; Detail = detail; }
         public string Code { get; }
         public string? Detail { get; }
+        /// <summary>What the host's code threw for this error (a function that threw); null for any other error.</summary>
+        internal Exception? Thrown { get; set; }
         public override string ToString() => "error(" + Code + ")";
     }
 
