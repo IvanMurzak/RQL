@@ -343,7 +343,7 @@ namespace Rql.Execution
             catch (Exception ex)
             {
                 x.GetterThrew(m!.Name, ex);
-                return new RqlError("getter-threw", ex.Message);
+                return new RqlError("getter-threw", ex.Message) { Thrown = V.Host(ex) ? ex : null };
             }
         }
 

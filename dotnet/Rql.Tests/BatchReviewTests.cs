@@ -543,9 +543,24 @@ namespace Rql.Tests
             Assert.False(e.TryEvaluateValue("t.throws()", typeof(object), out _, out var error, out var thrown));
             Assert.Equal("t.throws() threw InvalidOperationException: host", error);
             Assert.Equal("host", thrown!.GetBaseException().Message);
+            foreach (var (text, type) in new[] { ("{N: t.throws()}", typeof(Bad)), ("[1, [t.throws()]]", typeof(object)), ("[t.throws()]", typeof(int[])) })
+            {
+                Assert.False(e.TryEvaluateValue(text, type, out _, out _, out thrown), text);
+                Assert.Equal("host", thrown!.GetBaseException().Message);
+            }
+            e.AddFunction("t.reads", _ => new Reads());
+            foreach (var text in new[] { "t.reads().Value", "{N: t.reads().Value}" })
+            {
+                Assert.False(e.TryEvaluateValue(text, typeof(Bad), out _, out _, out thrown), text);
+                Assert.Equal("getter", thrown!.GetBaseException().Message);
+            }
             Assert.False(e.TryEvaluateValue("t.missing()", typeof(object), out _, out _, out thrown));
             Assert.Null(thrown);
+            Assert.False(e.TryEvaluateValue("{N: \"x\"}", typeof(Bad), out _, out _, out thrown));
+            Assert.Null(thrown);
         }
+
+        public sealed class Reads { public int Value => throw new InvalidOperationException("getter"); }
 
         private sealed class Wrapped : RqlTypeAdapter<Bad>
         {

@@ -678,6 +678,7 @@ namespace Rql.Execution
             {
                 if (Coerce.TryTo(x.Kernel, raw, target, out value, out error)) return true;
                 value = null;
+                thrown = ThrownIn(raw);
                 return false;
             }
             catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
@@ -709,6 +710,21 @@ namespace Rql.Execution
             try { return Coerce.TryTo(x.Kernel, raw, target, out value, out error); }
             catch (RqlException ex) when (ex.Code != "permission-denied") { value = null; error = ex.Message; return false; }
             catch (Exception ex) when (V.Host(ex)) { value = null; error = ThrewText(thrown = ex); return false; }
+        }
+
+        // What the host's code threw for an error a literal holds as a part ({X: f()}, [f()]): the literal is refused for it.
+        private static Exception? ThrownIn(object? raw)
+        {
+            var parts = new Stack<object?>();
+            parts.Push(raw);
+            while (parts.Count > 0)
+                switch (parts.Pop())
+                {
+                    case RqlError { Thrown: { } ex }: return ex;
+                    case ObjectValue o: foreach (var v in o.Values) parts.Push(v); break;
+                    case List<object?> l: foreach (var v in l) parts.Push(v); break;
+                }
+            return null;
         }
 
         // What the host's code threw, not how reflection reports it.
