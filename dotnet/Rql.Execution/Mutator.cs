@@ -159,6 +159,8 @@ namespace Rql.Execution
             public object Container => Containers[Containers.Count - 1];
             /// <summary>What each segment names: a member, a key, an index.</summary>
             public IReadOnlyList<object> Steps = null!;
+            /// <summary>The step that makes another object on each read: whether that one keeps a change is seen after the write; null: it does.</summary>
+            public Segment? MadeBy;
             public Type Type = null!;
             /// <summary>Refused when it was to be written: there is nothing to put back.</summary>
             public bool Refused;
@@ -270,9 +272,13 @@ namespace Rql.Execution
                     // A wrapper reads null where there is no value (spec §13 "Members"): putting null back would write a zero.
                     if (stored == null && slot is MemberSlot { M: { IsNeverNull: true } })
                         throw new RqlException("invalid-value", $"invalid value {ValueText(nv)} for '{label}' on {itemRef}: the member has no value now, which a failed change could not restore");
+                    int madeBy = LostAt(slots, containers, out bool lost);
+                    if (lost)
+                        throw new RqlException("readonly-member", $"'{label}' on {itemRef} is not writable: {MadeAnew(bound[madeBy])}, so the change would be lost", null,
+                            slots[madeBy].Writable(_x) ? $"set the whole value: set {Label(bound.Take(madeBy + 1).ToList())} = …" : null);
                     writes.Add(new PlannedWrite
                     {
-                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = bound, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced, Asked = nv, Slots = slots,
+                        MadeBy = madeBy >= 0 ? bound[madeBy] : null, Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = bound, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced, Asked = nv, Slots = slots,
                         Owner = owner, Owners = owners, Containers = containers, Steps = steps, Type = slot.Type,
                     });
                 }
@@ -291,7 +297,13 @@ namespace Rql.Execution
                 int applied = 0;
                 try
                 {
-                    for (; applied < order.Count; applied++) Assign(order[applied].Item, order[applied].Segments, order[applied].New, order[applied]);
+                    for (; applied < order.Count; applied++)
+                    {
+                        var w = order[applied];
+                        Assign(w.Item, w.Segments, w.New, w);
+                        if (w.MadeBy is Segment by && !w.WriteOnly && !Same(w.Old, w.Planned) && Same(w.Old, ReadBack(w)))
+                            throw new InvalidOperationException($"{MadeAnew(by)}, and the change of the one that was read is lost: set the whole value");
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -576,18 +588,22 @@ namespace Rql.Execution
                 if (i == segs.Count - 1)
                 {
                     var way = chain.Select(c => c.slot).ToList();
-                    int copyRoot = CopyRoot(way);
                     containers = chain.Select(c => c.value).Prepend(root).ToArray();
+                    int copyRoot = CopyRoot(way, containers);
                     if (Refusing(way, containers, copyRoot, out bool isCopy, out int at) is Slot by)
                         throw new RqlException(by.DenyCode, $"'{label}' on {_x.Engine.RefOf(root)} is not writable: "
                             + (isCopy ? $"'{segs[at]}' is a copy (value type or copy-on-read member) that must be written back through a non-writable member"
                                 : $"it is a part of '{(at >= 0 ? segs[at].ToString() : ((MemberSlot)by).M.Name)}'") + by.DenyReason);
                     // The owner whose state changes: the nearest enclosing object (never a collection, map view or struct),
-                    // e.g. the Material for Uniforms["_Color"], the ParticleSystem for main.duration (spec §13). Inside a
-                    // copy-on-read member it is the object holding that member (the copies are not the real state).
+                    // e.g. the Material for Uniforms["_Color"], the ParticleSystem for main.duration (spec §13). What a
+                    // copy-on-read member holds is not the real state, up to an engine object that it refers to.
                     var enclosing = new List<object>();
-                    for (int k = (copyRoot >= 0 ? copyRoot : chain.Count) - 1; k >= 0; k--)
-                        if (_x.Types.Info(chain[k].value.GetType()).IsObject) enclosing.Add(chain[k].value);
+                    bool inCopy = false;
+                    foreach (var (read, value) in chain)
+                    {
+                        inCopy = IsCopyOnRead(read) || inCopy && !IsEngineObject(value);
+                        if (!inCopy && _x.Types.Info(value.GetType()).IsObject) enclosing.Insert(0, value);
+                    }
                     enclosing.Add(root);
                     owner = enclosing[0];
                     owners = enclosing;
@@ -649,7 +665,7 @@ namespace Rql.Execution
             }
             if (planned != null) CheckMoved(planned, slots, containers);
             slots[slots.Count - 1].Set(containers[containers.Count - 1], value);
-            int copyRoot = CopyRoot(slots.Take(slots.Count - 1).ToList());
+            int copyRoot = CopyRoot(slots.Take(slots.Count - 1).ToList(), containers);
             for (int j = containers.Count - 1; j >= 1; j--)
             {
                 if (NeedsWriteBack(slots[j - 1], containers[j]))
@@ -705,7 +721,7 @@ namespace Rql.Execution
                 var (slots, containers) = (w.Slots, w.Containers);
                 int last = slots.Count - 1, top = WrittenBackFrom(w, last);
                 // Changed in place, inside a copy further out.
-                for (int i = top - 1; i >= 0; i--)
+                for (int i = top - 1; i >= 0 && !_m.IsEngineObject(containers[i + 1]); i--)
                     if (_m.NeedsWriteBack(slots[i], containers[i + 1]))
                     {
                         i = WrittenBackFrom(w, i);
@@ -747,7 +763,7 @@ namespace Rql.Execution
             private Planned? Find(PlannedWrite w, int at, bool add = false)
             {
                 // What a copy holds is another object each time it is read; a struct and a map view have no identity.
-                int copyRoot = CopyRoot(w.Slots.Take(at).ToList()), holder = copyRoot >= 0 ? copyRoot : at;
+                int copyRoot = _m.CopyRoot(w.Slots.Take(at).ToList(), w.Containers), holder = copyRoot >= 0 ? copyRoot : at;
                 while (holder > 0 && (w.Containers[holder] is ValueType || w.Containers[holder] is IVirtualMap)) holder--;
                 var steps = w.Steps.Skip(holder).Take(at - holder + 1);
                 if (_copies.TryGetValue(w.Containers[holder], out var known))
@@ -791,7 +807,7 @@ namespace Rql.Execution
             if (same) return;
             w.Refused = true;
             var way = slots.Take(last).ToList();
-            var by = !slots[last].Writable(_x) ? slots[last] : Refusing(way, containers, CopyRoot(way), out _, out _);
+            var by = !slots[last].Writable(_x) ? slots[last] : Refusing(way, containers, CopyRoot(way, containers), out _, out _);
             if (by != null) throw new RqlException(by.DenyCode, $"'{w.Label}' is not writable{by.DenyReason} on the object that an earlier write put there");
             if (slots[last].Validate(containers[last], w.New) is string rejected) throw new RqlException("invalid-value", rejected);
             if (slots[last].CanRead)
@@ -805,8 +821,8 @@ namespace Rql.Execution
         /// <summary>
         /// The step of the way to what is written that refuses the write, or null. Every copy (value type or copy-on-read member) is
         /// written back into its parent: that must be writable and allowed too (readonly struct fields, get-only properties, policy).
-        /// Below a copy-on-read member everything is part of the copy, objects included, so the write-back goes all the way up to that
-        /// member. What a list, a map or a struct holds is a part of the member that holds it, up to the first object: a member that is
+        /// Below a copy-on-read member everything is part of the copy, objects included (but no engine object), so the write-back goes all
+        /// the way up to that member. What a list, a map or a struct holds is a part of the member that holds it, up to the first object: a member that is
         /// denied (not only unassignable, like a get-only collection) is not changed in part either.
         /// </summary>
         /// <param name="containers">What each step is read from, then what is written.</param>
@@ -869,13 +885,70 @@ namespace Rql.Execution
             return info.IsList || info.IsMap || (value.GetType().IsValueType && !info.WritesThrough);
         }
 
-        /// <summary>Index of the outermost copy-on-read member slot on a path, or -1.</summary>
-        private static int CopyRoot(IReadOnlyList<Slot> slots)
+        /// <summary>
+        /// Index of the outermost copy-on-read member slot whose copy holds what the path ends at, or -1. An engine object in a copy
+        /// (a Material in Unity's sharedMaterials) is no part of it: the array is a copy, the object is the real one.
+        /// </summary>
+        /// <param name="containers">What each slot is read from, then what the path ends at.</param>
+        private int CopyRoot(IReadOnlyList<Slot> slots, IReadOnlyList<object> containers)
         {
+            int root = -1;
             for (int i = 0; i < slots.Count; i++)
-                if (slots[i] is MemberSlot ms && ms.M.CopyOnRead) return i;
+                if (IsCopyOnRead(slots[i])) root = root < 0 ? i : root;
+                else if (root >= 0 && IsEngineObject(containers[i + 1])) root = -1;
+            return root;
+        }
+
+        private static bool IsCopyOnRead(Slot slot) => slot is MemberSlot { M: { CopyOnRead: true } };
+
+        /// <summary>The host gives it an identity or a life of its own (spec §13).</summary>
+        private bool IsEngineObject(object value)
+        {
+            var info = _x.Types.Info(value.GetType());
+            return info.IsObject && (info.IdentityAdapters.Length > 0 || info.LivenessAdapters.Length > 0);
+        }
+
+        /// <summary>
+        /// The step on the way that makes a new object on each read, so that a change in it is lost because nothing assigns it back
+        /// (spec §8); -1: none. The getters are read again to find out; what fails then says nothing.
+        /// </summary>
+        /// <param name="lost">What changes is a new array, list or map, which keeps its items itself. Another object may be a handle to
+        /// what is changed (a view, a wrapper): only the write tells.</param>
+        private int LostAt(IReadOnlyList<Slot> slots, IReadOnlyList<object> containers, out bool lost)
+        {
+            lost = false;
+            try
+            {
+                for (int at = containers.Count - 1; at > 0;)
+                {
+                    var changed = containers[at];
+                    if (changed is ValueType)
+                    {
+                        if (!NeedsWriteBack(slots[at - 1], changed)) return -1;
+                        at--;
+                        continue;
+                    }
+                    if (changed is IVirtualMap || IsEngineObject(changed)) return -1;
+                    object? again = containers[0];
+                    for (int i = 0; i < at && again != null; i++) again = slots[i].Get(again);
+                    if (again == null || ReferenceEquals(again, changed)) return -1;
+                    int made = at - 1;
+                    while (made >= 0 && (containers[made + 1] is ValueType || ReferenceEquals(slots[made].Get(containers[made]), containers[made + 1]))) made--;
+                    if (made < 0) return -1;
+                    if (!IsCopyOnRead(slots[made]))
+                    {
+                        var type = changed.GetType();
+                        lost = type.IsArray || type.IsGenericType && (type.GetGenericTypeDefinition() == typeof(List<>) || type.GetGenericTypeDefinition() == typeof(Dictionary<,>));
+                        return made;
+                    }
+                    at = made; // assigned back: into an object that has to stay as well
+                }
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException)) { }
             return -1;
         }
+
+        private static string MadeAnew(Segment step) => $"'{(step.Kind == SegmentKind.Member ? step.Name : step.ToString())}' returns a new object each time it is read";
 
         /// <summary>
         /// Whether a container read through <paramref name="slot"/> is a copy that must be assigned back after writing into it:
@@ -883,7 +956,7 @@ namespace Rql.Execution
         /// </summary>
         private bool NeedsWriteBack(Slot slot, object container)
         {
-            if (slot is MemberSlot ms && ms.M.CopyOnRead) return true;
+            if (IsCopyOnRead(slot)) return true;
             return container.GetType().IsValueType && !_x.Types.Info(container.GetType()).WritesThrough;
         }
 

@@ -49,6 +49,8 @@ interface PlannedWrite {
   containers: readonly object[];
   /** What each segment names: a member, a key, an index. */
   steps: readonly string[];
+  /** The step that makes another object on each read: whether that one keeps a change is seen after the write; undefined: it does. */
+  madeBy: Segment | undefined;
   /** Refused when it was to be written: there is nothing to put back. */
   refused: boolean;
   /** The member is write-only: there is no old value (spec §8). */
@@ -431,6 +433,8 @@ export function mutationLimitHint(op: string, limit: number, matched: number | u
     : `pass ${argument} = ${ceiling} (the host ceiling) and ${batches(ceiling)}; or ${narrow}`;
 }
 
+const madeAnew = (step: Segment): string => `'${step.kind === 'member' ? step.name : segmentToString(step)}' returns a new object each time it is read`;
+
 /** The columns of a call's rows: its receipt, and the items read stages after it see (spec §8). */
 export const CALL_COLUMNS: readonly string[] = ['$ref', 'method', 'result'];
 
@@ -691,7 +695,16 @@ export class Mutator {
         // A wrapper reads null where there is no value (spec §13 "Members"): null could not be put back.
         if ((old === null || old === undefined) && slot instanceof MemberSlot && slot.m.isNeverNull)
           throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: the member has no value now, which a failed change could not restore`);
-        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, asked: nv, slots: resolved.slots, containers: resolved.containers, steps: resolved.steps, refused: false, writeOnly: !slot.canRead });
+        const made = this.lostAt(resolved.slots, resolved.containers);
+        if (made?.lost) {
+          throw new RqlError(
+            'readonly-member',
+            `'${lbl}' on ${itemRef} is not writable: ${madeAnew(segments[made.at]!)}, so the change would be lost`,
+            undefined,
+            resolved.slots[made.at]!.writable(x) ? `set the whole value: set ${segmentsLabel(segments.slice(0, made.at + 1))} = …` : undefined,
+          );
+        }
+        writes.push({ madeBy: made === undefined ? undefined : segments[made.at], item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, asked: nv, slots: resolved.slots, containers: resolved.containers, steps: resolved.steps, refused: false, writeOnly: !slot.canRead });
       }
     }
 
@@ -731,7 +744,12 @@ export class Mutator {
     if (!x.options.dryRun) {
       let applied = 0;
       try {
-        for (; applied < order.length; applied++) this.assign(order[applied]!.item, order[applied]!.segments, order[applied]!.new, order[applied]);
+        for (; applied < order.length; applied++) {
+          const w = order[applied]!;
+          this.assign(w.item, w.segments, w.new, w);
+          if (w.madeBy !== undefined && !w.writeOnly && equal(x, w.old, w.planned) !== true && equal(x, w.old, this.readBack(w)) === true)
+            throw new Error(`${madeAnew(w.madeBy)}, and the change of the one that was read is lost: set the whole value`);
+        }
       } catch (e) {
         const failed = order[applied]!;
         // Restore the failing write too: an adapter setter may change state before it throws.
@@ -952,6 +970,39 @@ export class Mutator {
     if (!part || !this.isPart(containers[0]!)) return undefined;
     const by = this.deniedInStream();
     return by === undefined ? undefined : { by, at: -1, copy: false };
+  }
+
+  /**
+   * The step on the way that makes a new object on each read, so that a change in it is lost because nothing assigns it back
+   * (spec §8). The getters are read again to find out; what fails then says nothing. `lost`: what changes is a new array or map,
+   * which keeps its items itself. Another object may be a handle to what is changed (a view, a wrapper): only the write tells.
+   */
+  private lostAt(slots: readonly Slot[], containers: readonly object[]): { at: number; lost: boolean } | undefined {
+    const copied = (i: number): boolean => this.needsWriteBack(slots[i]!, containers[i + 1]!);
+    const isStruct = (i: number): boolean => this.x.types.infoOf(containers[i]!).kind === 'struct';
+    try {
+      for (let at = containers.length - 1; at > 0; ) {
+        const changed = containers[at]!;
+        if (isStruct(at)) {
+          if (!copied(at - 1)) return undefined;
+          at--;
+          continue;
+        }
+        if (changed instanceof StringMap) return undefined;
+        let again: unknown = containers[0];
+        for (let i = 0; i < at && typeof again === 'object' && again !== null; i++) again = slots[i]!.get(again);
+        if (typeof again !== 'object' || again === null || again === changed) return undefined;
+        let made = at - 1;
+        while (made >= 0 && (isStruct(made + 1) || slots[made]!.get(containers[made]!) === containers[made + 1])) made--;
+        if (made < 0) return undefined;
+        // Only the copy itself is assigned back, not what an object or a list inside it holds.
+        if (made < at - 1 || !copied(made)) return { at: made, lost: Array.isArray(changed) || changed instanceof Map };
+        at = made; // assigned back: into an object that has to stay as well
+      }
+    } catch {
+      // said when it is written
+    }
+    return undefined;
   }
 
   private streamDenial: { by: Slot | undefined } | undefined;
