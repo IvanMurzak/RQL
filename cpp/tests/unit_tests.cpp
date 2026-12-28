@@ -3471,6 +3471,81 @@ void depth_tests() {
 #endif
 }
 
+/// A write into a copy is refused while it is planned when the member that gets the changed copy back refuses it (spec §13).
+struct PlSpan { int Min = 0; int Max = 1; };
+struct PlHost {
+    std::string Name = "h";
+    std::vector<std::string> Items{"a", "b"};
+    std::vector<PlSpan> Spans{PlSpan{}, PlSpan{5, 9}};
+    PlSpan Span;
+};
+
+void planned_copy_tests() {
+    auto r = std::make_shared<rql::TypeRegistry>();
+    rql::TypeRegistry& reg = *r;
+    reg.structure<PlSpan>("PlSpan").member("Min", &PlSpan::Min).member("Max", &PlSpan::Max);
+    reg.object<PlHost>("PlHost").member("Name", &PlHost::Name);
+    PlHost host;
+    rql::Engine e(reg);
+    e.add_object_source("h", &host);
+    e.mutations().enabled = true;
+    // The setters check too, like a host whose setter throws: they say what the real run does.
+    auto bad_items = [](const std::vector<std::string>& v) { return std::string(std::count(v.begin(), v.end(), "") > 0 ? "an item is empty" : ""); };
+    auto bad_span = [](const PlSpan& v) { return std::string(v.Min > v.Max ? "min above max" : ""); };
+    auto bad_spans = [bad_span](const std::vector<PlSpan>& v) {
+        for (auto& s : v)
+            if (!bad_span(s).empty()) return bad_span(s);
+        return std::string();
+    };
+    auto check_value = [](const std::string& reason) {
+        if (!reason.empty()) throw std::runtime_error(reason);
+    };
+    rql::TypeAdapter adapter;
+    adapter.target = reg.descriptor<PlHost>();
+    adapter.configure_members = [=](rql::MemberTable& m) {
+        m.property<PlHost>("Items", [](PlHost& h) { return h.Items; },
+                           [=](PlHost& h, std::vector<std::string> v) { check_value(bad_items(v)); h.Items = std::move(v); },
+                           [=](PlHost&, const std::vector<std::string>& v) { return bad_items(v); })
+            .property<PlHost>("Spans", [](PlHost& h) { return h.Spans; },
+                              [=](PlHost& h, std::vector<PlSpan> v) { check_value(bad_spans(v)); h.Spans = std::move(v); },
+                              [=](PlHost&, const std::vector<PlSpan>& v) { return bad_spans(v); })
+            .property<PlHost>("Span", [](PlHost& h) { return h.Span; }, [=](PlHost& h, PlSpan v) { check_value(bad_span(v)); h.Span = v; },
+                              [=](PlHost&, const PlSpan& v) { return bad_span(v); })
+            .copy_on_read({"Items", "Spans"});
+    };
+    e.add_adapter(std::move(adapter));
+
+    auto at = [](const std::string& path, const std::string& value) { return R"J({"target":{"path":[)J" + path + R"J(]},"value":{"lit":)J" + value + "}}"; };
+    auto set = [&](const std::string& assigns, bool dry) {
+        rql::QueryOptions o;
+        o.allow_mutation = true;
+        o.dry_run = dry;
+        host = PlHost();
+        return e.execute_json(R"J({"rql":"0.1","source":{"path":["h"]},"stages":[{"op":"set","assign":[)J" + assigns + "]}]}", {}, o);
+    };
+    const std::string name = at(R"("Name")", R"("new")") + ",";
+    for (bool dry : {true, false}) {
+        const std::string how = dry ? " (dry run)" : "";
+        for (auto& refused : std::vector<std::pair<std::string, std::string>>{
+                 {at(R"("Items",{"index":0})", R"("")"), "an item is empty"},
+                 {at(R"("Items",{"index":0})", R"("x")") + "," + at(R"("Items",{"index":1})", R"("")"), "an item is empty"},
+                 {at(R"("Spans",{"index":0},"Min")", "2"), "min above max"},
+                 {at(R"("Span","Min")", "2"), "min above max"},
+                 {at(R"("Span","Max")", "3") + "," + at(R"("Span","Min")", "4"), "min above max"}}) {
+            auto res = set(name + refused.first, dry);
+            check(!res.ok && res.diagnostics[0].code == "invalid-value" && res.diagnostics[0].message.find(refused.second) != std::string::npos && host.Name == "h",
+                  "planned copies: refused before any write" + how + ": " + refused.first);
+        }
+        for (auto& taken : {at(R"("Items",{"index":0})", R"("x")") + "," + at(R"("Items",{"index":1})", R"("y")"),
+                            at(R"("Spans",{"index":0},"Max")", "9") + "," + at(R"("Spans",{"index":0},"Min")", "5"),
+                            at(R"("Span","Max")", "9") + "," + at(R"("Span","Min")", "5")}) {
+            auto res = set(taken, dry);
+            const bool unchanged = host.Items[0] == "a" && host.Spans[0].Max == 1 && host.Span.Max == 1;
+            check(res.ok && res.rows->size() == 2 && unchanged == dry, "planned copies: checked with the writes before it" + how + ": " + taken);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) repo_root = argv[1];
     try {
@@ -3494,6 +3569,7 @@ int main(int argc, char** argv) {
         write_only_tests();
         argument_tests();
         wrap_tests();
+        planned_copy_tests();
         host_tests();
         depth_tests();
     } catch (const std::exception& ex) {
