@@ -12,7 +12,6 @@ import { closestParameter, memberHint, nestedMembers, typeNameHint } from './sug
 import {
   EnumType,
   EnumValue,
-  RecordMap,
   StringMap,
   VirtualMap,
   friendlyName,
@@ -43,6 +42,9 @@ interface PlannedWrite {
   new: unknown;
   /** The coerced value the query asked for (`new` becomes the read-back after the write). */
   planned: unknown;
+  /** The value as the query computed it, for messages. */
+  asked: unknown;
+  slots: readonly Slot[];
   /** What the last segment is a part of, as it was checked. */
   containers: readonly object[];
   /** What each segment names: a member, a key, an index. */
@@ -253,78 +255,123 @@ class MapSlot extends Slot {
   }
 }
 
+/** The copy of one member, whose validation or that of a member inside it is asked. */
+interface PlannedCopy {
+  copy?: object | undefined;
+  /** A change was not made on the copy, so it says nothing any more. */
+  unknown: boolean;
+}
+
 /**
  * A write into a copy (struct or copy-on-read member) assigns the changed copy to the member it was read from, and that member's
  * validation has to see it before anything is written (spec §13). So the writes of a `set` are made on copies first, in their
- * order: each is checked with the ones before it, as when it is made.
+ * order: each is checked with the ones before it, as when it is made. What cannot be tried without running host code that may
+ * change more than the copy is left to `assign`, which asks the members again.
  */
 class PlannedCopies {
-  /** By the object that holds the member, then by the steps from there. An undefined copy: a change that could not be made on it. */
-  private readonly copies = new Map<object, Map<string, object | undefined>>();
+  /** By the object, list or map that holds the member, then by the steps from there. */
+  private readonly copies = new Map<object, Map<string, PlannedCopy>>();
 
   constructor(
     private readonly types: TypeModel,
     private readonly needsWriteBack: (slot: Slot, container: object) => boolean,
   ) {}
 
-  /** Why a member on the way refuses its changed copy; undefined: accepted, or only the write itself can tell. */
-  validate(slots: readonly Slot[], containers: readonly object[], steps: readonly string[], value: unknown): string | undefined {
-    const last = slots.length - 1;
-    // A write-only member is written after all others.
-    if (!slots[last]!.canRead || !slots.some((s, i) => s.validates(containers[i]!))) return undefined;
-    // The outermost slot that the write assigns, as `assign` does.
-    let top = last;
-    while (top > 0 && this.needsWriteBack(slots[top - 1]!, containers[top]!)) top--;
-    // A part of a struct can be set after the struct, any other part cannot.
-    if (top === last && !this.isStruct(value)) return undefined;
-    let holder = top;
-    while (holder > 0 && this.types.infoOf(containers[holder]!).kind !== 'object') holder--;
-    const key = JSON.stringify(steps.slice(holder, top + 1));
-    let known = this.copies.get(containers[holder]!);
-    if (known === undefined) this.copies.set(containers[holder]!, (known = new Map()));
-    const copy = top === last ? this.copy(value) : known.has(key) ? known.get(key) : this.copy(attempt(() => slots[top]!.get(containers[top]!)));
-    known.set(key, top === last ? copy : undefined);
-    if (top === last || copy === undefined) return undefined;
+  check(writes: readonly PlannedWrite[]): void {
+    for (const w of writes) {
+      const last = w.slots.length - 1;
+      const top = this.writtenBackFrom(w, last);
+      if (w.slots.some((s, i) => i >= top && i < last && s.validates(w.containers[i]!))) this.find(w, top, true);
+    }
+    if (this.copies.size === 0) return;
+    for (const w of writes) {
+      const rejected = this.refusal(w);
+      if (rejected !== undefined) throw new RqlError('invalid-value', `invalid value ${valueText(w.asked)} for '${w.label}' on ${w.ref}: ${rejected}`);
+    }
+  }
 
+  /** Why a member on the way refuses its changed copy; undefined: accepted, or only the write itself can tell. */
+  private refusal(w: PlannedWrite): string | undefined {
+    const { slots, containers } = w;
+    const last = slots.length - 1;
+    const top = this.writtenBackFrom(w, last);
+    // Changed in place, inside a copy further out.
+    for (let i = top - 1; i >= 0; i--) {
+      if (!this.needsWriteBack(slots[i]!, containers[i + 1]!)) continue;
+      i = this.writtenBackFrom(w, i);
+      const outer = this.find(w, i);
+      if (outer !== undefined) outer.unknown = true;
+    }
+    const planned = this.find(w, top);
+    if (planned === undefined) return undefined;
+    if (top === last) {
+      // A part of a struct can be set after the struct.
+      planned.copy = this.copyOf(undefined, w.new);
+      planned.unknown = planned.copy === undefined;
+      return undefined;
+    }
+    if (planned.unknown) return undefined;
+    planned.unknown = true; // until the change is made
     // values[i] is what slots[i] is read from.
     const values: object[] = [];
-    values[top + 1] = copy;
-    for (let i = top + 1; i < last; i++) {
-      const next = this.copy(attempt(() => slots[i]!.get(values[i]!)));
+    for (let i = top; i < last; i++) {
+      const next: object | undefined = i === top ? (planned.copy ??= this.read(slots[i]!, containers[i]!)) : this.read(slots[i]!, values[i]!);
       if (next === undefined) return undefined;
       values[i + 1] = next;
     }
-    if (attempt(() => (slots[last]!.set(values[last]!, value), true)) === undefined) return undefined;
-    for (let i = last - 1; i > top; i--) {
-      const rejected = slots[i]!.validate(values[i]!, values[i + 1]);
-      if (rejected !== undefined) return rejected;
-      if (attempt(() => (slots[i]!.set(values[i]!, values[i + 1]), true)) === undefined) return undefined;
+    try {
+      for (let i = last; i > top; i--) {
+        const slot = slots[i]!;
+        if (slot instanceof MemberSlot && !(slot.m.plain && Object.getOwnPropertyDescriptor(values[i]!, slot.m.name)?.writable)) return undefined;
+        const value = i === last ? w.new : values[i + 1];
+        const rejected = i < last ? slot.validate(values[i]!, value) : undefined;
+        if (rejected !== undefined) return rejected;
+        slot.set(values[i]!, value);
+      }
+      const rejected = slots[top]!.validate(containers[top]!, values[top + 1]);
+      planned.unknown = false;
+      return rejected;
+    } catch {
+      return undefined; // a copy lacks the #private fields of its class, which a check may read
     }
-    known.set(key, copy);
-    return slots[top]!.validate(containers[top]!, copy);
   }
 
-  private isStruct(value: unknown): value is object {
-    if (typeof value !== 'object' || value === null || value instanceof EnumValue) return false;
+  /** The outermost slot that a change of what `slots[at]` names is written back through. */
+  private writtenBackFrom(w: PlannedWrite, at: number): number {
+    while (at > 0 && this.needsWriteBack(w.slots[at - 1]!, w.containers[at]!)) at--;
+    return at;
+  }
+
+  private find(w: PlannedWrite, at: number, add = false): PlannedCopy | undefined {
+    // What a copy holds is another object each time it is read; a struct and a map view have no identity.
+    const copyRoot = w.slots.findIndex((s, i) => i < at && s instanceof MemberSlot && s.m.copyOnRead);
+    let holder = copyRoot >= 0 ? copyRoot : at;
+    while (holder > 0 && (w.containers[holder] instanceof StringMap || this.types.infoOf(w.containers[holder]!).kind === 'struct')) holder--;
+    const key = JSON.stringify(w.steps.slice(holder, at + 1));
+    let known = this.copies.get(w.containers[holder]!);
+    let planned = known?.get(key);
+    if (planned !== undefined || !add) return planned;
+    if (known === undefined) this.copies.set(w.containers[holder]!, (known = new Map()));
+    known.set(key, (planned = { unknown: false }));
+    return planned;
+  }
+
+  /** Read again: hosts are shown the values the write was planned with. A getter that fails now fails the write too, or never. */
+  private read(slot: Slot, container: object): object | undefined {
+    try {
+      return this.copyOf(slot, slot.get(container));
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** A copy that can be changed; undefined: of an object, a handle or a host's map it is not known what else holds it. */
+  private copyOf(slot: Slot | undefined, value: unknown): object | undefined {
+    if (typeof value !== 'object' || value === null || value instanceof EnumValue) return undefined;
+    if (slot instanceof MemberSlot && slot.m.copyOnRead && (Array.isArray(value) || value instanceof Map)) return value;
     const info = this.types.infoOf(value);
-    return info.kind === 'struct' && !info.writesThrough;
-  }
-
-  /** A copy that can be changed: of anything else (an object, a handle, a host's collection) it is not known what else holds it. */
-  private copy(value: unknown): object | undefined {
-    if (Array.isArray(value)) return [...(value as unknown[])];
-    if (value instanceof RecordMap) return new RecordMap({ ...value.target });
-    if (value instanceof Map) return new Map<unknown, unknown>(value);
-    return this.isStruct(value) ? (Object.create(Object.getPrototypeOf(value) as object | null, Object.getOwnPropertyDescriptors(value)) as object) : undefined;
-  }
-}
-
-/** Host code that fails here fails the write too, or never: that is for the write to say. */
-function attempt<T>(run: () => T): T | undefined {
-  try {
-    return run();
-  } catch {
-    return undefined;
+    if (info.kind !== 'struct' || info.writesThrough) return undefined;
+    return Object.create(Object.getPrototypeOf(value) as object | null, Object.getOwnPropertyDescriptors(value)) as object;
   }
 }
 
@@ -594,7 +641,6 @@ export class Mutator {
     this.checkMixedTargets(targets, s.assign.map((a) => a.target));
     const writes: PlannedWrite[] = [];
     const rules = hostRules(x);
-    const copies = new PlannedCopies(x.types, (slot, container) => this.needsWriteBack(slot, container));
     for (const t of targets) {
       const it = t.item;
       const item = it.value as object;
@@ -624,13 +670,11 @@ export class Mutator {
         // Validation runs while the mutation is planned, before any write (spec §13).
         const rejected = slot.validate(container, co.value);
         if (rejected !== undefined) throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: ${rejected}`);
-        const refused = copies.validate(resolved.slots, resolved.containers, resolved.steps, co.value);
-        if (refused !== undefined) throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: ${refused}`);
         const old = slot.canRead ? safeGet(slot, container, lbl) : undefined;
         // A wrapper reads null where there is no value (spec §13 "Members"): null could not be put back.
         if ((old === null || old === undefined) && slot instanceof MemberSlot && slot.m.isNeverNull)
           throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: the member has no value now, which a failed change could not restore`);
-        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, containers: resolved.containers, steps: resolved.steps, refused: false, writeOnly: !slot.canRead });
+        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, asked: nv, slots: resolved.slots, containers: resolved.containers, steps: resolved.steps, refused: false, writeOnly: !slot.canRead });
       }
     }
 
@@ -658,14 +702,16 @@ export class Mutator {
       });
     }
 
+    // Write-only members last: they cannot be restored, so everything that can fail before them does (spec §8).
+    const order = [...writes.filter((w) => !w.writeOnly), ...writes.filter((w) => w.writeOnly)];
+    new PlannedCopies(x.types, (slot, container) => this.needsWriteBack(slot, container)).check(order);
+
     const toRecords = (): MutationRecord[] =>
       writes.map((w): MutationRecord => ({ item: w.target, owner: w.owner, member: w.label, old: w.old, oldKnown: !w.writeOnly, new: w.new, args: [] }));
     let records = once(toRecords);
     this.validateBatch('set', records);
     this.runHook('beforeWrite', records);
     if (!x.options.dryRun) {
-      // Write-only members last: they cannot be restored, so everything that can fail before them does (spec §8).
-      const order = [...writes.filter((w) => !w.writeOnly), ...writes.filter((w) => w.writeOnly)];
       let applied = 0;
       try {
         for (; applied < order.length; applied++) this.assign(order[applied]!.item, order[applied]!.segments, order[applied]!.new, order[applied]);
@@ -845,6 +891,9 @@ export class Mutator {
     slots[slots.length - 1]!.set(containers[containers.length - 1]!, value);
     for (let j = containers.length - 1; j >= 1; j--) {
       if (!this.needsWriteBack(slots[j - 1]!, containers[j]!)) break;
+      // Planning does not see every change of a copy (PlannedCopies).
+      const rejected = planned === undefined ? undefined : slots[j - 1]!.validate(containers[j - 1]!, containers[j]);
+      if (rejected !== undefined) throw new RqlError('invalid-value', rejected);
       // Writability was checked in resolve().
       slots[j - 1]!.set(containers[j - 1]!, containers[j]);
     }

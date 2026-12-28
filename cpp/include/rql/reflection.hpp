@@ -75,6 +75,7 @@ struct MemberDescriptor {
     bool explicit_only = false;  // read only when a path names it (adapters, spec §13)
     bool wrapped = false;        // an adapter replaced the getter, which may give null whatever the type (spec §13)
     bool copy_on_read = false;   // getter returns a copy: writes into it are assigned back via the setter (spec §13)
+    bool plain_data = false;     // the setter only changes a field of `self`, no host code runs
     /// Adapter validation before any write: returns a rejection reason, empty = accept.
     Validator validate;
 
@@ -730,6 +731,7 @@ public:
                 Traits<M>::set(*r, t->*pm, v);
             };
             m.assignable = [r]() { return Traits<M>::assignable(*r); };
+            m.plain_data = true;
         }
         add(std::move(m));
         return *this;

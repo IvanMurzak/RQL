@@ -1113,8 +1113,10 @@ object literal is constructed fails that construction with `coercion-failed`); a
 rejected at configuration (they would write to a copy); a wrapped member's setter gets the copy that is written back.
 A write into a copy (`Items[0] = null` in a copy-on-read list, `Range.Min = 5` in a struct) also has to pass the validation of
 every member that the changed copy is assigned to: the change is made on a copy while it is planned, together with the earlier
-writes of the same `set` into it. The planning never changes an object or a collection of the host: a write into an object inside
-the copy (`Prototypes[0].Bend = 2`) is checked by the write itself, and rolled back when that fails.
+writes of the same `set` into it. The planning never changes an object or a collection of the host and never calls a setter. A
+write into an object or a collection inside the copy (`Prototypes[0].Bend = 2`), or through a member of a struct that has a
+setter, is therefore checked when it is made: the members are asked again before each assignment, a refusal fails the write
+(`coercion-failed`), and the `set` is rolled back. A dry run accepts such a write.
 
 **Host write hooks.** Hosts may observe mutations: a *before-write* hook receives every planned change (item, owner,
 member, old, new; for `call` the method) after planning and before any write, and may veto by failing

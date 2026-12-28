@@ -3473,7 +3473,26 @@ void depth_tests() {
 
 /// A write into a copy is refused while it is planned when the member that gets the changed copy back refuses it (spec §13).
 struct PlSpan { int Min = 0; int Max = 1; };
+struct PlOuter {
+    PlSpan Inner;
+    int K = 0;
+};
+struct PlBox {
+    int V = 1;
+};
+/// A struct whose property changes the object it refers to.
+struct PlHandle {
+    PlBox* Box = nullptr;
+};
+/// At offset 0 of PlHost: both have one address.
+struct PlFirst {
+    PlSpan Range;
+};
 struct PlHost {
+    PlFirst First;
+    PlOuter Outer;
+    std::vector<PlOuter> Outers{PlOuter()};
+    PlHandle Handle;
     std::string Name = "h";
     std::vector<std::string> Items{"a", "b"};
     std::vector<PlSpan> Spans{PlSpan{}, PlSpan{5, 9}};
@@ -3484,8 +3503,12 @@ void planned_copy_tests() {
     auto r = std::make_shared<rql::TypeRegistry>();
     rql::TypeRegistry& reg = *r;
     reg.structure<PlSpan>("PlSpan").member("Min", &PlSpan::Min).member("Max", &PlSpan::Max);
-    reg.object<PlHost>("PlHost").member("Name", &PlHost::Name);
+    reg.structure<PlOuter>("PlOuter").member("Inner", &PlOuter::Inner).member("K", &PlOuter::K);
+    reg.structure<PlHandle>("PlHandle").property("V", [](const PlHandle& h) { return h.Box->V; }, [](PlHandle& h, int v) { h.Box->V = v; });
+    reg.object<PlFirst>("PlFirst");
+    reg.object<PlHost>("PlHost").member("First", &PlHost::First).member("Name", &PlHost::Name).member("Outer", &PlHost::Outer).member("Outers", &PlHost::Outers).member("Handle", &PlHost::Handle);
     PlHost host;
+    PlBox box;
     rql::Engine e(reg);
     e.add_object_source("h", &host);
     e.mutations().enabled = true;
@@ -3512,18 +3535,44 @@ void planned_copy_tests() {
             .property<PlHost>("Span", [](PlHost& h) { return h.Span; }, [=](PlHost& h, PlSpan v) { check_value(bad_span(v)); h.Span = v; },
                               [=](PlHost&, const PlSpan& v) { return bad_span(v); })
             .copy_on_read({"Items", "Spans"});
+        m.property<PlHost>("Range", [](PlHost& h) { return h.Span; }, [](PlHost& h, PlSpan v) { h.Span = v; }, [=](PlHost&, const PlSpan& v) { return bad_span(v); });
+        m.wrap("Handle", nullptr, nullptr,
+               [](const void*, const rql::Value& v) { return std::string(static_cast<const PlHandle*>(v.ptr())->Box->V > 100 ? "too big" : ""); });
     };
     e.add_adapter(std::move(adapter));
+    rql::TypeAdapter first;
+    first.target = reg.descriptor<PlFirst>();
+    first.configure_members = [=](rql::MemberTable& m) {
+        m.property<PlFirst>("Range", [](PlFirst& f) { return f.Range; }, [](PlFirst& f, PlSpan v) { f.Range = v; }, [=](PlFirst&, const PlSpan& v) { return bad_span(v); });
+    };
+    e.add_adapter(std::move(first));
+    rql::TypeAdapter outer;
+    outer.target = reg.descriptor<PlOuter>();
+    outer.configure_members = [=](rql::MemberTable& m) {
+        m.wrap("Inner", nullptr, nullptr, [=](const void*, const rql::Value& v) { return bad_span(*static_cast<const PlSpan*>(v.ptr())); });
+    };
+    e.add_adapter(std::move(outer));
 
     auto at = [](const std::string& path, const std::string& value) { return R"J({"target":{"path":[)J" + path + R"J(]},"value":{"lit":)J" + value + "}}"; };
     auto set = [&](const std::string& assigns, bool dry) {
         rql::QueryOptions o;
         o.allow_mutation = true;
         o.dry_run = dry;
+        box = PlBox();
         host = PlHost();
+        host.Handle.Box = &box;
         return e.execute_json(R"J({"rql":"0.1","source":{"path":["h"]},"stages":[{"op":"set","assign":[)J" + assigns + "]}]}", {}, o);
     };
+    auto whole = [](const std::string& path, int max) {
+        return R"J({"target":{"path":[)J" + path + R"J(]},"value":{"object":[{"key":"Inner","value":{"object":[{"key":"Min","value":{"lit":0}},{"key":"Max","value":{"lit":)J" +
+               std::to_string(max) + "}}]}}]}}";
+    };
     const std::string name = at(R"("Name")", R"("new")") + ",";
+    // A write that runs a setter of the host is not tried: it is checked when it is made, and put back.
+    check(set(at(R"("Handle","V")", "101"), true).ok && box.V == 1, "planned copies: a dry run calls no setter");
+    auto late = set(name + at(R"("Handle","V")", "101"), false);
+    check(!late.ok && late.diagnostics[0].code == "coercion-failed" && late.diagnostics[0].message.find("too big") != std::string::npos && box.V == 1 && host.Name == "h",
+          "planned copies: refused when it is made, and put back");
     for (bool dry : {true, false}) {
         const std::string how = dry ? " (dry run)" : "";
         for (auto& refused : std::vector<std::pair<std::string, std::string>>{
@@ -3531,6 +3580,9 @@ void planned_copy_tests() {
                  {at(R"("Items",{"index":0})", R"("x")") + "," + at(R"("Items",{"index":1})", R"("")"), "an item is empty"},
                  {at(R"("Spans",{"index":0},"Min")", "2"), "min above max"},
                  {at(R"("Span","Min")", "2"), "min above max"},
+                 {at(R"("Outer","Inner","Min")", "2"), "min above max"},
+                 {whole(R"("Outer")", 3) + "," + at(R"("Outer","Inner","Min")", "4"), "min above max"},
+                 {at(R"("Range","Max")", "9") + "," + at(R"("First","Range","Min")", "5"), "min above max"},
                  {at(R"("Span","Max")", "3") + "," + at(R"("Span","Min")", "4"), "min above max"}}) {
             auto res = set(name + refused.first, dry);
             check(!res.ok && res.diagnostics[0].code == "invalid-value" && res.diagnostics[0].message.find(refused.second) != std::string::npos && host.Name == "h",
@@ -3538,9 +3590,13 @@ void planned_copy_tests() {
         }
         for (auto& taken : {at(R"("Items",{"index":0})", R"("x")") + "," + at(R"("Items",{"index":1})", R"("y")"),
                             at(R"("Spans",{"index":0},"Max")", "9") + "," + at(R"("Spans",{"index":0},"Min")", "5"),
+                            whole(R"("Outer")", 9) + "," + at(R"("Outer","Inner","Min")", "5"),
+                            whole(R"("Outers",{"index":0})", 9) + "," + at(R"("Outers",{"index":0},"Inner","Min")", "5"),
+                            at(R"("First","Range","Max")", "9") + "," + at(R"("First","Range","Min")", "5"),
                             at(R"("Span","Max")", "9") + "," + at(R"("Span","Min")", "5")}) {
             auto res = set(taken, dry);
-            const bool unchanged = host.Items[0] == "a" && host.Spans[0].Max == 1 && host.Span.Max == 1;
+            const bool unchanged = host.Items[0] == "a" && host.Spans[0].Max == 1 && host.Span.Max == 1 && host.Outer.Inner.Max == 1 && host.Outers[0].Inner.Max == 1 &&
+                                   host.First.Range.Max == 1;
             check(res.ok && res.rows->size() == 2 && unchanged == dry, "planned copies: checked with the writes before it" + how + ": " + taken);
         }
     }

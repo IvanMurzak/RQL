@@ -77,6 +77,7 @@ MemberTable& MemberTable::wrap(const std::string& name, WrapGetter get, WrapSett
     const auto view = [up](void* self) { return up ? up(self) : self; };
     if (get && m.getter)
         m.getter = [view, get = std::move(get), own = std::move(m.getter)](void* self) { return get(view(self), [&] { return own(self); }); };
+    if (set) m.plain_data = false;
     if (set && m.setter)
         m.setter = [view, set = std::move(set), own = std::move(m.setter)](void* self, const Value& v) {
             set(view(self), v, [&](const Value& w) { own(self, w); });
