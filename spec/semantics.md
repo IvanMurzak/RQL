@@ -650,20 +650,17 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   allowed by policy, since the modified copy is written back into it.
 * **Changes that would be lost.** A getter may make what it returns anew on each read (`Sprite.vertices`, a property that
   builds a list). A change in it is lost unless it is assigned back: a struct and a copy-on-read member are (§13). For any other
-  one the runtime reads the way to the changed object or collection again while the `set` is planned. The same one: it is
-  written. Another one:
-  * a new array, list or map (.NET `List<T>`, `Dictionary<K,V>`; TypeScript also a plain object; C++ a list or map that is no view of the host's) keeps its items
-    itself, so the write is refused before anything is written, on dry runs too: `readonly-member`, naming the member, with the
-    hint to set the whole value when that member is writable;
-  * another object may be a copy or a handle to live state (a view, a wrapper). The write is made, and the member is read on the
-    object that was written and once more from the target. When the first has a value that the second does not see, and the
-    second still has the old one (or another one on each read), the `set` fails with `coercion-failed` and is rolled back. A value
-    that the setter declined or changed is no loss (both see it), nor is one that another item of a list has now (the write
-    changed the order). A dry run accepts such a write.
+  one the runtime reads the way to the changed object or collection again while the `set` is planned. When that gives another
+  one which keeps the value itself, the write is refused before anything is written, on dry runs too: `readonly-member`, naming
+  the member, with the hint to set the whole value when that member is writable. These keep the value themselves: an array, list
+  or map (.NET `List<T>`, `Dictionary<K,V>`; TypeScript also a plain object; C++ one that is no view of the host's) its items, and
+  an object the members that are plain data (a .NET field or auto-property, a TypeScript property without accessors, a C++ data
+  member).
 
-  A host's virtual map is never taken for a copy; a write-only member of a new object is written unchecked, and a getter that
-  fails when it is read again says nothing. The items of the stream are not checked: a `set` on objects that a getter made for
-  the stream changes those objects.
+  Any other change is written, for the new object may be a handle to live state (a view, a wrapper): a member with a setter of its
+  own or an adapter's, an item of a host's own collection type or virtual map. If it is a copy after all, the change is lost
+  unnoticed; a host marks such a member copy-on-read (§13). A getter that fails when it is read again says nothing. The items
+  of the stream are not checked: a `set` on objects that a getter made for the stream changes those objects.
 * A request's `maxMutationTargets` (in any request that passes it, read-only ones included) must be an integer from 1 to
   the host's hard ceiling (target limit, below). A value outside that range (`0`, `1001` with the default ceiling) is refused with `invalid-value` before anything runs, naming
   the limit argument (§10) and the range — never clamped, so a caller never believes it raised the limit when it did not.

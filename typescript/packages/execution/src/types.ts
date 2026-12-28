@@ -583,7 +583,7 @@ export class MemberAccessor {
               },
             }
           : {}),
-        ...(spec.set !== undefined && own.set !== undefined ? { set: (o: object, v: unknown) => spec.set!(o, v) } : {}),
+        ...(spec.set !== undefined && own.set !== undefined ? { plain: false, set: (o: object, v: unknown) => spec.set!(o, v) } : {}),
         ...(spec.validate !== undefined ? { validate: (o: object, v: unknown) => spec.validate!(o, v) ?? ownValidate?.(o, v) } : {}),
       },
       this.model,
@@ -1382,6 +1382,7 @@ export class TypeModel {
           },
           canWrite: true,
           canRead,
+          plain: true,
           owning: true,
           order,
         },

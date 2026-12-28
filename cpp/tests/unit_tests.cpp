@@ -3606,6 +3606,7 @@ struct LcHost;
 struct LcItem {
     int V = 1;
     std::vector<int> L{1};
+    std::map<std::string, int> M;
     std::vector<std::shared_ptr<LcItem>> Kids;
 };
 struct LcInfo {
@@ -3618,16 +3619,23 @@ struct LcView {
 struct LcHost {
     std::string Name = "h";
     int Stored = 1;
+    int Done[2] = {0, 0};
     std::shared_ptr<LcItem> Item = std::make_shared<LcItem>();
+};
+
+struct LcJob {
+    LcHost* Host = nullptr;
+    size_t Index = 0;
 };
 
 /// A change in an object that a getter makes anew on each read is not reported as made (spec §8).
 void lost_copy_tests() {
     auto r = std::make_shared<rql::TypeRegistry>();
     rql::TypeRegistry& reg = *r;
-    reg.object<LcItem>("LcItem").member("V", &LcItem::V).member("L", &LcItem::L).member("Kids", &LcItem::Kids);
+    reg.object<LcItem>("LcItem").member("V", &LcItem::V).member("L", &LcItem::L).member("M", &LcItem::M).member("Kids", &LcItem::Kids);
     reg.structure<LcInfo>("LcInfo").member("L", &LcInfo::L);
     reg.object<LcView>("LcView").property("V", [](const LcView& v) { return v.Host->Stored; }, [](LcView& v, int n) { v.Host->Stored = std::min(n, 100); });
+    reg.object<LcJob>("LcJob").property("Done", [](const LcJob& j) { return j.Host->Done[j.Index]; }, [](LcJob& j, int n) { j.Host->Done[j.Index] = n; });
     reg.object<LcHost>("LcHost")
         .member("Name", &LcHost::Name)
         .member("Item", &LcHost::Item)
@@ -3637,6 +3645,7 @@ void lost_copy_tests() {
             return item;
         })
         .property("Info", [](const LcHost&) { return LcInfo(); })
+        .property("First", [](LcHost& h) { return std::make_shared<LcJob>(LcJob{&h, h.Done[0] ? 1u : 0u}); })
         .property("View", [](LcHost& h) { return std::make_shared<LcView>(LcView{&h}); });
     LcHost host;
     rql::Engine e(reg);
@@ -3668,14 +3677,16 @@ void lost_copy_tests() {
     // The lists of a new object are views into it: it has to live as long as they are read.
     for (auto& path : {R"("Copy","V")", R"("Copy","L",{"index":0})", R"("Copy","Kids",{"index":0},"V")", R"("Info","L",{"index":0})"}) {
         const std::string by = std::string(path).find("Info") == std::string::npos ? "'Copy'" : "'Info'";
-        check(set(path, true).ok, std::string("lost copies: a dry run cannot tell a copy from a handle: ") + path);
-        auto lost = set(path, false);
-        check(!lost.ok && lost.diagnostics[0].code == "coercion-failed" && lost.diagnostics[0].message.find(by + " returns a new object each time it is read") != std::string::npos && host.Name == "h",
-              std::string("lost copies: a change that is not kept fails and is rolled back: ") + path);
+        for (bool dry : {true, false}) {
+            auto lost = set(path, dry);
+            check(!lost.ok && lost.diagnostics[0].code == "readonly-member" && lost.diagnostics[0].message.find(by + " returns a new object each time it is read") != std::string::npos && host.Name == "h",
+                  std::string("lost copies: a change that nothing keeps is refused before any write: ") + path);
+        }
     }
     check(set(R"("Own",{"index":0})", false).ok && own.list().at(0).as_number() == 5, "lost copies: a list that the host keeps is written");
     check(set(R"("View","V")", false, 500).ok && host.Stored == 100 && set(R"("View","V")", false, 1).ok, "lost copies: a value that a setter changes is no loss");
     check(set(R"("View","V")", false).ok && host.Stored == 5, "lost copies: a handle keeps the change");
+    check(set(R"("First","Done")", false, 1).ok && host.Done[0] == 1 && host.Done[1] == 0, "lost copies: a handle that the write moves on is written");
     check(set(R"("Item","V")", false).ok && host.Item->V == 5, "lost copies: the host's own object keeps the change");
 }
 

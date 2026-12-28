@@ -159,8 +159,6 @@ namespace Rql.Execution
             public object Container => Containers[Containers.Count - 1];
             /// <summary>What each segment names: a member, a key, an index.</summary>
             public IReadOnlyList<object> Steps = null!;
-            /// <summary>What is written into is made anew on each read; null: it is not.</summary>
-            public MadeAnew? Anew;
             public Type Type = null!;
             /// <summary>Refused when it was to be written: there is nothing to put back.</summary>
             public bool Refused;
@@ -272,13 +270,12 @@ namespace Rql.Execution
                     // A wrapper reads null where there is no value (spec §13 "Members"): putting null back would write a zero.
                     if (stored == null && slot is MemberSlot { M: { IsNeverNull: true } })
                         throw new RqlException("invalid-value", $"invalid value {ValueText(nv)} for '{label}' on {itemRef}: the member has no value now, which a failed change could not restore");
-                    var anew = FindMadeAnew(slots, containers);
-                    if (anew is { IsStored: true })
-                        throw new RqlException("readonly-member", $"'{label}' on {itemRef} is not writable: {NewEachTime(bound[anew.By])}, so the change would be lost", null,
-                            slots[anew.By].Writable(_x) ? WholeValueHint(bound, anew.By) : null);
+                    if (LostBy(slots, containers) is int by)
+                        throw new RqlException("readonly-member", $"'{label}' on {itemRef} is not writable: '{Label(new[] { bound[by] })}' returns a new object each time it is read, so the change would be lost", null,
+                            slots[by].Writable(_x) ? WholeValueHint(bound, by) : null);
                     writes.Add(new PlannedWrite
                     {
-                        Anew = anew, Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = bound, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced, Asked = nv, Slots = slots,
+                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = bound, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced, Asked = nv, Slots = slots,
                         Owner = owner, Owners = owners, Containers = containers, Steps = steps, Type = slot.Type,
                     });
                 }
@@ -297,13 +294,7 @@ namespace Rql.Execution
                 int applied = 0;
                 try
                 {
-                    for (; applied < order.Count; applied++)
-                    {
-                        var w = order[applied];
-                        var written = Assign(w.Item, w.Segments, w.New, w);
-                        if (w.Anew != null && IsLost(w, w.Anew, written))
-                            throw new InvalidOperationException($"{NewEachTime(w.Segments[w.Anew.By])}, and the change of the one that was read is lost");
-                    }
+                    for (; applied < order.Count; applied++) Assign(order[applied].Item, order[applied].Segments, order[applied].New, order[applied]);
                 }
                 catch (Exception ex)
                 {
@@ -644,8 +635,7 @@ namespace Rql.Execution
 
         /// <summary>Navigate fresh, write, then write back modified value-type copies up the chain.</summary>
         /// <param name="planned">The write that is made; null: one that is put back.</param>
-        /// <returns>What each segment was read from.</returns>
-        private IReadOnlyList<object> Assign(object root, IReadOnlyList<Segment> segs, object? value, PlannedWrite? planned = null)
+        private void Assign(object root, IReadOnlyList<Segment> segs, object? value, PlannedWrite? planned = null)
         {
             string label = Label(segs);
             var containers = new List<object> { root };
@@ -673,7 +663,6 @@ namespace Rql.Execution
                 else if (copyRoot >= 0 && j - 1 > copyRoot) continue; // an object inside the copy: changed in place, keep going up
                 else break;
             }
-            return containers;
         }
 
         /// <summary>
@@ -901,22 +890,12 @@ namespace Rql.Execution
 
         private bool IsEngineObject(object value) => _x.Types.Info(value.GetType()) is { IsObject: true, IsHostIdentified: true };
 
-        private sealed class MadeAnew
-        {
-            /// <summary>The step whose getter makes another value on each read.</summary>
-            public int By;
-            /// <summary>Which of the containers is changed in place.</summary>
-            public int Changed;
-            /// <summary>A new array, list or map keeps its items itself: the change is lost. Another object may be a handle to what is
-            /// changed (a view, a wrapper): only the write tells (<see cref="IsLost"/>).</summary>
-            public bool IsStored;
-        }
-
         /// <summary>
-        /// Whether what is written into is made anew on each read and not assigned back (spec §8); null: no. The getters are read again
-        /// to find out; what fails then says nothing.
+        /// The step whose getter makes what is written into anew on each read, when that keeps the value itself and is not assigned back:
+        /// the change would be lost (spec §8). Null: none; a member with a setter of its own may be a handle to live state. The getters are
+        /// read again to find out; what fails then says nothing.
         /// </summary>
-        private MadeAnew? FindMadeAnew(IReadOnlyList<Slot> slots, IReadOnlyList<object> containers)
+        private int? LostBy(IReadOnlyList<Slot> slots, IReadOnlyList<object> containers)
         {
             try
             {
@@ -929,6 +908,7 @@ namespace Rql.Execution
                         continue;
                     }
                     if (changed is ValueType || changed is IVirtualMap) return null;
+                    if (!_x.Types.Info(changed.GetType()).IsStored && !(slots[at] is MemberSlot { M: { IsPlainData: true } })) return null;
                     var again = Read(slots.Take(at), containers[0]);
                     if (again == null || again is Missing || ReferenceEquals(again, changed)) return null;
                     int by = at - 1, inStruct = -1;
@@ -936,9 +916,10 @@ namespace Rql.Execution
                         if (containers[by + 1] is ValueType) inStruct = inStruct < 0 ? by : inStruct;
                         else if (!ReferenceEquals(slots[by].Get(containers[by]), containers[by + 1])) break;
                     // Boxed anew by every getter, a struct does not tell whether what it holds is new: here it is.
-                    if (by < 0) by = CopyRoot(slots.Take(at).ToList(), containers) is var root && root >= 0 ? root : inStruct;
+                    int root = CopyRoot(slots.Take(at).ToList(), containers);
+                    if (by < 0) by = root >= 0 ? root : inStruct;
                     if (by < 0) return null;
-                    if (!IsCopyOnRead(slots[by])) return new MadeAnew { By = by, Changed = at, IsStored = _x.Types.Info(changed.GetType()).IsStored };
+                    if (root < 0 || !IsCopyOnRead(slots[by])) return by;
                     at = by; // an object inside the copy goes back with it
                 }
             }
@@ -955,35 +936,6 @@ namespace Rql.Execution
             }
             return from;
         }
-
-        /// <summary>
-        /// After a write into a new object: whether that object has a value now that a new read does not see. A setter that declined or
-        /// changed the value did so for both; a list that the write put in another order has it in another item.
-        /// </summary>
-        /// <param name="written">What each segment was read from for the write.</param>
-        private bool IsLost(PlannedWrite w, MadeAnew anew, IReadOnlyList<object> written)
-        {
-            if (w.WriteOnly) return false;
-            bool Equal(object? a, object? b) => ReferenceEquals(a, b) || Same(a, b);
-            object? Kept() => Read(w.Slots.Skip(anew.Changed), written[anew.Changed]);
-            object? Now() => Read(w.Slots, w.Item);
-            try
-            {
-                object? kept = Kept(), now = Now();
-                // Values that are made anew themselves cannot be compared.
-                if (Equal(kept, now) || !Equal(kept, Kept())) return false;
-                // Neither the old value nor another one on each read: the write changed it.
-                if (!Equal(now, w.Old) && Equal(now, Now())) return false;
-                for (int i = anew.By + 1; i < w.Slots.Count; i++)
-                    if (w.Slots[i] is ListSlot && Read(w.Slots.Take(i), w.Item) is IEnumerable items)
-                        foreach (var item in items)
-                            if (Equal(Read(w.Slots.Skip(i + 1), item), kept)) return false;
-                return true;
-            }
-            catch (Exception ex) when (!(ex is OutOfMemoryException)) { return false; }
-        }
-
-        private static string NewEachTime(Segment step) => $"'{Label(new[] { step })}' returns a new object each time it is read";
 
         private static string WholeValueHint(IReadOnlyList<Segment> segs, int at) => $"set the whole value: set {Label(segs.Take(at + 1).ToList())} = …";
 

@@ -12,6 +12,9 @@ class Item {
 class Info {
   Marks = [1];
 }
+class Loose {
+  Value = 1;
+}
 class Host {
   Name = 'h';
   stored = 1;
@@ -37,6 +40,17 @@ class Host {
   get View(): Item {
     const host = this;
     return Object.create(Item.prototype, { Value: { get: () => host.stored, set: (v: number) => void (host.stored = Math.min(v, 100)), enumerable: true } }) as Item;
+  }
+  /** A handle to the first of the open jobs. */
+  get First(): Item {
+    const { done } = this;
+    const i = done.indexOf(0);
+    return Object.create(Item.prototype, { Value: { get: () => done[i], set: (v: number) => void (done[i] = v), enumerable: true } }) as Item;
+  }
+  done = [0, 0];
+  /** Of a class without a registration. */
+  get Loose(): Loose {
+    return new Loose();
   }
   get Info(): Info {
     return new Info();
@@ -76,6 +90,8 @@ const run = (set: string, dryRun: boolean) => {
         .add<Info>('Info', { type: t.of(Info), get: (h) => h.Info })
         .add<Record<string, number>>('Record', { type: t.map(t.string, t.int), get: (h) => h.Record })
         .add<Item>('Copy', { type: t.of(Item), get: (h) => h.Copy })
+        .add<Item>('First', { type: t.of(Item), get: (h) => h.First })
+        .add<Loose>('Loose', { type: 'any', get: (h) => h.Loose })
         .add<Item>('View', { type: t.of(Item), get: (h) => h.View })
         .copyOnRead('Grid'),
   });
@@ -83,12 +99,14 @@ const run = (set: string, dryRun: boolean) => {
   return { host, r: e.execute(`h | set ${set}`, {}, { allowMutation: true, dryRun }) };
 };
 
-test('a part of a new list or map is refused before any write, on a dry run too', () => {
+test('a change that nothing keeps is refused before any write, on a dry run too', () => {
   for (const [set, member, hint] of [
     ['Vertices[0].X = 5', 'Vertices', undefined],
     ['Bones[1] = null', 'Bones', 'set the whole value: set Bones = …'],
     ['NewMap["a"] = 5', 'NewMap', undefined],
+    ['Copy.Value = 5', 'Copy', undefined],
     ['Copy.Marks[0] = 5', 'Copy', undefined],
+    ['Loose.Value = 5', 'Loose', undefined],
     ['Info.Marks[0] = 5', 'Info', undefined],
     ['Record["a"] = 5', 'Record', undefined],
     ['Grid[0][1] = 5', 'Grid', 'set the whole value: set Grid = …'],
@@ -102,19 +120,17 @@ test('a part of a new list or map is refused before any write, on a dry run too'
     }
 });
 
-test('a change that a new object does not keep fails and is rolled back', () => {
-  assert.ok(run('Copy.Value = 5', true).r.ok);
-  const { host, r } = run('Name = "new", Copy.Value = 5', false);
-  assert.equal(r.diagnostics[0]?.code, 'coercion-failed');
-  assert.ok(r.diagnostics[0]!.message.includes(`'Copy' returns a new object each time it is read`), r.diagnostics[0]!.message);
-  assert.deepEqual(host, new Host());
-});
-
 test('what keeps the change is written', () => {
   const { host, r } = run('View.Value = 5, Bones[0].Value = 6, Bones[1].Marks[0] = 7, Grid[0] = [8, 9]', false);
   assert.ok(r.ok, JSON.stringify(r.diagnostics));
   assert.deepEqual([host.stored, host.items[0]!.Value, host.items[1]!.Marks[0], host.spans], [5, 6, 7, [[8, 9]]]);
   assert.ok(run('record["a"] = 5', false).r.ok);
+});
+
+test('a handle that the write moves on is written', () => {
+  const { host, r } = run('First.Value = 1', false);
+  assert.ok(r.ok, JSON.stringify(r.diagnostics));
+  assert.deepEqual(host.done, [1, 0]);
 });
 
 test('a value that a setter declines is no loss', () => {

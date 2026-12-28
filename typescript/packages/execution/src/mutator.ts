@@ -50,24 +50,10 @@ interface PlannedWrite {
   containers: readonly object[];
   /** What each segment names: a member, a key, an index. */
   steps: readonly string[];
-  /** What is written into is made anew on each read; undefined: it is not. */
-  anew: MadeAnew | undefined;
   /** Refused when it was to be written: there is nothing to put back. */
   refused: boolean;
   /** The member is write-only: there is no old value (spec §8). */
   writeOnly: boolean;
-}
-
-interface MadeAnew {
-  /** The step whose getter makes another value on each read. */
-  readonly by: number;
-  /** Which of the containers is changed in place. */
-  readonly changed: number;
-  /**
-   * A new array or map keeps its items itself: the change is lost. Another object may be a handle to what is changed (a view, a
-   * wrapper): only the write tells (`isLost`).
-   */
-  readonly stored: boolean;
 }
 
 abstract class Slot {
@@ -446,7 +432,6 @@ export function mutationLimitHint(op: string, limit: number, matched: number | u
     : `pass ${argument} = ${ceiling} (the host ceiling) and ${batches(ceiling)}; or ${narrow}`;
 }
 
-const newEachTime = (step: Segment): string => `'${segmentsLabel([step])}' returns a new object each time it is read`;
 const wholeValueHint = (segs: readonly Segment[], at: number): string => `set the whole value: set ${segmentsLabel(segs.slice(0, at + 1))} = …`;
 
 const read = (slots: readonly Slot[], from: unknown): unknown => {
@@ -463,6 +448,9 @@ const isStored = (v: object): boolean => {
   if (proto === Array.prototype || proto === Map.prototype) return true;
   return (proto === Object.prototype || proto === null) && Object.values(Object.getOwnPropertyDescriptors(own)).every((p) => 'value' in p);
 };
+
+/** The member is a property of the object without accessors. */
+const keepsItself = (slot: Slot, v: object): boolean => slot instanceof MemberSlot && slot.m.plain && 'value' in (Object.getOwnPropertyDescriptor(v, slot.m.name) ?? {});
 
 /** The columns of a call's rows: its receipt, and the items read stages after it see (spec §8). */
 export const CALL_COLUMNS: readonly string[] = ['$ref', 'method', 'result'];
@@ -724,16 +712,16 @@ export class Mutator {
         // A wrapper reads null where there is no value (spec §13 "Members"): null could not be put back.
         if ((old === null || old === undefined) && slot instanceof MemberSlot && slot.m.isNeverNull)
           throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: the member has no value now, which a failed change could not restore`);
-        const anew = this.findMadeAnew(resolved.slots, resolved.containers);
-        if (anew?.stored) {
+        const by = this.lostBy(resolved.slots, resolved.containers);
+        if (by !== undefined) {
           throw new RqlError(
             'readonly-member',
-            `'${lbl}' on ${itemRef} is not writable: ${newEachTime(segments[anew.by]!)}, so the change would be lost`,
+            `'${lbl}' on ${itemRef} is not writable: '${segmentsLabel([segments[by]!])}' returns a new object each time it is read, so the change would be lost`,
             undefined,
-            resolved.slots[anew.by]!.writable(x) ? wholeValueHint(segments, anew.by) : undefined,
+            resolved.slots[by]!.writable(x) ? wholeValueHint(segments, by) : undefined,
           );
         }
-        writes.push({ anew, item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, asked: nv, slots: resolved.slots, containers: resolved.containers, steps: resolved.steps, refused: false, writeOnly: !slot.canRead });
+        writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, asked: nv, slots: resolved.slots, containers: resolved.containers, steps: resolved.steps, refused: false, writeOnly: !slot.canRead });
       }
     }
 
@@ -773,11 +761,7 @@ export class Mutator {
     if (!x.options.dryRun) {
       let applied = 0;
       try {
-        for (; applied < order.length; applied++) {
-          const w = order[applied]!;
-          const written = this.assign(w.item, w.segments, w.new, w);
-          if (w.anew !== undefined && this.isLost(w, w.anew, written)) throw new Error(`${newEachTime(w.segments[w.anew.by]!)}, and the change of the one that was read is lost`);
-        }
+        for (; applied < order.length; applied++) this.assign(order[applied]!.item, order[applied]!.segments, order[applied]!.new, order[applied]);
       } catch (e) {
         const failed = order[applied]!;
         // Restore the failing write too: an adapter setter may change state before it throws.
@@ -935,8 +919,8 @@ export class Mutator {
     throw new Error('empty set target');
   }
 
-  /** Navigate fresh, write, then write back value-like (struct) containers up the chain. Returns what each segment was read from. */
-  private assign(root: object, segs: readonly Segment[], value: unknown, planned?: PlannedWrite): readonly object[] {
+  /** Navigate fresh, write, then write back value-like (struct) containers up the chain. */
+  private assign(root: object, segs: readonly Segment[], value: unknown, planned?: PlannedWrite): void {
     const lbl = segmentsLabel(segs);
     const containers: object[] = [root];
     const slots: Slot[] = [];
@@ -960,7 +944,6 @@ export class Mutator {
       // Writability was checked in resolve().
       slots[j - 1]!.set(containers[j - 1]!, containers[j]);
     }
-    return containers;
   }
 
   /**
@@ -1002,51 +985,25 @@ export class Mutator {
   }
 
   /**
-   * Whether what is written into is made anew on each read and not assigned back (spec §8); undefined: no. The getters are read
-   * again to find out; what fails then says nothing.
+   * The step whose getter makes what is written into anew on each read, when that keeps the value itself and is not assigned back:
+   * the change would be lost (spec §8). Undefined: none; a member with a setter of its own may be a handle to live state. The getters
+   * are read again to find out; what fails then says nothing.
    */
-  private findMadeAnew(slots: readonly Slot[], containers: readonly object[]): MadeAnew | undefined {
+  private lostBy(slots: readonly Slot[], containers: readonly object[]): number | undefined {
     try {
       let at = containers.length - 1;
       while (at > 0 && this.needsWriteBack(slots[at - 1]!, containers[at]!)) at--; // assigned back: into an object that has to stay as well
       const changed = containers[at]!;
       if (at === 0 || changed instanceof VirtualMap || this.x.types.infoOf(changed).kind === 'struct') return undefined;
+      if (!isStored(changed) && !keepsItself(slots[at]!, changed)) return undefined;
       const again = read(slots.slice(0, at), containers[0]);
       if (typeof again !== 'object' || again === null || again === MISSING || again === changed) return undefined;
       let by = at - 1;
       while (by >= 0 && slots[by]!.get(containers[by]!) === containers[by + 1]) by--;
       // Of a copy-on-read value only itself is assigned back, not what an object or a list inside it holds.
-      return by < 0 ? undefined : { by, changed: at, stored: isStored(changed) };
+      return by < 0 ? undefined : by;
     } catch {
       return undefined; // said when it is written
-    }
-  }
-
-  /**
-   * After a write into a new object: whether that object has a value now that a new read does not see. A setter that declined or
-   * changed the value did so for both; a list that the write put in another order has it in another item.
-   * `written`: what each segment was read from for the write.
-   */
-  private isLost(w: PlannedWrite, anew: MadeAnew, written: readonly object[]): boolean {
-    if (w.writeOnly) return false;
-    const same = (a: unknown, b: unknown): boolean => a === b || equal(this.x, a, b) === true;
-    const kept = (): unknown => read(w.slots.slice(anew.changed), written[anew.changed]);
-    const now = (): unknown => read(w.slots, w.item);
-    try {
-      const has = kept();
-      const sees = now();
-      // Values that are made anew themselves cannot be compared.
-      if (same(has, sees) || !same(has, kept())) return false;
-      // Neither the old value nor another one on each read: the write changed it.
-      if (!same(sees, w.old) && same(sees, now())) return false;
-      for (let i = anew.by + 1; i < w.slots.length; i++) {
-        if (!(w.slots[i] instanceof ListSlot)) continue;
-        const items = read(w.slots.slice(0, i), w.item);
-        if (Array.isArray(items) && items.some((item) => same(read(w.slots.slice(i + 1), item), has))) return false;
-      }
-      return true;
-    } catch {
-      return false;
     }
   }
 

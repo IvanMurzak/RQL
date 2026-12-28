@@ -51,6 +51,24 @@ namespace Rql.Tests
             public int[] Triangles { get => Raw.ToArray(); set => Raw = value; }
         }
 
+        /// <summary>A view of one of the host's tasks.</summary>
+        public sealed class Job
+        {
+            private readonly Host _h;
+            private readonly int _i;
+            public Job(Host h, int i) { _h = h; _i = i; }
+            public bool Done { get => _h.Done[_i]; set => _h.Done[_i] = value; }
+        }
+
+        /// <summary>The list stays, its indexer makes the items.</summary>
+        public sealed class MarkList : System.Collections.ArrayList
+        {
+            private readonly Host _h;
+            public MarkList(Host h) { _h = h; }
+            public override int Count => _h.Times.Length;
+            public override object? this[int i] { get => new Mark(_h, _h.Times[i]); set { } }
+        }
+
         public sealed class View
         {
             private readonly Host _h;
@@ -83,9 +101,15 @@ namespace Rql.Tests
             public Node[] Copies => new[] { new Node() };
             public View View => new View(this);
             public Event[] Events => new[] { new Event(this, 0), new Event(this, 1) };
+            private MarkList? _live;
+            public MarkList LiveMarks => _live ??= new MarkList(this);
             public Mark[] TimeMarks => Times.Select(t => new Mark(this, t)).ToArray();
+            public bool[] Done = { false, false };
+            public Job First => new Job(this, System.Array.IndexOf(Done, false));
+            public Job[] Open => Enumerable.Range(0, 2).Where(i => !Done[i]).Select(i => new Job(this, i)).ToArray();
+            public Node[] Layers => new[] { new Node { Value = 0 }, new Node { Value = 1 } };
+            public Asset[] ClonedAssets { get => Assets.Select(a => new Asset { Value = a.Value }).ToArray(); set => Assets = value; }
             public Info Info => new Info { Marks = new[] { 1 }, Node = new Node() };
-            public SortedDictionary<string, int> Sorted => new SortedDictionary<string, int> { ["a"] = 1 };
             public Asset NewAsset => new Asset();
             public Curve NewCurve => new Curve();
             public Curve OwnCurve { get; } = new Curve();
@@ -95,7 +119,7 @@ namespace Rql.Tests
 
         private sealed class HostAdapter : RqlTypeAdapter<Host>
         {
-            protected override void Members(MemberTable<Host> m) => m.CopyOnRead("SharedAssets");
+            protected override void Members(MemberTable<Host> m) => m.CopyOnRead("SharedAssets").CopyOnRead("ClonedAssets");
         }
 
         private sealed class CurveAdapter : RqlTypeAdapter<Curve>
@@ -129,7 +153,16 @@ namespace Rql.Tests
         [InlineData("SharedAssets[0].Triangles[0] = 5", "Triangles", "set the whole value: set SharedAssets[0].Triangles = …")]
         [InlineData("Copy.Marks[0] = 5", "Copy", null)]
         [InlineData("Info.Marks[0] = 5", "Info", null)]
-        public void APartOfANewCollectionIsRefusedBeforeAnyWrite(string set, string member, string? hint)
+        [InlineData("Copy.Value = 5", "Copy", null)]
+        [InlineData("Copies[0].Value = 5", "Copies", null)]
+        [InlineData("Layers[0].Value = 1", "Layers", null)]
+        [InlineData("Info.Node.Value = 5", "Info", null)]
+        [InlineData("Copy.Child = null", "Copy", null)]
+        [InlineData("Copy.Ratio = 5", "Copy", null)]
+        [InlineData("NewAsset.Value = 5", "NewAsset", null)]
+        [InlineData("NewAsset.Point.X = 5", "NewAsset", null)]
+        [InlineData("ClonedAssets[0].Value = 5", "ClonedAssets", "set the whole value: set ClonedAssets = …")]
+        public void AChangeThatNothingKeepsIsRefusedBeforeAnyWrite(string set, string member, string? hint)
         {
             foreach (var dryRun in new[] { true, false })
             {
@@ -142,47 +175,37 @@ namespace Rql.Tests
             }
         }
 
-        /// <summary>A new object may be a copy or a handle, so the write is made: a copy does not keep it.</summary>
-        [Theory]
-        [InlineData("Copy.Value = 5", "Copy")]
-        [InlineData("Copies[0].Value = 5", "Copies")]
-        [InlineData("NewCurve.Keys[0] = 5", "NewCurve")]
-        [InlineData("Info.Node.Value = 5", "Info")]
-        [InlineData("Copy.Child = null", "Copy")]
-        [InlineData("Copy.Ratio = 5", "Copy")]
-        [InlineData("Sorted[\"b\"] = 5", "Sorted")]
-        [InlineData("NewAsset.Value = 5", "NewAsset")]
-        public void AChangeThatANewObjectDoesNotKeepFailsAndIsRolledBack(string set, string member)
-        {
-            Assert.True(Run(set, dryRun: true).result.Ok);
-            var (host, r, _) = Run("Name = \"new\", " + set, dryRun: false);
-            Assert.False(r.Ok, r.ToJson(includeStats: false));
-            Assert.Equal("coercion-failed", r.Diagnostics[0].Code);
-            Assert.Contains($"'{member}' returns a new object each time it is read", r.Diagnostics[0].Message);
-            Assert.Contains("1 earlier write(s) were rolled back", r.Diagnostics[0].Message);
-            Assert.Equal("h", host.Name);
-        }
-
         [Fact]
         public void WhatKeepsTheChangeIsWritten()
         {
-            var (host, r, _) = Run("View.Value = 5, Bones[0].Value = 6, Bones[1].Marks[0] = 7, OwnCurve.Keys[1] = 8, Copy.Value = 1", dryRun: false);
+            var (host, r, _) = Run("View.Value = 5, Bones[0].Value = 6, Bones[1].Marks[0] = 7, OwnCurve.Keys[1] = 8", dryRun: false);
             Assert.True(r.Ok, r.ToJson(includeStats: false));
             Assert.Equal((5, 6, 7, 8), (host.Stored, host.Nodes[0].Value, host.Nodes[1].Marks[0], host.OwnCurve.Raw[1]));
-            Assert.Equal(1, r.Unchanged); // Copy.Value was 1
         }
 
-        /// <summary>A setter may decline a value, and a list may put its items in another order: nothing is lost.</summary>
+        /// <summary>A member with a setter of its own may be a handle: what the host makes of the value is its own matter.</summary>
         [Theory]
         [InlineData("View.Value = 500")]
         [InlineData("Events[0].Time = 5")]
         [InlineData("TimeMarks[0].Time = 5")]
-        public void WhatTheHostMakesOfAValueIsNoLoss(string set)
+        [InlineData("LiveMarks[0].Time = 5")]
+        public void AHandleIsWrittenWhateverTheHostMakesOfIt(string set)
         {
             var (host, r, _) = Run(set, dryRun: false);
             Assert.True(r.Ok, r.ToJson(includeStats: false));
             Assert.Single(r.Rows!);
             Assert.Equal(set.Contains("Time") ? new[] { 1, 5 } : new[] { 1, 1 }, host.Times);
+        }
+
+        /// <summary>The getter picks its object by the state that is written.</summary>
+        [Theory]
+        [InlineData("First.Done = true")]
+        [InlineData("Open[0].Done = true")]
+        public void AHandleThatTheWriteMovesOnIsWritten(string set)
+        {
+            var (host, r, _) = Run(set, dryRun: false);
+            Assert.True(r.Ok, r.ToJson(includeStats: false));
+            Assert.Equal(new[] { true, false }, host.Done);
         }
 
         [Fact]
