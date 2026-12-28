@@ -308,6 +308,8 @@ namespace Rql.Execution
         /// chose the identity member): results show them as references (spec §6). An identity member found by name or attribute says neither.
         /// </summary>
         internal bool HasHostIdentity { get; set; }
+        /// <summary>An identity or liveness adapter: an engine object unless its literal kind says otherwise (spec §13).</summary>
+        internal bool IsHostIdentified => IdentityAdapters.Length > 0 || LivenessAdapters.Length > 0;
         public MemberAccessor? DisplayMember { get; internal set; }
         public IReadOnlyCollection<string> TypeNames { get; internal set; } = Array.Empty<string>();
         public Type? ElementType { get; internal set; }
@@ -841,7 +843,7 @@ namespace Rql.Execution
             var writes = JsonConversion.OfValues(t, own);
             info.Discriminators = Discriminators.Of(t);
             // Engine objects are never JSON; other adapters answer before the converter, one capability at a time.
-            if ((own == null && writes == null) || info.IdentityAdapters.Length > 0 || info.LivenessAdapters.Length > 0) return;
+            if ((own == null && writes == null) || info.IsHostIdentified) return;
             info.WriteConversion = writes;
             if (own == null || info.FactoryAdapters.Length > 0) return;
             foreach (var a in info.LiteralAdapters)
@@ -1033,7 +1035,7 @@ namespace Rql.Execution
                 info.WritesThrough = table.IsWritesThrough;
                 info.HiddenNames = table.Removed;
                 if (table.IdentityName != null) identityName = table.IdentityName;
-                info.HasHostIdentity = identityName != null || info.IdentityAdapters.Length > 0 || info.LivenessAdapters.Length > 0;
+                info.HasHostIdentity = identityName != null || info.IsHostIdentified;
                 if (table.DisplayName != null) displayName = table.DisplayName;
             }
 
