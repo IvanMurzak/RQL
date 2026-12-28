@@ -666,8 +666,15 @@ namespace Rql.Execution
         private sealed class PlannedCopies
         {
             private readonly Mutator _m;
-            // By the object that holds the member, then by the steps from there. A null copy: a change that could not be made on it.
-            private readonly Dictionary<object, List<(object[] steps, object? copy)>> _copies = new Dictionary<object, List<(object[], object?)>>(RefEq.Instance);
+            private readonly Dictionary<object, List<Planned>> _copies = new Dictionary<object, List<Planned>>(RefEq.Instance);
+
+            private sealed class Planned
+            {
+                /// <summary>From the object that holds the member.</summary>
+                public object[] Steps = null!;
+                /// <summary>Null: a change could not be made on it.</summary>
+                public object? Copy;
+            }
 
             public PlannedCopies(Mutator m) { _m = m; }
 
@@ -683,21 +690,16 @@ namespace Rql.Execution
                 int holder = top;
                 while (holder > 0 && !_m._x.Types.Info(containers[holder].GetType()).IsObject) holder--;
                 var key = steps.Skip(holder).Take(top - holder + 1).ToArray();
-                if (!_copies.TryGetValue(containers[holder], out var known)) _copies[containers[holder]] = known = new List<(object[], object?)>();
-                int at = known.FindIndex(k => k.steps.SequenceEqual(key));
-                if (at < 0)
-                {
-                    at = known.Count;
-                    known.Add((key, null));
-                    if (top < last) known[at] = (key, Read(slots[top], containers[top]));
-                }
+                if (!_copies.TryGetValue(containers[holder], out var known)) _copies[containers[holder]] = known = new List<Planned>();
+                var planned = known.Find(k => k.Steps.SequenceEqual(key));
+                if (planned == null) known.Add(planned = new Planned { Steps = key, Copy = top < last ? Read(slots[top], containers[top]) : null });
                 if (top == last)
                 {
-                    known[at] = (key, Copy(value));
+                    planned.Copy = Copy(value);
                     return null;
                 }
-                var copy = known[at].copy;
-                known[at] = (key, null);
+                var copy = planned.Copy;
+                planned.Copy = null; // until the change is made on it
                 if (copy == null) return null;
 
                 // values[i] is what slots[i] is read from.
@@ -715,7 +717,7 @@ namespace Rql.Execution
                     if (slots[i].Validate(values[i], values[i + 1]) is string rejected) return rejected;
                     if (!Try(() => slots[i].Set(values[i], values[i + 1]))) return null;
                 }
-                known[at] = (key, copy);
+                planned.Copy = copy;
                 return slots[top].Validate(containers[top], copy);
             }
 
