@@ -194,6 +194,9 @@ struct Slot {
         return {};
     }
 
+    /// Whether validate() may refuse a value.
+    bool validates(const Value& c) const { return kind == Member ? static_cast<bool>(member->validate) : kind == MapKey && c.map().fixed_keys(); }
+
     void set(const Value& c, const Value& v) const {
         switch (kind) {
             case Member: member->setter(c.ptr(), v); break;
@@ -407,7 +410,7 @@ std::string step_of(const Slot& slot, const Value& container) {
     }
 }
 
-Slot resolve(Exec& x, const Value& root, const std::vector<Segment>& segs, std::vector<Value>& containers, std::vector<std::string>& steps, Value& owner) {
+std::vector<Slot> resolve(Exec& x, const Value& root, const std::vector<Segment>& segs, std::vector<Value>& containers, std::vector<std::string>& steps, Value& owner) {
     std::string label = raw_label(segs);
     Value cur = root;
     std::vector<std::pair<Slot, Value>> chain;
@@ -427,7 +430,10 @@ Slot resolve(Exec& x, const Value& root, const std::vector<Segment>& segs, std::
                     owner = chain[j].second;
                     break;
                 }
-            return slot;
+            std::vector<Slot> slots;
+            for (auto& c : chain) slots.push_back(c.first);
+            slots.push_back(slot);
+            return slots;
         }
         // A destroyed intermediate object reads as null: the path cannot be written (nothing changes).
         if (!slot.can_read())
@@ -459,6 +465,8 @@ struct PlannedWrite {
     std::vector<std::string> steps;  // what each segment names: a member, a key, an index
     Value put_back;                  // what a failed change puts back
     bool refused = false;     // when it was to be written: there is nothing to put back
+    Value asked;              // the value as the query computed it, for messages
+    std::vector<Slot> slots;
 };
 
 /// Another object than the one that was checked (an earlier write changed what a getter returns): checked as that one was, and
@@ -500,6 +508,10 @@ void assign(Exec& x, const Value& root, const std::vector<Segment>& segs, const 
     slots.back().set(containers.back(), value);
     for (size_t j = containers.size() - 1; j >= 1; --j) {
         if (!needs_write_back(x, slots[j - 1], containers[j])) break;
+        if (planned) {  // planning does not see every change of a copy (PlannedCopies)
+            const std::string rejected = slots[j - 1].validate(containers[j - 1], containers[j]);
+            if (!rejected.empty()) throw RqlException("invalid-value", rejected);
+        }
         slots[j - 1].set(containers[j - 1], containers[j]);
     }
 }
@@ -1118,6 +1130,123 @@ std::string value_text(const Value& v) {
     return describe_value(v);
 }
 
+/// A write into a copy (value type or copy-on-read member) assigns the changed copy to the member it was read from, and that
+/// member's validation has to see it before anything is written (spec §13). So the writes of a `set` are made on copies first, in
+/// their order: each is checked with the ones before it, as when it is made. What cannot be tried without running host code that
+/// may change more than the copy is left to assign(), which asks the members again.
+class PlannedCopies {
+public:
+    explicit PlannedCopies(Exec& x) : x_(x) {}
+
+    void check(const std::vector<const PlannedWrite*>& writes) {
+        for (const PlannedWrite* w : writes) {
+            const size_t last = w->slots.size() - 1, top = written_back_from(*w, last);
+            for (size_t i = top; i < last; ++i)
+                if (w->slots[i].validates(w->containers[i])) {
+                    find(*w, top, true);
+                    break;
+                }
+        }
+        if (copies_.empty()) return;
+        for (const PlannedWrite* w : writes) {
+            const std::string rejected = refusal(*w);
+            if (!rejected.empty())
+                throw RqlException("invalid-value", "invalid value " + value_text(w->asked) + " for '" + w->label + "' on " + w->ref + ": " + rejected);
+        }
+    }
+
+private:
+    /// The copy of one member, whose validation or that of a member inside it is asked.
+    struct Planned {
+        const TypeDescriptor* holder;    // an object and its first member have one address
+        std::vector<std::string> steps;  // from the object that holds the member
+        Value copy;
+        bool unknown = false;  // a change was not made on the copy, so it says nothing any more
+    };
+
+    /// Why a member on the way refuses its changed copy; empty: accepted, or only the write itself can tell.
+    std::string refusal(const PlannedWrite& w) {
+        const std::vector<Slot>& slots = w.slots;
+        const size_t last = slots.size() - 1, top = written_back_from(w, last);
+        // Changed in place, inside a copy further out.
+        for (size_t i = top; i-- > 0;) {
+            if (!needs_write_back(x_, slots[i], w.containers[i + 1])) continue;
+            i = written_back_from(w, i);
+            if (Planned* outer = find(w, i)) outer->unknown = true;
+        }
+        Planned* planned = find(w, top);
+        if (!planned) return {};
+        if (top == last) {
+            // A part of a struct can be set after the struct.
+            planned->copy = copy_of(nullptr, w.new_value);
+            planned->unknown = planned->copy.is_missing();
+            return {};
+        }
+        if (planned->unknown) return {};
+        planned->unknown = true;  // until the change is made
+        std::vector<Value> values(last + 1);  // values[i] is what slots[i] is read from
+        if (planned->copy.is_missing()) planned->copy = read(slots[top], w.containers[top]);
+        values[top + 1] = planned->copy;
+        for (size_t i = top + 1; i < last && !values[i].is_missing(); ++i) values[i + 1] = read(slots[i], values[i]);
+        if (values[last].is_missing()) return {};
+        for (size_t i = last; i > top; --i) {
+            if (slots[i].kind == Slot::Member && !slots[i].member->plain_data) return {};
+            const Value& value = i == last ? w.new_value : values[i + 1];
+            if (i < last) {
+                std::string rejected = slots[i].validate(values[i], value);
+                if (!rejected.empty()) return rejected;
+            }
+            if (capture_failure([&] { slots[i].set(values[i], value); })) return {};
+        }
+        planned->unknown = false;
+        return slots[top].validate(w.containers[top], values[top + 1]);
+    }
+
+    /// The outermost slot that a change of what slots[at] names is written back through.
+    size_t written_back_from(const PlannedWrite& w, size_t at) const {
+        while (at > 0 && needs_write_back(x_, w.slots[at - 1], w.containers[at])) --at;
+        return at;
+    }
+
+    Planned* find(const PlannedWrite& w, size_t at, bool add = false) {
+        // What a copy holds is another object each time it is read; lists, maps and structs have no identity here.
+        size_t holder = at;
+        for (size_t i = at; i-- > 0;)
+            if (w.slots[i].kind == Slot::Member && w.slots[i].member->copy_on_read) holder = i;
+        while (holder > 0 && !w.containers[holder].is_object()) --holder;
+        const Value& held = w.containers[holder];
+        const void* id = held.is_map() ? static_cast<const void*>(&held.map()) : held.is_list() ? static_cast<const void*>(&held.list()) : held.ptr();
+        const TypeDescriptor* type = held.is_object() || held.is_struct() ? held.type() : nullptr;
+        const std::vector<std::string> steps(w.steps.begin() + static_cast<std::ptrdiff_t>(holder), w.steps.begin() + static_cast<std::ptrdiff_t>(at) + 1);
+        const auto known = copies_.find(id);
+        if (known != copies_.end())
+            for (Planned& p : known->second)
+                if (p.holder == type && p.steps == steps) return &p;
+        if (!add) return nullptr;
+        std::vector<Planned>& all = copies_[id];
+        all.push_back({type, steps, Value(), false});
+        return &all.back();
+    }
+
+    /// Read again: hosts are shown the values the write was planned with. A getter that fails now fails the write too, or never.
+    Value read(const Slot& slot, const Value& container) {
+        Value out;
+        capture_failure([&] { out = copy_of(&slot, slot.get(container)); });
+        return out;
+    }
+
+    /// A copy that can be changed; missing: of an object, a handle or a host's map it is not known what else holds it.
+    Value copy_of(const Slot* slot, const Value& v) {
+        if (slot && slot->kind == Slot::Member && slot->member->copy_on_read && (v.is_list() || (v.is_map() && !v.map().fixed_keys()))) return owned_copy(v, true);
+        if (!v.is_struct() || !v.type()->copy) return Value::missing();
+        const TypeView tv = x_.view(v.type());
+        return tv.writes_through() ? Value::missing() : Value::structure(v.type(), v.type()->copy(v.ptr()));
+    }
+
+    Exec& x_;
+    std::unordered_map<const void*, std::vector<Planned>> copies_;
+};
+
 }  // namespace
 
 /// "only A, B have X: filter first, e.g. ... | where $ is A | stage" (spec §10 mixed streams).
@@ -1197,7 +1326,8 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
             std::vector<Value> containers;
             std::vector<std::string> steps;
             Value owner;
-            Slot slot = resolve(x, root, segs, containers, steps, owner);
+            const std::vector<Slot> slots = resolve(x, root, segs, containers, steps, owner);
+            const Slot& slot = slots.back();
             const Value container = containers.back();
             if (holder_owns && owner.is_map()) owner = origin->holder;
             check_writable(x, slot, label, root, "");
@@ -1225,7 +1355,7 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
                                                         ": the member has no value now, which a failed change could not restore");
             Value put_back = old;
             writes.push_back({root, &segs, label, std::move(old), *coerced, owner, item,
-                              origin ? x.ref_of(owner) : item_ref, owned, *coerced, !slot.can_read(), std::move(containers), std::move(steps), std::move(put_back)});
+                              origin ? x.ref_of(owner) : item_ref, owned, *coerced, !slot.can_read(), std::move(containers), std::move(steps), std::move(put_back), false, nv, slots});
         }
     }
 
@@ -1250,6 +1380,13 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
             }
         }
 
+    // Write-only members last: they cannot be restored, so everything that can fail before them does (spec §8).
+    std::vector<PlannedWrite*> order;
+    for (bool write_only : {false, true})
+        for (auto& w : writes)
+            if (w.write_only == write_only) order.push_back(&w);
+    PlannedCopies(x).check({order.begin(), order.end()});
+
     auto to_records = [&] {
         std::vector<MutationRecord> out;
         for (auto& w : writes) out.push_back({w.target, w.owner, w.label, w.old_value, w.new_value, nullptr, {}, !w.write_only});
@@ -1261,11 +1398,6 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
     if (!has_hooks(x)) records.clear();
     before_write(x, records);
     if (!x.options.dry_run) {
-        // Write-only members last: they cannot be restored, so everything that can fail before them does (spec §8).
-        std::vector<PlannedWrite*> order;
-        for (bool write_only : {false, true})
-            for (auto& w : writes)
-                if (w.write_only == write_only) order.push_back(&w);
         size_t applied = 0;
         auto restore = [&](PlannedWrite& w) { return !capture_failure([&] { assign(x, w.item, *w.segments, w.put_back); }); };
         std::optional<std::string> failure = capture_failure([&] {

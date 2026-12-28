@@ -5,6 +5,7 @@ using System.Globalization;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 
 namespace Rql.Execution
 {
@@ -148,6 +149,9 @@ namespace Rql.Execution
             public object? New;
             /// <summary>The coerced value the query asked for (New becomes the read-back after the write).</summary>
             public object? Planned;
+            /// <summary>The value as the query computed it, for messages.</summary>
+            public object? Asked;
+            public IReadOnlyList<Slot> Slots = null!;
             public object Owner = null!;
             public IReadOnlyList<object> Owners = null!;
             /// <summary>What the segments are parts of, as it was checked.</summary>
@@ -248,7 +252,8 @@ namespace Rql.Execution
                         throw new RqlException("coercion-failed", $"value for '{label}' on {itemRef} is missing");
                     if (nv is RqlError err)
                         throw new RqlException(err.Code == "stale-ref" ? "stale-ref" : "coercion-failed", $"value for '{label}' on {itemRef} failed: {err.Detail ?? err.Code}");
-                    var slot = Resolve(root, segments, out var containers, out var steps, out var owner, out var owners, out var bound);
+                    var slots = Resolve(root, segments, out var containers, out var steps, out var owner, out var owners, out var bound);
+                    var slot = slots[slots.Count - 1];
                     var container = containers[containers.Count - 1];
                     if (holder != null)
                     {
@@ -267,21 +272,22 @@ namespace Rql.Execution
                         throw new RqlException("invalid-value", $"invalid value {ValueText(nv)} for '{label}' on {itemRef}: the member has no value now, which a failed change could not restore");
                     writes.Add(new PlannedWrite
                     {
-                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = bound, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced,
+                        Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = bound, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced, Asked = nv, Slots = slots,
                         Owner = owner, Owners = owners, Containers = containers, Steps = steps, Type = slot.Type,
                     });
                 }
             }
 
             CheckOrder(writes);
+            // Write-only members last: they cannot be restored, so everything that can fail before them does (spec §8).
+            var order = writes.Any(w => w.WriteOnly) ? writes.OrderBy(w => w.WriteOnly).ToList() : writes;
+            new PlannedCopies(this).Check(order);
             IReadOnlyList<MutationRecord>? planned = null;
             ValidateBatch("set", () => planned ??= Records(writes));
             var records = HooksOn ? planned ?? Records(writes) : Array.Empty<MutationRecord>();
             RunHook(_x.Engine.Mutations.BeforeWrite, records, veto: true);
             if (!_x.Options.DryRun)
             {
-                // Write-only members last: they cannot be restored, so everything that can fail before them does (spec §8).
-                var order = writes.Any(w => w.WriteOnly) ? writes.OrderBy(w => w.WriteOnly).ToList() : writes;
                 int applied = 0;
                 try
                 {
@@ -422,6 +428,8 @@ namespace Rql.Execution
             public virtual bool CanRead => true;
             /// <summary>Adapter validation of a coerced value before any write: rejection reason or null.</summary>
             public virtual string? Validate(object container, object? value) => null;
+            /// <summary>Whether <see cref="Validate"/> may refuse a value.</summary>
+            public virtual bool Validates(object container) => false;
             /// <summary><see cref="Get"/> with a destroyed object as it is stored.</summary>
             public virtual object? GetStored(object container) => Get(container);
             /// <summary>The member's own converter, which reads what it wrote into a result.</summary>
@@ -444,6 +452,7 @@ namespace Rql.Execution
             public override bool CanRead => M.CanRead;
             public override void Set(object container, object? value) => M.SetValue(container, value);
             public override string? Validate(object container, object? value) => M.Validate?.Invoke(container, value);
+            public override bool Validates(object container) => M.Validate != null;
             private bool _policyDenied;
             public override bool Writable(Exec x)
             {
@@ -482,6 +491,7 @@ namespace Rql.Execution
             public object Key => _key;
             public override Type Type => _value;
             public override object? Get(object container) => ((IDictionary)container).Contains(_key) ? ((IDictionary)container)[_key] : Missing.Value;
+            public override bool Validates(object container) => container is IVirtualMap;
             // Virtual maps only take writes to existing entries: a new key could not be removed again on rollback.
             public override string? Validate(object container, object? value) =>
                 container is IVirtualMap vm && _key is string k
@@ -555,7 +565,7 @@ namespace Rql.Execution
             return new MemberSlot(container.GetType(), m);
         }
 
-        private Slot Resolve(object root, IReadOnlyList<Segment> segs, out IReadOnlyList<object> containers, out IReadOnlyList<object> steps, out object owner, out IReadOnlyList<object> owners, out IReadOnlyList<Segment> bound)
+        private IReadOnlyList<Slot> Resolve(object root, IReadOnlyList<Segment> segs, out IReadOnlyList<object> containers, out IReadOnlyList<object> steps, out object owner, out IReadOnlyList<object> owners, out IReadOnlyList<Segment> bound)
         {
             string label = Label(segs);
             object cur = root;
@@ -586,7 +596,7 @@ namespace Rql.Execution
                     var through = containers;
                     steps = path.Select((p, k) => p switch { MapSlot m => m.Key, ListSlot at => at.Index(through[k]), _ => (object)((MemberSlot)p).M }).ToArray();
                     bound = segs.Select((s, k) => path[k] switch { MapSlot m => Segment.ForKey(m.Key), ListSlot at => Segment.At(at.Index(through[k])), _ => s }).ToList();
-                    return slot;
+                    return path;
                 }
                 if (!slot.CanRead)
                     throw new RqlException("writeonly-member", $"cannot set '{label}' on {_x.Engine.RefOf(root)}: '{segs[i]}' is write-only, so its value cannot be changed in part", null,
@@ -642,10 +652,133 @@ namespace Rql.Execution
             int copyRoot = CopyRoot(slots.Take(slots.Count - 1).ToList());
             for (int j = containers.Count - 1; j >= 1; j--)
             {
-                if (NeedsWriteBack(slots[j - 1], containers[j])) slots[j - 1].Set(containers[j - 1], containers[j]);
+                if (NeedsWriteBack(slots[j - 1], containers[j]))
+                {
+                    // Planning does not see every change of a copy (PlannedCopies).
+                    if (planned != null && slots[j - 1].Validate(containers[j - 1], containers[j]) is string rejected) throw new RqlException("invalid-value", rejected);
+                    slots[j - 1].Set(containers[j - 1], containers[j]);
+                }
                 else if (copyRoot >= 0 && j - 1 > copyRoot) continue; // an object inside the copy: changed in place, keep going up
                 else break;
             }
+        }
+
+        /// <summary>
+        /// A write into a copy (value type or copy-on-read member) assigns the changed copy to the member it was read from, and that
+        /// member's validation has to see it before anything is written (spec §13). So the writes of a <c>set</c> are made on copies
+        /// first, in their order: each is checked with the ones before it, as when it is made. What cannot be tried without running
+        /// host code that may change more than the copy is left to <see cref="Assign"/>, which asks the members again.
+        /// </summary>
+        private sealed class PlannedCopies
+        {
+            private readonly Mutator _m;
+            private readonly Dictionary<object, List<Planned>> _copies = new Dictionary<object, List<Planned>>(RefEq.Instance);
+
+            /// <summary>The copy of one member, whose validation or that of a member inside it is asked.</summary>
+            private sealed class Planned
+            {
+                /// <summary>From the object, list or map that holds the member.</summary>
+                public object[] Steps = null!;
+                public object? Copy;
+                /// <summary>A change was not made on the copy, so it says nothing any more.</summary>
+                public bool Unknown;
+            }
+
+            public PlannedCopies(Mutator m) { _m = m; }
+
+            public void Check(IReadOnlyList<PlannedWrite> writes)
+            {
+                foreach (var w in writes)
+                {
+                    int last = w.Slots.Count - 1, top = WrittenBackFrom(w, last);
+                    if (Enumerable.Range(top, last - top).Any(i => w.Slots[i].Validates(w.Containers[i]))) Find(w, top, add: true);
+                }
+                if (_copies.Count == 0) return;
+                foreach (var w in writes)
+                    if (Refusal(w) is string rejected)
+                        throw new RqlException("invalid-value", $"invalid value {ValueText(w.Asked)} for '{w.Label}' on {w.Ref}: {rejected}");
+            }
+
+            /// <summary>Why a member on the way refuses its changed copy; null: accepted, or only the write itself can tell.</summary>
+            private string? Refusal(PlannedWrite w)
+            {
+                var (slots, containers) = (w.Slots, w.Containers);
+                int last = slots.Count - 1, top = WrittenBackFrom(w, last);
+                // Changed in place, inside a copy further out.
+                for (int i = top - 1; i >= 0; i--)
+                    if (_m.NeedsWriteBack(slots[i], containers[i + 1]))
+                    {
+                        i = WrittenBackFrom(w, i);
+                        if (Find(w, i) is Planned outer) outer.Unknown = true;
+                    }
+                if (!(Find(w, top) is Planned planned)) return null;
+                if (top == last)
+                {
+                    // A part of a struct can be set after the struct.
+                    planned.Copy = CopyOfStruct(w.New);
+                    planned.Unknown = planned.Copy == null;
+                    return null;
+                }
+                if (planned.Unknown) return null;
+                planned.Unknown = true; // until the change is made
+                // values[i] is what slots[i] is read from.
+                var values = new object?[last + 1];
+                values[top + 1] = planned.Copy ??= Read(slots[top], containers[top], containers[top + 1]);
+                for (int i = top + 1; i < last && values[i] != null; i++) values[i + 1] = Read(slots[i], values[i]!, containers[i + 1]);
+                if (values[last] == null) return null;
+                for (int i = last; i > top; i--)
+                {
+                    if (slots[i] is MemberSlot { M: { IsPlainData: false } }) return null;
+                    var value = i == last ? w.New : values[i + 1];
+                    if (i < last && slots[i].Validate(values[i]!, value) is string rejected) return rejected;
+                    slots[i].Set(values[i]!, value);
+                }
+                planned.Unknown = false;
+                return slots[top].Validate(containers[top], values[top + 1]);
+            }
+
+            /// <summary>The outermost slot that a change of what <c>Slots[at]</c> names is written back through.</summary>
+            private int WrittenBackFrom(PlannedWrite w, int at)
+            {
+                while (at > 0 && _m.NeedsWriteBack(w.Slots[at - 1], w.Containers[at])) at--;
+                return at;
+            }
+
+            private Planned? Find(PlannedWrite w, int at, bool add = false)
+            {
+                // What a copy holds is another object each time it is read; a struct and a map view have no identity.
+                int copyRoot = CopyRoot(w.Slots.Take(at).ToList()), holder = copyRoot >= 0 ? copyRoot : at;
+                while (holder > 0 && (w.Containers[holder] is ValueType || w.Containers[holder] is IVirtualMap)) holder--;
+                var steps = w.Steps.Skip(holder).Take(at - holder + 1);
+                if (_copies.TryGetValue(w.Containers[holder], out var known))
+                {
+                    if (known.Find(k => k.Steps.SequenceEqual(steps)) is Planned found) return found;
+                }
+                else if (add) _copies[w.Containers[holder]] = known = new List<Planned>();
+                if (!add) return null;
+                var made = new Planned { Steps = steps.ToArray() };
+                known!.Add(made);
+                return made;
+            }
+
+            /// <summary>
+            /// A copy that can be changed, null: of an object, a handle or a host's map it is not known what else holds it. Read again:
+            /// hosts are shown the values the write was planned with. A getter that fails now fails the write too, or never.
+            /// </summary>
+            /// <param name="seen">What the slot gave before: the same object again is no copy, whatever its member says.</param>
+            private object? Read(Slot slot, object container, object seen)
+            {
+                object? value;
+                try { value = slot.Get(container); }
+                catch (Exception ex) when (!(ex is OutOfMemoryException)) { return null; }
+                if (value is ValueType) return CopyOfStruct(value);
+                return slot is MemberSlot { M: { CopyOnRead: true } } && (value is IList || value is IDictionary) && !(value is IVirtualMap) && !ReferenceEquals(value, seen)
+                    ? value : null;
+            }
+
+            // The items of a struct that is a collection can be anywhere.
+            private object? CopyOfStruct(object? value) =>
+                value is ValueType && !(value is IList || value is IDictionary) && !_m._x.Types.Info(value.GetType()).WritesThrough ? RuntimeHelpers.GetObjectValue(value) : null;
         }
 
         // Another object than the one that was checked (an earlier write changed what a getter returns): checked as that one was, and
