@@ -51,7 +51,7 @@ namespace Rql.Execution
             if (kind == null)
                 foreach (var a in info.LiteralAdapters)
                     if ((kind = a.LiteralKindOf(type)) != null) break;
-            var k = kind ?? (info.IdentityAdapters.Length == 0 && info.LivenessAdapters.Length == 0 ? LiteralKind.Value : LiteralKind.Engine);
+            var k = kind ?? (info.IsHostIdentified ? LiteralKind.Engine : LiteralKind.Value);
             if (_mutations?.CanConstructFromLiteral?.Invoke(type) is bool decided)
                 k = !decided ? LiteralKind.Engine : k == LiteralKind.Engine ? LiteralKind.Value : k;
             if (_mutations != null) (_kinds ??= new Dictionary<Type, LiteralKind>())[type] = k; // write kernels belong to one execution

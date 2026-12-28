@@ -12,6 +12,7 @@ import { closestParameter, memberHint, nestedMembers, typeNameHint } from './sug
 import {
   EnumType,
   EnumValue,
+  RecordMap,
   StringMap,
   VirtualMap,
   friendlyName,
@@ -431,6 +432,26 @@ export function mutationLimitHint(op: string, limit: number, matched: number | u
     : `pass ${argument} = ${ceiling} (the host ceiling) and ${batches(ceiling)}; or ${narrow}`;
 }
 
+const wholeValueHint = (segs: readonly Segment[], at: number): string => `set the whole value: set ${segmentsLabel(segs.slice(0, at + 1))} = …`;
+
+const read = (slots: readonly Slot[], from: unknown): unknown => {
+  for (const slot of slots) {
+    if (typeof from !== 'object' || from === null || from === MISSING) return from;
+    from = slot.get(from);
+  }
+  return from;
+};
+/** An array, a map or a plain object (no accessors) that keeps its items itself, as far as one can see. */
+const isStored = (v: object): boolean => {
+  const own = v instanceof RecordMap ? v.target : v;
+  const proto: unknown = Object.getPrototypeOf(own);
+  if (proto === Array.prototype || proto === Map.prototype) return true;
+  return (proto === Object.prototype || proto === null) && Object.values(Object.getOwnPropertyDescriptors(own)).every((p) => 'value' in p);
+};
+
+/** The member is a property of the object without accessors. */
+const keepsItself = (slot: Slot, v: object): boolean => slot instanceof MemberSlot && slot.m.plain && 'value' in (Object.getOwnPropertyDescriptor(v, slot.m.name) ?? {});
+
 /** The columns of a call's rows: its receipt, and the items read stages after it see (spec §8). */
 export const CALL_COLUMNS: readonly string[] = ['$ref', 'method', 'result'];
 
@@ -691,6 +712,15 @@ export class Mutator {
         // A wrapper reads null where there is no value (spec §13 "Members"): null could not be put back.
         if ((old === null || old === undefined) && slot instanceof MemberSlot && slot.m.isNeverNull)
           throw new RqlError('invalid-value', `invalid value ${valueText(nv)} for '${lbl}' on ${itemRef}: the member has no value now, which a failed change could not restore`);
+        const by = this.lostBy(resolved.slots, resolved.containers);
+        if (by !== undefined) {
+          throw new RqlError(
+            'readonly-member',
+            `'${lbl}' on ${itemRef} is not writable: '${segmentsLabel([segments[by]!])}' returns a new object each time it is read, so the change would be lost`,
+            undefined,
+            resolved.slots[by]!.writable(x) ? wholeValueHint(segments, by) : undefined,
+          );
+        }
         writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, asked: nv, slots: resolved.slots, containers: resolved.containers, steps: resolved.steps, refused: false, writeOnly: !slot.canRead });
       }
     }
@@ -875,7 +905,7 @@ export class Mutator {
           'writeonly-member',
           `cannot set '${lbl}' on ${this.refOf(root)}: '${segmentToString(segs[i]!)}' is write-only, so its value cannot be changed in part`,
           undefined,
-          `set the whole value: set ${segmentsLabel(segs.slice(0, i + 1))} = …`,
+          wholeValueHint(segs, i),
         );
       }
       const next = this.x.live(safeGet(slot, cur, lbl)); // a destroyed container reads as null
@@ -952,6 +982,29 @@ export class Mutator {
     if (!part || !this.isPart(containers[0]!)) return undefined;
     const by = this.deniedInStream();
     return by === undefined ? undefined : { by, at: -1, copy: false };
+  }
+
+  /**
+   * The step whose getter makes what is written into anew on each read, when that keeps the value itself and is not assigned back:
+   * the change would be lost (spec §8). Undefined: none; a member with a setter of its own may be a handle to live state. The getters
+   * are read again to find out; what fails then says nothing.
+   */
+  private lostBy(slots: readonly Slot[], containers: readonly object[]): number | undefined {
+    try {
+      let at = containers.length - 1;
+      while (at > 0 && this.needsWriteBack(slots[at - 1]!, containers[at]!)) at--; // assigned back: into an object that has to stay as well
+      const changed = containers[at]!;
+      if (at === 0 || changed instanceof VirtualMap || this.x.types.infoOf(changed).kind === 'struct') return undefined;
+      if (!isStored(changed) && !keepsItself(slots[at]!, changed)) return undefined;
+      const again = read(slots.slice(0, at), containers[0]);
+      if (typeof again !== 'object' || again === null || again === MISSING || again === changed) return undefined;
+      let by = at - 1;
+      while (by >= 0 && slots[by]!.get(containers[by]!) === containers[by + 1]) by--;
+      // Of a copy-on-read value only itself is assigned back, not what an object or a list inside it holds.
+      return by < 0 ? undefined : by;
+    } catch {
+      return undefined; // said when it is written
+    }
   }
 
   private streamDenial: { by: Slot | undefined } | undefined;

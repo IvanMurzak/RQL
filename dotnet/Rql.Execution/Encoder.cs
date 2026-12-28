@@ -710,7 +710,7 @@ namespace Rql.Execution
         {
             if (m.Conversion == null || v == null || V.IsAbsent(v) || _x.Types.IsDead(v)) return Encode(v, depth, m.Type);
             var info = _x.Types.Info(v.GetType());
-            if (info.IdentityAdapters.Length > 0 || info.LivenessAdapters.Length > 0) return Encode(v, depth);
+            if (info.IsHostIdentified) return Encode(v, depth);
             return Adapted(v, info, depth) ?? Converted(m.Conversion, v, depth);
         }
 

@@ -51,6 +51,7 @@ by design, ADR-0003). Details: [TypeScript](feature-matrix-typescript.md), [C++]
 | `MutationRecord.Owners` (enclosing-object chain for host undo) | ✅ | — pending | — pending |
 | Copy-on-read write-back through objects inside the copy | ✅ | — pending | — pending |
 | A write into a copy passes the validation of the members it is written back to, while planned (§13) | ✅ | ✅ | ✅ (one list under two names: checked per name while planned) |
+| A change in what a getter makes anew on each read is refused when nothing else keeps it (§8) | ✅ | ✅ what an object or a list inside a copy-on-read value holds is not assigned back: refused too | ✅ computed lists and maps are read-only by index anyway |
 | Error-cell messages in the agent table format (`CellErrors`, not in JSON) | ✅ | — pending | — pending |
 | `NumericTupleAdapter<T>` (vector-like struct literals; tidy display, `nan`/`inf` input, object-literal equality) | ✅ | — pending | — pending |
 | Agent table format (display numbers, raw-Unicode quoting; spec §6) | ✅ `AgentFormat` | — (JSON only) | — (JSON only; Unreal-MCP renders with the .NET sidecar) |

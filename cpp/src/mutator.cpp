@@ -148,6 +148,10 @@ std::string raw_label(const std::vector<Segment>& segs) {
     return s;
 }
 
+std::string whole_value_hint(const std::vector<Segment>& segs, size_t at) {
+    return "set the whole value: set " + raw_label(std::vector<Segment>(segs.begin(), segs.begin() + static_cast<std::ptrdiff_t>(at) + 1)) + " = \xE2\x80\xA6";
+}
+
 std::string label_of(const Expr& p) { return raw_label(p.segments); }
 
 /// A set target only replaces an existing element; adding one means assigning the whole list.
@@ -439,7 +443,7 @@ std::vector<Slot> resolve(Exec& x, const Value& root, const std::vector<Segment>
         if (!slot.can_read())
             throw RqlException("writeonly-member",
                                "cannot set '" + label + "' on " + x.ref_of(root) + ": '" + segs[i].to_string() + "' is write-only, so its value cannot be changed in part",
-                               "set the whole value: set " + raw_label(std::vector<Segment>(segs.begin(), segs.begin() + static_cast<std::ptrdiff_t>(i) + 1)) + " = \xE2\x80\xA6");
+                               whole_value_hint(segs, i));
         Value next = x.live(read_through(slot, safe_get(slot, cur, label)));
         if (next.is_null() || next.is_missing())
             throw RqlException("coercion-failed", "cannot set '" + label + "': '" + segs[i].to_string() + "' is null on " + x.ref_of(root));
@@ -468,6 +472,70 @@ struct PlannedWrite {
     Value asked;              // the value as the query computed it, for messages
     std::vector<Slot> slots;
 };
+
+/// What the segments from `at` on give, `from` first; shorter where one gives nothing. All of it stays alive: a list or an object may
+/// be a view into what it was read from.
+std::vector<Value> walk(Exec& x, const Value& from, const std::vector<Segment>& segs, size_t at, size_t end, const std::string& label) {
+    std::vector<Value> values{from};
+    for (; at < end && !values.back().is_null() && !values.back().is_missing(); ++at) {
+        const Slot slot = slot_of(x, values.back(), segs[at], label);
+        const Value next = slot.get(values.back());
+        values.push_back(at + 1 < segs.size() ? read_through(slot, next) : next);
+    }
+    return values;
+}
+
+/// What tells an object or a list or map of its own from another one; null: a struct or a view, which each read makes anew.
+const void* identity_of(const Value& v) {
+    if (v.is_object()) return v.ptr();
+    if (v.is_list() && v.list().owned()) return &v.list();
+    if (v.is_map() && v.map().owned()) return &v.map();
+    return nullptr;
+}
+
+/// The step whose getter makes what is written into anew on each read, when that keeps the value itself and is not assigned back: the
+/// change would be lost (spec §8). A member with a setter of its own may be a handle to live state. The getters are read again to find
+/// out; what fails then says nothing.
+std::optional<size_t> lost_by(Exec& x, const std::vector<Slot>& slots, const std::vector<Value>& containers, const std::vector<Segment>& segs, const std::string& label) {
+    auto member_below = [&](size_t at) {
+        while (at > 0 && slots[at].kind != Slot::Member) --at;
+        return at;
+    };
+    auto keeps = [&](const Slot& slot) { return slot.kind == Slot::Member && slot.member->plain_data; };
+    try {
+        for (size_t at = containers.size() - 1; at > 0;) {
+            const Value& changed = containers[at];
+            if (needs_write_back(x, slots[at - 1], changed)) {  // assigned back: into an object that has to stay as well
+                --at;
+                continue;
+            }
+            if (changed.is_struct() || (changed.is_map() && changed.map().fixed_keys())) return std::nullopt;
+            if (!identity_of(changed)) {
+                // A view of what the value before it holds. A struct is a copy, and only a change of its own member is written back.
+                if (at >= 2 && containers[at - 1].is_struct() && needs_write_back(x, slots[at - 2], containers[at - 1]))
+                    return keeps(slots[at - 1]) ? std::optional<size_t>(member_below(at - 2)) : std::nullopt;
+                --at;
+                continue;
+            }
+            if (changed.is_object() && !keeps(slots[at])) return std::nullopt;
+            const std::vector<Value> again = walk(x, containers[0], segs, 0, at, label);
+            if (again.size() != at + 1 || !identity_of(again[at]) || identity_of(again[at]) == identity_of(changed)) return std::nullopt;
+            size_t by = member_below(at - 1);
+            for (size_t i = at; i-- > 0;) {
+                if (!identity_of(containers[i + 1])) continue;
+                const Value read = read_through(slots[i], slots[i].get(containers[i]));
+                if (identity_of(read) != identity_of(containers[i + 1])) {
+                    by = i;
+                    break;
+                }
+            }
+            return by;
+        }
+    } catch (...) {
+        // said when it is written
+    }
+    return std::nullopt;
+}
 
 /// Another object than the one that was checked (an earlier write changed what a getter returns): checked as that one was, and
 /// what it holds is what a failed change puts back.
@@ -576,6 +644,7 @@ Value read_back(Exec& x, const PlannedWrite& w) {
     std::string failure;
     try {
         Value cur = w.item;
+        std::vector<Value> alive;  // a list or an object may be a view into what it was read from
         const std::vector<Segment>& segs = *w.segments;
         for (size_t i = 0;; ++i) {
             Slot slot = slot_of(x, cur, segs[i], w.label);
@@ -583,6 +652,8 @@ Value read_back(Exec& x, const PlannedWrite& w) {
             Value v = slot.get(cur);
             if (i + 1 == segs.size()) return snapshot(v);
             if (v.is_null() || v.is_missing()) return w.new_value;
+            alive.push_back(v);
+            alive.push_back(cur);
             cur = read_through(slot, v);  // a private copy of a copy-on-read value, as when the write was planned
         }
     } catch (const std::exception& ex) {
@@ -1353,6 +1424,12 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
                 (slot.type->kind == TypeKind::Enum || slot.type->kind == TypeKind::Struct || (slot.type->kind == TypeKind::Scalar && slot.type->scalar != ScalarKind::Any)))
                 throw RqlException("invalid-value", "invalid value " + value_text(nv) + " for '" + label + "' on " + item_ref +
                                                         ": the member has no value now, which a failed change could not restore");
+            if (const std::optional<size_t> lost = lost_by(x, slots, containers, segs, label)) {
+                const Slot& by = slots[*lost];
+                const bool assignable = by.kind == Slot::Member && member_writable(*by.member, by.id);
+                throw RqlException("readonly-member", "'" + label + "' on " + item_ref + " is not writable: " + "'" + raw_label({segs[*lost]}) + "' returns a new object each time it is read, so the change would be lost",
+                                   assignable ? whole_value_hint(segs, *lost) : std::string());
+            }
             Value put_back = old;
             writes.push_back({root, &segs, label, std::move(old), *coerced, owner, item,
                               origin ? x.ref_of(owner) : item_ref, owned, *coerced, !slot.can_read(), std::move(containers), std::move(steps), std::move(put_back), false, nv, slots});

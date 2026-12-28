@@ -3602,6 +3602,94 @@ void planned_copy_tests() {
     }
 }
 
+struct LcHost;
+struct LcItem {
+    int V = 1;
+    std::vector<int> L{1};
+    std::map<std::string, int> M;
+    std::vector<std::shared_ptr<LcItem>> Kids;
+};
+struct LcInfo {
+    std::vector<int> L{1};
+};
+/// A handle: another object on each read, one state.
+struct LcView {
+    LcHost* Host = nullptr;
+};
+struct LcHost {
+    std::string Name = "h";
+    int Stored = 1;
+    int Done[2] = {0, 0};
+    std::shared_ptr<LcItem> Item = std::make_shared<LcItem>();
+};
+
+struct LcJob {
+    LcHost* Host = nullptr;
+    size_t Index = 0;
+};
+
+/// A change in an object that a getter makes anew on each read is not reported as made (spec §8).
+void lost_copy_tests() {
+    auto r = std::make_shared<rql::TypeRegistry>();
+    rql::TypeRegistry& reg = *r;
+    reg.object<LcItem>("LcItem").member("V", &LcItem::V).member("L", &LcItem::L).member("M", &LcItem::M).member("Kids", &LcItem::Kids);
+    reg.structure<LcInfo>("LcInfo").member("L", &LcInfo::L);
+    reg.object<LcView>("LcView").property("V", [](const LcView& v) { return v.Host->Stored; }, [](LcView& v, int n) { v.Host->Stored = std::min(n, 100); });
+    reg.object<LcJob>("LcJob").property("Done", [](const LcJob& j) { return j.Host->Done[j.Index]; }, [](LcJob& j, int n) { j.Host->Done[j.Index] = n; });
+    reg.object<LcHost>("LcHost")
+        .member("Name", &LcHost::Name)
+        .member("Item", &LcHost::Item)
+        .property("Copy", [](const LcHost&) { 
+            auto item = std::make_shared<LcItem>();
+            item->Kids.push_back(std::make_shared<LcItem>());
+            return item;
+        })
+        .property("Info", [](const LcHost&) { return LcInfo(); })
+        .property("First", [](LcHost& h) { return std::make_shared<LcJob>(LcJob{&h, h.Done[0] ? 1u : 0u}); })
+        .property("View", [](LcHost& h) { return std::make_shared<LcView>(LcView{&h}); });
+    LcHost host;
+    rql::Engine e(reg);
+    e.add_object_source("h", &host);
+    e.mutations().enabled = true;
+    // Views of the host's own list are written through; a list that is no view is a copy.
+    rql::TypeAdapter adapter;
+    adapter.target = reg.descriptor<LcHost>();
+    const rql::Value own = rql::owned_copy(rql::Value::list_of({rql::Value::number(1)}), true);
+    adapter.configure_members = [own](rql::MemberTable& m) {
+        m.add("Own", nullptr, [own](const void*) { return own; });
+        m.add("List", nullptr, [](const void*) { return rql::owned_copy(rql::Value::list_of({rql::Value::number(1)}), true); }, [](void*, const rql::Value&) {});
+    };
+    e.add_adapter(std::move(adapter));
+    auto set = [&](const std::string& path, bool dry, int value = 5) {
+        rql::QueryOptions o;
+        o.allow_mutation = true;
+        o.dry_run = dry;
+        host = LcHost();
+        return e.execute_json(R"J({"rql":"0.1","source":{"path":["h"]},"stages":[{"op":"set","assign":[{"target":{"path":["Name"]},"value":{"lit":"new"}},{"target":{"path":[)J" + path +
+                                  R"J(]},"value":{"lit":)J" + std::to_string(value) + "}}]}]}", {}, o);
+    };
+    for (bool dry : {true, false}) {
+        auto list = set(R"("List",{"index":0})", dry);
+        check(!list.ok && list.diagnostics[0].code == "readonly-member" && list.diagnostics[0].message.find("'List' returns a new object each time it is read") != std::string::npos &&
+                  list.diagnostics[0].hint == "set the whole value: set List = \xE2\x80\xA6" && host.Name == "h",
+              std::string("lost copies: a new list is refused before any write") + (dry ? " (dry run)" : ""));
+    }
+    // The lists of a new object are views into it: it has to live as long as they are read.
+    for (auto& path : {R"("Copy","V")", R"("Copy","L",{"index":0})", R"("Copy","Kids",{"index":0},"V")", R"("Info","L",{"index":0})"}) {
+        const std::string by = std::string(path).find("Info") == std::string::npos ? "'Copy'" : "'Info'";
+        for (bool dry : {true, false}) {
+            auto lost = set(path, dry);
+            check(!lost.ok && lost.diagnostics[0].code == "readonly-member" && lost.diagnostics[0].message.find(by + " returns a new object each time it is read") != std::string::npos && host.Name == "h",
+                  std::string("lost copies: a change that nothing keeps is refused before any write: ") + path);
+        }
+    }
+    check(set(R"("Own",{"index":0})", false).ok && own.list().at(0).as_number() == 5, "lost copies: a list that the host keeps is written");
+    check(set(R"("View","V")", false, 500).ok && host.Stored == 100 && set(R"("View","V")", false, 1).ok, "lost copies: a value that a setter changes is no loss");
+    check(set(R"("View","V")", false).ok && host.Stored == 5, "lost copies: a handle keeps the change");
+    check(set(R"("First","Done")", false, 1).ok && host.Done[0] == 1 && host.Done[1] == 0, "lost copies: a handle that the write moves on is written");
+    check(set(R"("Item","V")", false).ok && host.Item->V == 5, "lost copies: the host's own object keeps the change");
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) repo_root = argv[1];
     try {
@@ -3626,6 +3714,7 @@ int main(int argc, char** argv) {
         argument_tests();
         wrap_tests();
         planned_copy_tests();
+        lost_copy_tests();
         host_tests();
         depth_tests();
     } catch (const std::exception& ex) {
