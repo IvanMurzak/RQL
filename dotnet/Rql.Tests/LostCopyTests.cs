@@ -18,6 +18,28 @@ namespace Rql.Tests
             public string Name { get; set; } = "n";
             public int Value { get; set; } = 1;
             public int[] Marks = { 1 };
+            public float Ratio = float.NaN;
+            public Curve? Child { get; set; } = new Curve();
+        }
+
+        public struct Info { public int[] Marks; public Node Node; }
+
+        /// <summary>A view of one of the host's times, which it keeps in order.</summary>
+        public sealed class Event
+        {
+            private readonly Host _h;
+            private readonly int _i;
+            public Event(Host h, int i) { _h = h; _i = i; }
+            public int Time { get => _h.Times[_i]; set { _h.Times[_i] = value; System.Array.Sort(_h.Times); } }
+        }
+
+        /// <summary>Knows its own time, wherever the host has it now.</summary>
+        public sealed class Mark
+        {
+            private readonly Host _h;
+            private int _time;
+            public Mark(Host h, int time) { _h = h; _time = time; }
+            public int Time { get => _time; set { _h.Times[System.Array.IndexOf(_h.Times, _time)] = value; _time = value; System.Array.Sort(_h.Times); } }
         }
 
         /// <summary>An object with a life of its own, as an engine has them.</summary>
@@ -50,6 +72,8 @@ namespace Rql.Tests
             public Node[] Nodes = { new Node(), new Node() };
             public Asset[] Assets = { new Asset() };
             public int Assigned;
+            public int[] Times = { 1, 1 };
+            public Info Kept = new Info { Marks = new[] { 1 } };
 
             public Point[] Vertices => Points.ToArray();
             public Node[] Bones { get => Nodes.ToArray(); set => Nodes = value; }
@@ -58,6 +82,11 @@ namespace Rql.Tests
             public Node Copy => new Node();
             public Node[] Copies => new[] { new Node() };
             public View View => new View(this);
+            public Event[] Events => new[] { new Event(this, 0), new Event(this, 1) };
+            public Mark[] TimeMarks => Times.Select(t => new Mark(this, t)).ToArray();
+            public Info Info => new Info { Marks = new[] { 1 }, Node = new Node() };
+            public SortedDictionary<string, int> Sorted => new SortedDictionary<string, int> { ["a"] = 1 };
+            public Asset NewAsset => new Asset();
             public Curve NewCurve => new Curve();
             public Curve OwnCurve { get; } = new Curve();
             public Asset Asset => Assets[0];
@@ -99,6 +128,7 @@ namespace Rql.Tests
         [InlineData("Asset.Triangles[0] = 5", "Triangles", "set the whole value: set Asset.Triangles = …")]
         [InlineData("SharedAssets[0].Triangles[0] = 5", "Triangles", "set the whole value: set SharedAssets[0].Triangles = …")]
         [InlineData("Copy.Marks[0] = 5", "Copy", null)]
+        [InlineData("Info.Marks[0] = 5", "Info", null)]
         public void APartOfANewCollectionIsRefusedBeforeAnyWrite(string set, string member, string? hint)
         {
             foreach (var dryRun in new[] { true, false })
@@ -117,6 +147,11 @@ namespace Rql.Tests
         [InlineData("Copy.Value = 5", "Copy")]
         [InlineData("Copies[0].Value = 5", "Copies")]
         [InlineData("NewCurve.Keys[0] = 5", "NewCurve")]
+        [InlineData("Info.Node.Value = 5", "Info")]
+        [InlineData("Copy.Child = null", "Copy")]
+        [InlineData("Copy.Ratio = 5", "Copy")]
+        [InlineData("Sorted[\"b\"] = 5", "Sorted")]
+        [InlineData("NewAsset.Value = 5", "NewAsset")]
         public void AChangeThatANewObjectDoesNotKeepFailsAndIsRolledBack(string set, string member)
         {
             Assert.True(Run(set, dryRun: true).result.Ok);
@@ -137,15 +172,36 @@ namespace Rql.Tests
             Assert.Equal(1, r.Unchanged); // Copy.Value was 1
         }
 
+        /// <summary>A setter may decline a value, and a list may put its items in another order: nothing is lost.</summary>
+        [Theory]
+        [InlineData("View.Value = 500")]
+        [InlineData("Events[0].Time = 5")]
+        [InlineData("TimeMarks[0].Time = 5")]
+        public void WhatTheHostMakesOfAValueIsNoLoss(string set)
+        {
+            var (host, r, _) = Run(set, dryRun: false);
+            Assert.True(r.Ok, r.ToJson(includeStats: false));
+            Assert.Single(r.Rows!);
+            Assert.Equal(set.Contains("Time") ? new[] { 1, 5 } : new[] { 1, 1 }, host.Times);
+        }
+
+        [Fact]
+        public void AListInAStructIsTheHostsOwn()
+        {
+            var (host, r, _) = Run("Kept.Marks[0] = 5", dryRun: false);
+            Assert.True(r.Ok, r.ToJson(includeStats: false));
+            Assert.Equal(5, host.Kept.Marks[0]);
+        }
+
         /// <summary>The array is a copy, the engine object in it is not: it owns the change, and the array is not assigned.</summary>
         [Theory]
-        [InlineData("SharedAssets[0].Value = 5")]
-        [InlineData("SharedAssets[0].Point.X = 5")]
-        public void AnEngineObjectInACopyOwnsItsChanges(string set)
+        [InlineData("SharedAssets[0].Value = 5", 5, 0)]
+        [InlineData("SharedAssets[0].Point.X = 5", 1, 5)]
+        public void AnEngineObjectInACopyOwnsItsChanges(string set, int value, int x)
         {
             var (host, r, records) = Run(set, dryRun: false);
             Assert.True(r.Ok, r.ToJson(includeStats: false));
-            Assert.Equal(5, host.Assets[0].Value + host.Assets[0].Point.X - (set.Contains("Point") ? 1 : 0));
+            Assert.Equal((value, x), (host.Assets[0].Value, host.Assets[0].Point.X));
             Assert.Same(host.Assets[0], records[0].Owner);
             Assert.Equal(0, host.Assigned);
         }
