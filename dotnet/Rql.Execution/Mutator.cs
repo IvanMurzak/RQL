@@ -715,7 +715,7 @@ namespace Rql.Execution
                 if (top == last)
                 {
                     // A part of a struct can be set after the struct.
-                    planned.Copy = Copy(null, w.New);
+                    planned.Copy = CopyOfStruct(w.New);
                     planned.Unknown = planned.Copy == null;
                     return null;
                 }
@@ -723,8 +723,8 @@ namespace Rql.Execution
                 planned.Unknown = true; // until the change is made
                 // values[i] is what slots[i] is read from.
                 var values = new object?[last + 1];
-                values[top + 1] = planned.Copy ??= Read(slots[top], containers[top]);
-                for (int i = top + 1; i < last && values[i] != null; i++) values[i + 1] = Read(slots[i], values[i]!);
+                values[top + 1] = planned.Copy ??= Read(slots[top], containers[top], containers[top + 1]);
+                for (int i = top + 1; i < last && values[i] != null; i++) values[i + 1] = Read(slots[i], values[i]!, containers[i + 1]);
                 if (values[last] == null) return null;
                 for (int i = last; i > top; i--)
                 {
@@ -761,19 +761,24 @@ namespace Rql.Execution
                 return made;
             }
 
-            // Read again: hosts are shown the values the write was planned with. A getter that fails now fails the write too, or never.
-            private object? Read(Slot slot, object container)
+            /// <summary>
+            /// A copy that can be changed, null: of an object, a handle or a host's map it is not known what else holds it. Read again:
+            /// hosts are shown the values the write was planned with. A getter that fails now fails the write too, or never.
+            /// </summary>
+            /// <param name="seen">What the slot gave before: the same object again is no copy, whatever its member says.</param>
+            private object? Read(Slot slot, object container, object seen)
             {
-                try { return Copy(slot, slot.Get(container)); }
+                object? value;
+                try { value = slot.Get(container); }
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { return null; }
+                if (value is ValueType) return CopyOfStruct(value);
+                return slot is MemberSlot { M: { CopyOnRead: true } } && (value is IList || value is IDictionary) && !(value is IVirtualMap) && !ReferenceEquals(value, seen)
+                    ? value : null;
             }
 
-            /// <summary>A copy that can be changed, null: of an object, a handle or a host's map it is not known what else holds it.</summary>
-            private object? Copy(Slot? slot, object? value)
-            {
-                if (value is ValueType) return _m._x.Types.Info(value.GetType()).WritesThrough ? null : RuntimeHelpers.GetObjectValue(value);
-                return slot is MemberSlot { M: { CopyOnRead: true } } && (value is IList || value is IDictionary) && !(value is IVirtualMap) ? value : null;
-            }
+            // The items of a struct that is a collection can be anywhere.
+            private object? CopyOfStruct(object? value) =>
+                value is ValueType && !(value is IList || value is IDictionary) && !_m._x.Types.Info(value.GetType()).WritesThrough ? RuntimeHelpers.GetObjectValue(value) : null;
         }
 
         // Another object than the one that was checked (an earlier write changed what a getter returns): checked as that one was, and

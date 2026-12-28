@@ -168,7 +168,7 @@ namespace Rql.Execution
 
         /// <summary>Setting it changes the object it is set on and runs no code of the host: a field or an auto-property.</summary>
         internal bool IsPlainData => Setter == null && (Member is FieldInfo
-            || Member is PropertyInfo p && p.DeclaringType!.GetField("<" + p.Name + ">k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic) != null);
+            || Member is PropertyInfo p && p.GetSetMethod(true)?.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute), false) == true);
 
         public void SetValue(object target, object? value)
         {

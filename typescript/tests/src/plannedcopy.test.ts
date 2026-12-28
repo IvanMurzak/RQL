@@ -46,6 +46,12 @@ class Host {
   Outer = new Outer(new Span(0, 1));
   Outers = [new Outer(new Span(0, 1))];
   SameOuters = this.Outers;
+  Live = ['a'];
+  Throws = new Span(0, 1);
+  Keyed = new Map([
+    [new Box(), new Outer(new Span(0, 1))],
+    [new Box(), new Outer(new Span(0, 9))],
+  ]);
 }
 
 const badItems = (v: (string | null)[]): string | undefined => (v.includes(null) ? `[${v.indexOf(null)}] is empty` : undefined);
@@ -56,7 +62,7 @@ const check = (reason: string | undefined): void => {
   if (reason !== undefined) throw new Error(reason);
 };
 
-const run = (set: string, dryRun: boolean) => {
+const run = (set: string, dryRun: boolean, source = 'h') => {
   const host = new Host();
   const types = new TypeModel()
     .register(Span, { kind: 'struct', members: [{ name: 'Min', type: t.int }, { name: 'Max', type: t.int }] })
@@ -71,6 +77,9 @@ const run = (set: string, dryRun: boolean) => {
         { name: 'Outer', type: t.of(Outer) },
         { name: 'Outers', type: t.list(t.of(Outer)) },
         { name: 'SameOuters', type: t.list(t.of(Outer)) },
+        { name: 'Live', type: t.list(t.string) },
+        { name: 'Throws', type: t.of(Span) },
+        { name: 'Keyed', type: t.map(t.of(Box), t.of(Outer)) },
       ],
     });
   const e = new RqlEngine({ types }).addSource('h', () => host).addAdapter({ target: Outer, members: (m) => m.wrap<Span>('Inner', { validate: (_o, v) => badSpan(v) }) }).addAdapter({
@@ -82,10 +91,12 @@ const run = (set: string, dryRun: boolean) => {
         .add<Span>('Span', { type: t.of(Span), get: (h) => h.span, set: (h, v) => (check(badSpan(v)), void (h.span = v)), validate: (_h, v) => badSpan(v) })
         .wrap<Handle>('Handle', { validate: (_h, v) => (v.V > 100 ? 'too big' : undefined) })
         .wrap<Private>('Private', { validate: (_h, v) => (v.sum() > 100 ? 'too big' : undefined) })
-        .copyOnRead('Items', 'Spans'),
+        .wrap<string[]>('Live', { validate: (_h, v) => (v.includes('') ? 'empty' : undefined) })
+        .wrap<Span>('Throws', { validate: () => { throw new Error('boom'); } })
+        .copyOnRead('Items', 'Spans', 'Live'),
   });
   e.mutations.enabled = true;
-  return { host, r: e.execute(`h | set ${set}`, {}, { allowMutation: true, dryRun }) };
+  return { host, r: e.execute(`${source} | set ${set}`, {}, { allowMutation: true, dryRun }) };
 };
 
 test('a member refuses its changed copy before any write, on a dry run too', () => {
@@ -124,4 +135,23 @@ test('a write that runs a setter of the host is not tried: it is checked when it
   assert.equal(r.diagnostics[0]?.code, 'coercion-failed');
   assert.ok(r.diagnostics[0]!.message.includes('failed (too big)'), r.diagnostics[0]!.message);
   assert.deepEqual(host, new Host());
+});
+
+test('a list that is no copy, whatever its member says, is not changed by a dry run', () => {
+  const { host, r } = run('Live[0] = ""', true);
+  assert.ok(r.ok, JSON.stringify(r.diagnostics));
+  assert.deepEqual(host, new Host());
+});
+
+test('a check that throws fails the plan, as for a whole value', () => {
+  for (const set of ['Throws.Min = 0', 'Throws = {Min: 0, Max: 1}'])
+    for (const dryRun of [true, false]) assert.equal(run(set, dryRun).r.diagnostics[0]?.code, 'internal-error', set);
+});
+
+test('entries with objects as keys are told apart', () => {
+  for (const dryRun of [true, false]) {
+    const { host, r } = run('Value.Inner.Min = Value.Inner.Max', dryRun, 'h.Keyed');
+    assert.ok(r.ok, JSON.stringify(r.diagnostics));
+    assert.deepEqual([...host.Keyed.values()].map((o) => o.Inner.Min), dryRun ? [0, 0] : [1, 9]);
+  }
 });

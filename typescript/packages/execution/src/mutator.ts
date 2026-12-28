@@ -216,6 +216,15 @@ class ListSlot extends Slot {
   }
 }
 
+const ids = new WeakMap<object, number>();
+let lastId = 0;
+/** Tells the objects apart that are keys of a map. */
+function idOf(o: object): number {
+  let id = ids.get(o);
+  if (id === undefined) ids.set(o, (id = ++lastId));
+  return id;
+}
+
 class MapSlot extends Slot {
   constructor(
     private readonly key: unknown,
@@ -223,8 +232,10 @@ class MapSlot extends Slot {
   ) {
     super();
   }
-  step(): string {
-    return 'k' + typeof this.key + String(this.key);
+  step(container: object): string {
+    const k = findMapKey(container as MapLike, this.key);
+    const key = k.found ? k.key : this.key;
+    return typeof key === 'object' && key !== null ? 'o' + String(idOf(key)) : 'k' + typeof key + String(key);
   }
   get(container: object): unknown {
     const m = container as MapLike;
@@ -306,7 +317,7 @@ class PlannedCopies {
     if (planned === undefined) return undefined;
     if (top === last) {
       // A part of a struct can be set after the struct.
-      planned.copy = this.copyOf(undefined, w.new);
+      planned.copy = this.copyOfStruct(w.new);
       planned.unknown = planned.copy === undefined;
       return undefined;
     }
@@ -315,7 +326,7 @@ class PlannedCopies {
     // values[i] is what slots[i] is read from.
     const values: object[] = [];
     for (let i = top; i < last; i++) {
-      const next: object | undefined = i === top ? (planned.copy ??= this.read(slots[i]!, containers[i]!)) : this.read(slots[i]!, values[i]!);
+      const next: object | undefined = i === top ? (planned.copy ??= this.read(slots[i]!, containers[i]!, containers[i + 1]!)) : this.read(slots[i]!, values[i]!, containers[i + 1]!);
       if (next === undefined) return undefined;
       values[i + 1] = next;
     }
@@ -331,8 +342,9 @@ class PlannedCopies {
       const rejected = slots[top]!.validate(containers[top]!, values[top + 1]);
       planned.unknown = false;
       return rejected;
-    } catch {
-      return undefined; // a copy lacks the #private fields of its class, which a check may read
+    } catch (e) {
+      if (e instanceof TypeError) return undefined; // a copy lacks the #private fields of its class, which a check may read
+      throw e;
     }
   }
 
@@ -356,19 +368,24 @@ class PlannedCopies {
     return planned;
   }
 
-  /** Read again: hosts are shown the values the write was planned with. A getter that fails now fails the write too, or never. */
-  private read(slot: Slot, container: object): object | undefined {
+  /**
+   * A copy that can be changed; undefined: of an object, a handle or a host's map it is not known what else holds it. Read again:
+   * hosts are shown the values the write was planned with. A getter that fails now fails the write too, or never.
+   * `seen`: what the slot gave before. The same object again is no copy, whatever its member says.
+   */
+  private read(slot: Slot, container: object, seen: object): object | undefined {
+    let value: unknown;
     try {
-      return this.copyOf(slot, slot.get(container));
+      value = slot.get(container);
     } catch {
       return undefined;
     }
+    if (slot instanceof MemberSlot && slot.m.copyOnRead && (Array.isArray(value) || value instanceof Map)) return value === seen ? undefined : value;
+    return this.copyOfStruct(value);
   }
 
-  /** A copy that can be changed; undefined: of an object, a handle or a host's map it is not known what else holds it. */
-  private copyOf(slot: Slot | undefined, value: unknown): object | undefined {
+  private copyOfStruct(value: unknown): object | undefined {
     if (typeof value !== 'object' || value === null || value instanceof EnumValue) return undefined;
-    if (slot instanceof MemberSlot && slot.m.copyOnRead && (Array.isArray(value) || value instanceof Map)) return value;
     const info = this.types.infoOf(value);
     if (info.kind !== 'struct' || info.writesThrough) return undefined;
     return Object.create(Object.getPrototypeOf(value) as object | null, Object.getOwnPropertyDescriptors(value)) as object;
