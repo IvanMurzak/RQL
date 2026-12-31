@@ -272,7 +272,7 @@ namespace Rql.Execution
                         throw new RqlException("invalid-value", $"invalid value {ValueText(nv)} for '{label}' on {itemRef}: the member has no value now, which a failed change could not restore");
                     if (LostBy(slots, containers) is int by)
                         throw new RqlException("readonly-member", $"'{label}' on {itemRef} is not writable: '{Label(new[] { bound[by] })}' returns a new object each time it is read, so the change would be lost", null,
-                            slots[by].Writable(_x) ? WholeValueHint(bound, by) : null);
+                            slots[by].Writable(_x) ? WholeValueHint(bound, by) + DescriptionOf(slots[by]) : null);
                     writes.Add(new PlannedWrite
                     {
                         Item = root, Target = item, Ref = entry != null ? _x.Engine.RefOf(owner) : itemRef, Segments = bound, Label = label, Old = _x.Types.Live(stored), Stored = stored, WriteOnly = !slot.CanRead, New = coerced, Planned = coerced, Asked = nv, Slots = slots,
@@ -938,6 +938,9 @@ namespace Rql.Execution
         }
 
         private static string WholeValueHint(IReadOnlyList<Segment> segs, int at) => $"set the whole value: set {Label(segs.Take(at + 1).ToList())} = …";
+
+        /// <summary>What the host says of the member, for a hint that advises to set it: setting it whole can cost something.</summary>
+        private static string DescriptionOf(Slot slot) => slot is MemberSlot { M: { Description: { Length: > 0 } text } m } ? $" ({m.Name}: {text})" : "";
 
         /// <summary>
         /// Whether a container read through <paramref name="slot"/> is a copy that must be assigned back after writing into it:

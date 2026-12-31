@@ -3658,6 +3658,7 @@ void lost_copy_tests() {
     adapter.configure_members = [own](rql::MemberTable& m) {
         m.add("Own", nullptr, [own](const void*) { return own; });
         m.add("List", nullptr, [](const void*) { return rql::owned_copy(rql::Value::list_of({rql::Value::number(1)}), true); }, [](void*, const rql::Value&) {});
+        m.add("Merged", nullptr, [](const void*) { return rql::owned_copy(rql::Value::list_of({rql::Value::number(1)}), true); }, [](void*, const rql::Value&) {}, {}, "setting it leaves one part");
     };
     e.add_adapter(std::move(adapter));
     auto set = [&](const std::string& path, bool dry, int value = 5) {
@@ -3674,6 +3675,8 @@ void lost_copy_tests() {
                   list.diagnostics[0].hint == "set the whole value: set List = \xE2\x80\xA6" && host.Name == "h",
               std::string("lost copies: a new list is refused before any write") + (dry ? " (dry run)" : ""));
     }
+    check(set(R"("Merged",{"index":0})", false).diagnostics[0].hint == "set the whole value: set Merged = \xE2\x80\xA6 (Merged: setting it leaves one part)",
+          "lost copies: the hint says what the host says of the member");
     // The lists of a new object are views into it: it has to live as long as they are read.
     for (auto& path : {R"("Copy","V")", R"("Copy","L",{"index":0})", R"("Copy","Kids",{"index":0},"V")", R"("Info","L",{"index":0})"}) {
         const std::string by = std::string(path).find("Info") == std::string::npos ? "'Copy'" : "'Info'";

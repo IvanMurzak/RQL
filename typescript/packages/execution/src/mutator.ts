@@ -434,6 +434,9 @@ export function mutationLimitHint(op: string, limit: number, matched: number | u
 
 const wholeValueHint = (segs: readonly Segment[], at: number): string => `set the whole value: set ${segmentsLabel(segs.slice(0, at + 1))} = …`;
 
+/** What the host says of the member, for a hint that advises to set it: setting it whole can cost something. */
+const descriptionOf = (slot: Slot): string => (slot instanceof MemberSlot && slot.m.description ? ` (${slot.m.name}: ${slot.m.description})` : '');
+
 const read = (slots: readonly Slot[], from: unknown): unknown => {
   for (const slot of slots) {
     if (typeof from !== 'object' || from === null || from === MISSING) return from;
@@ -718,7 +721,7 @@ export class Mutator {
             'readonly-member',
             `'${lbl}' on ${itemRef} is not writable: '${segmentsLabel([segments[by]!])}' returns a new object each time it is read, so the change would be lost`,
             undefined,
-            resolved.slots[by]!.writable(x) ? wholeValueHint(segments, by) : undefined,
+            resolved.slots[by]!.writable(x) ? wholeValueHint(segments, by) + descriptionOf(resolved.slots[by]!) : undefined,
           );
         }
         writes.push({ item: root, target: item, ref: origin !== undefined ? this.refOf(owner) : itemRef, owner, segments, label: lbl, old, new: co.value, planned: co.value, asked: nv, slots: resolved.slots, containers: resolved.containers, steps: resolved.steps, refused: false, writeOnly: !slot.canRead });
