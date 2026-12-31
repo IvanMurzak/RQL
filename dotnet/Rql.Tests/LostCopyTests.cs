@@ -49,6 +49,8 @@ namespace Rql.Tests
             public Point Point;
             public int[] Raw = { 1, 2 };
             public int[] Triangles { get => Raw.ToArray(); set => Raw = value; }
+            [RqlDescription("of all parts; setting them leaves one part")]
+            public int[] Merged { get => Raw.ToArray(); set => Raw = value; }
         }
 
         /// <summary>A view of one of the host's tasks.</summary>
@@ -150,6 +152,7 @@ namespace Rql.Tests
         [InlineData("NewList[0] = 5", "NewList", null)]
         [InlineData("NewMap[\"a\"] = 5", "NewMap", null)]
         [InlineData("Asset.Triangles[0] = 5", "Triangles", "set the whole value: set Asset.Triangles = …")]
+        [InlineData("Asset.Merged[0] = 5", "Merged", "set the whole value: set Asset.Merged = … (Merged: of all parts; setting them leaves one part)")]
         [InlineData("SharedAssets[0].Triangles[0] = 5", "Triangles", "set the whole value: set SharedAssets[0].Triangles = …")]
         [InlineData("Copy.Marks[0] = 5", "Copy", null)]
         [InlineData("Info.Marks[0] = 5", "Info", null)]

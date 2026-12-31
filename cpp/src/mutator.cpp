@@ -152,6 +152,9 @@ std::string whole_value_hint(const std::vector<Segment>& segs, size_t at) {
     return "set the whole value: set " + raw_label(std::vector<Segment>(segs.begin(), segs.begin() + static_cast<std::ptrdiff_t>(at) + 1)) + " = \xE2\x80\xA6";
 }
 
+/// What the host says of the member, for a hint that advises to set it: setting it whole can cost something.
+std::string description_of(const MemberDescriptor& m) { return m.description.empty() ? std::string() : " (" + m.name + ": " + m.description + ")"; }
+
 std::string label_of(const Expr& p) { return raw_label(p.segments); }
 
 /// A set target only replaces an existing element; adding one means assigning the whole list.
@@ -1428,7 +1431,7 @@ QueryResult run_set(Exec& x, Compiler& c, Encoder& enc, Stream& stream, const St
                 const Slot& by = slots[*lost];
                 const bool assignable = by.kind == Slot::Member && member_writable(*by.member, by.id);
                 throw RqlException("readonly-member", "'" + label + "' on " + item_ref + " is not writable: " + "'" + raw_label({segs[*lost]}) + "' returns a new object each time it is read, so the change would be lost",
-                                   assignable ? whole_value_hint(segs, *lost) : std::string());
+                                   assignable ? whole_value_hint(segs, *lost) + description_of(*by.member) : std::string());
             }
             Value put_back = old;
             writes.push_back({root, &segs, label, std::move(old), *coerced, owner, item,

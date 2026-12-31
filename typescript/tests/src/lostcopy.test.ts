@@ -93,6 +93,7 @@ const run = (set: string, dryRun: boolean) => {
         .add<Item>('First', { type: t.of(Item), get: (h) => h.First })
         .add<Loose>('Loose', { type: 'any', get: (h) => h.Loose })
         .add<Item>('View', { type: t.of(Item), get: (h) => h.View })
+        .add<number[]>('Merged', { type: t.list(t.int), get: () => [1], set: () => {}, description: 'setting it leaves one part' })
         .copyOnRead('Grid'),
   });
   e.mutations.enabled = true;
@@ -103,6 +104,7 @@ test('a change that nothing keeps is refused before any write, on a dry run too'
   for (const [set, member, hint] of [
     ['Vertices[0].X = 5', 'Vertices', undefined],
     ['Bones[1] = null', 'Bones', 'set the whole value: set Bones = …'],
+    ['Merged[0] = 5', 'Merged', 'set the whole value: set Merged = … (Merged: setting it leaves one part)'],
     ['NewMap["a"] = 5', 'NewMap', undefined],
     ['Copy.Value = 5', 'Copy', undefined],
     ['Copy.Marks[0] = 5', 'Copy', undefined],

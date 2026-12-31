@@ -652,7 +652,8 @@ A request that asks for mutation (`options.allowMutation`) must end in a `set` o
   builds a list). A change in it is lost unless it is assigned back: a struct and a copy-on-read member are (§13). For any other
   one the runtime reads the way to the changed object or collection again while the `set` is planned. When that gives another
   one which keeps the value itself, the write is refused before anything is written, on dry runs too: `readonly-member`, naming
-  the member, with the hint to set the whole value when that member is writable. These keep the value themselves: an array, list
+  the member, with the hint to set the whole value when that member is writable, followed by the member's description when it has one
+  (`(points: …)`): a host says there what setting it whole costs. These keep the value themselves: an array, list
   or map (.NET `List<T>`, `Dictionary<K,V>`; TypeScript also a plain object; C++ one that is no view of the host's) its items, and
   an object the members that are plain data (a .NET field or auto-property, a TypeScript property without accessors, a C++ data
   member).
